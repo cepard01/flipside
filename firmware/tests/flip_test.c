@@ -124,6 +124,50 @@ static int failures = 0;
     else { printf("  FAIL: %s\n", msg); failures++; } \
 } while (0)
 
+/* Fault-injecting backend wrapper over a RAM NOR backend: lets the
+ * store/bank error paths (backend read/program/erase failure, which
+ * on hardware means a dead or wedged flash part) be exercised
+ * deterministically. fail_read_from is a 1-based read-call index;
+ * 0 disables it. */
+typedef struct {
+    flip_store_backend_t base;
+    uint32_t read_calls;
+    uint32_t fail_read_from;
+    bool fail_reads;
+    bool fail_program;
+    bool fail_erase;
+} fault_ctx_t;
+static int fault_read(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len)
+{
+    fault_ctx_t *f = ctx;
+    f->read_calls++;
+    if (f->fail_reads ||
+        (f->fail_read_from && f->read_calls >= f->fail_read_from))
+        return -1;
+    return f->base.read(f->base.ctx, addr, buf, len);
+}
+static int fault_program(void *ctx, uint32_t addr, const uint8_t *buf,
+                         uint32_t len)
+{
+    fault_ctx_t *f = ctx;
+    if (f->fail_program) return -1;
+    return f->base.program(f->base.ctx, addr, buf, len);
+}
+static int fault_erase(void *ctx, uint32_t addr)
+{
+    fault_ctx_t *f = ctx;
+    if (f->fail_erase) return -1;
+    return f->base.erase_sector(f->base.ctx, addr);
+}
+static flip_store_backend_t fault_backend(fault_ctx_t *f,
+                                          const flip_store_backend_t *base)
+{
+    memset(f, 0, sizeof(*f));
+    f->base = *base;
+    flip_store_backend_t b = { fault_read, fault_program, fault_erase, f };
+    return b;
+}
+
 /* Synthetic DI: plucked low E / A riff, 32-frame blocks. */
 static void render_di(double seconds, double *rms_out, int *peak_out,
                       double *dc_out)
@@ -960,6 +1004,250 @@ int main(void)
                 memcmp(pay, outb, sizeof(pay)) != 0) atomic = false;
         }
         CHECK(atomic, "bank power loss: old or new, bank intact");
+    }
+
+    /* ---- Coverage gaps: MIDI events, backend/HAL error paths ---- */
+    {
+        /* Valid MIDI CC/PC become queued events with id/value/time;
+         * out-of-range program and NULL control are dropped. */
+        flip_control_t ctl;
+        flip_control_init(&ctl);
+        flip_event_t ev;
+        flip_control_midi_cc(&ctl, 7, 100, 4000);
+        CHECK(flip_control_poll(&ctl, &ev) &&
+              ev.type == FLIP_EV_MIDI_CC && ev.id == 7 &&
+              ev.value == 100 && ev.time_ms == 4000,
+              "valid MIDI CC queued as event");
+        flip_control_midi_pc(&ctl, 42, 4100);
+        CHECK(flip_control_poll(&ctl, &ev) &&
+              ev.type == FLIP_EV_MIDI_PC && ev.id == 42 &&
+              ev.value == 42 && ev.time_ms == 4100,
+              "valid MIDI program change queued as event");
+        flip_control_midi_pc(&ctl, 200, 4200);
+        flip_control_midi_cc(NULL, 7, 100, 4200);
+        flip_control_midi_pc(NULL, 1, 4200);
+        CHECK(!flip_control_poll(&ctl, &ev),
+              "invalid MIDI PC and NULL control rejected");
+
+        /* NULL params to fx_init install the safe default chain. */
+        static flip_fx_chain_t default_chain;
+        flip_fx_init(&default_chain, NULL);
+        CHECK(default_chain.params.master == 80 &&
+              default_chain.params.delay_ms == 380 &&
+              default_chain.params.input_gain == 50,
+              "fx_init NULL params uses safe default");
+
+        /* Proto: bad version and oversize length are dropped as bad
+         * frames, and the parser resyncs onto the next valid frame. */
+        flip_proto_parser_t parser;
+        flip_proto_init(&parser);
+        flip_proto_msg_t msg;
+        const uint8_t bad_ver[4] = { 0xF0, 'F', 'S', 0xFF };
+        for (int i = 0; i < 4; i++) flip_proto_feed(&parser, bad_ver[i], &msg);
+        const uint8_t oversize[7] = { 0xF0, 'F', 'S', FLIP_PROTO_VERSION,
+                                      FLIP_CMD_PING, 0xFF, 0xFF };
+        for (int i = 0; i < 7; i++) flip_proto_feed(&parser, oversize[i], &msg);
+        uint8_t frame[16];
+        int flen = flip_proto_encode(FLIP_CMD_PING, NULL, 0,
+                                     frame, sizeof(frame));
+        bool got = false;
+        for (int i = 0; i < flen; i++)
+            if (flip_proto_feed(&parser, frame[i], &msg)) got = true;
+        CHECK(parser.frames_bad == 2 && got && msg.cmd == FLIP_CMD_PING &&
+              msg.len == 0,
+              "proto bad version/oversize dropped, then resyncs");
+
+        /* Store over a caller backend: guards, round-trip, and
+         * backend failure at program / inspect / payload-copy. */
+        static uint8_t gflash[FLIP_FLASH_SIZE];
+        memset(gflash, 0xFF, sizeof(gflash));
+        static flip_store_t ram_store;
+        flip_store_init(&ram_store, gflash, sizeof(gflash), 0);
+        flip_store_t store;
+        flip_store_backend_t incomplete = { fault_read, NULL, fault_erase,
+                                            NULL };
+        CHECK(flip_store_init_backend(&store, NULL, sizeof(gflash),
+                                      0x80000) == -1 &&
+              flip_store_init_backend(&store, &incomplete, sizeof(gflash),
+                                      0x80000) == -1 &&
+              flip_store_init_backend(NULL, &ram_store.backend,
+                                      sizeof(gflash), 0x80000) == -1,
+              "store init_backend rejects NULL/incomplete backend");
+        fault_ctx_t fc;
+        flip_store_backend_t fb = fault_backend(&fc, &ram_store.backend);
+        CHECK(flip_store_init_backend(&store, &fb, sizeof(gflash),
+                                      0x80000) == 0,
+              "store init over caller backend");
+        static uint8_t big[FLIP_STORE_MAX_PAYLOAD + 1];
+        CHECK(flip_store_write(&store, 1, big, sizeof(big)) == -1 &&
+              flip_store_write(&store, FLIP_STORE_MAX_RECORDS,
+                               big, 1) == -1 &&
+              flip_store_write(&store, 1, NULL, 1) == -1,
+              "store write rejects oversize/bad id/NULL payload");
+        CHECK(flip_store_write(&store, 1, (const uint8_t *)"backend", 7)
+              == 0, "store write via caller backend");
+        uint8_t out[64];
+        CHECK(flip_store_read(&store, 1, out, sizeof(out)) == 7 &&
+              memcmp(out, "backend", 7) == 0,
+              "store read via caller backend");
+        fc.fail_program = true;
+        CHECK(flip_store_write(&store, 1, (const uint8_t *)"nope", 4) == -2,
+              "store backend program failure reported, not hidden");
+        fc.fail_program = false;
+        CHECK(flip_store_read(&store, 1, out, sizeof(out)) == 7 &&
+              memcmp(out, "backend", 7) == 0,
+              "old record survives backend program failure");
+        /* Read failures: header (inspect), payload CRC chunk, and
+         * the final payload copy must all read as "no record". */
+        fc.read_calls = 0; fc.fail_reads = true;
+        CHECK(flip_store_read(&store, 1, out, sizeof(out)) == -1,
+              "store backend read failure reads as no record");
+        fc.fail_reads = false;
+        fc.read_calls = 0; fc.fail_read_from = 3; /* payload CRC chunk */
+        CHECK(flip_store_read(&store, 1, out, sizeof(out)) == -1,
+              "store payload read failure during CRC rejected");
+        fc.read_calls = 0; fc.fail_read_from = 5; /* payload copy out */
+        CHECK(flip_store_read(&store, 1, out, sizeof(out)) == -1,
+              "store payload read failure during copy rejected");
+        fc.fail_read_from = 0;
+
+        /* HAL store backend over the stub flash: a record crossing
+         * a 256 B page boundary programs in page-local chunks. */
+        stub_flash_reset();
+        flip_store_t hal_store;
+        CHECK(flip_store_init_hal(&hal_store, 0x90000) == 0,
+              "store init over HAL flash backend");
+        static uint8_t page_pay[300];
+        static uint8_t page_out[300];
+        for (uint32_t i = 0; i < sizeof(page_pay); i++)
+            page_pay[i] = (uint8_t)(i * 7u + 1u);
+        CHECK(flip_store_write(&hal_store, 2, page_pay,
+                               sizeof(page_pay)) == 0 &&
+              flip_store_read(&hal_store, 2, page_out,
+                              sizeof(page_out)) == (int)sizeof(page_pay) &&
+              memcmp(page_pay, page_out, sizeof(page_pay)) == 0,
+              "HAL store record crosses page boundary intact");
+
+        /* Bank guards and backend failures. */
+        static flip_bank_t gbank;
+        CHECK(flip_bank_init(&gbank, &ram_store.backend, sizeof(gflash),
+                             0x40001, FLIP_BANK_MIN_HALF_SECTORS) == -1 &&
+              flip_bank_init(&gbank, &ram_store.backend, sizeof(gflash),
+                             0xF0000, FLIP_BANK_MIN_HALF_SECTORS) == -1,
+              "bank init rejects unaligned/out-of-range region");
+        fault_ctx_t bc;
+        flip_store_backend_t bb = fault_backend(&bc, &ram_store.backend);
+        bc.fail_reads = true;
+        CHECK(flip_bank_init(&gbank, &bb, sizeof(gflash), 0x40000,
+                             FLIP_BANK_MIN_HALF_SECTORS) == -1,
+              "bank init backend read failure reported");
+        bc.fail_reads = false;
+        bc.fail_erase = true;
+        /* Point the bank at the backend without opening it, so
+         * format exercises the erase-failure path directly. */
+        memset(&gbank, 0, sizeof(gbank));
+        gbank.backend = bb;
+        gbank.region_base = 0x40000;
+        gbank.half_sectors = FLIP_BANK_MIN_HALF_SECTORS;
+        gbank.fault_after = UINT32_MAX;
+        CHECK(flip_bank_format(&gbank) == -2,
+              "bank format erase failure reported");
+        bc.fail_erase = false;
+        CHECK(flip_bank_format(&gbank) == 0, "bank format after erase ok");
+        static uint8_t bpay[FLIP_PRESET_SERIAL_SIZE];
+        static uint8_t bout[FLIP_PRESET_SERIAL_SIZE];
+        memset(bpay, 0x33, sizeof(bpay));
+        CHECK(flip_bank_write(&gbank, 5, bpay, sizeof(bpay) - 1) == -1 &&
+              flip_bank_write(&gbank, FLIP_BANK_SLOTS, bpay,
+                              sizeof(bpay)) == -1 &&
+              flip_bank_read(&gbank, 5, bout, sizeof(bout) - 1) == -1 &&
+              flip_bank_read(&gbank, 5, bout, sizeof(bout)) == -1,
+              "bank write/read guards and empty slot rejected");
+        CHECK(flip_bank_write(&gbank, 5, bpay, sizeof(bpay)) == 0,
+              "bank write for fault-path checks");
+        /* Power loss exactly at the commit byte: record must not
+         * appear, and the bank must stay usable after reopen. */
+        memset(bpay, 0x44, sizeof(bpay));
+        flip_bank_inject_fault(&gbank, 16u + FLIP_PRESET_SERIAL_SIZE);
+        CHECK(flip_bank_write(&gbank, 5, bpay, sizeof(bpay)) == -2,
+              "bank commit-byte power loss reported");
+        static flip_bank_t gbank2;
+        CHECK(flip_bank_init(&gbank2, &bb, sizeof(gflash), 0x40000,
+                             FLIP_BANK_MIN_HALF_SECTORS) == 0 &&
+              flip_bank_read(&gbank2, 5, bout, sizeof(bout)) ==
+                  FLIP_PRESET_SERIAL_SIZE && bout[0] == 0x33,
+              "uncommitted bank record invisible after reopen");
+        /* Garbage/torn header at the journal head: scan wastes to
+         * the next sector and later appends still work. */
+        uint32_t journal = 0x40000u +
+            (uint32_t)gbank2.active_half * FLIP_BANK_MIN_HALF_SECTORS *
+                FLIP_STORE_SECTOR + FLIP_STORE_SECTOR;
+        gflash[journal] = 0x00; /* destroy first record magic (NOR) */
+        static flip_bank_t gbank3;
+        CHECK(flip_bank_init(&gbank3, &bb, sizeof(gflash), 0x40000,
+                             FLIP_BANK_MIN_HALF_SECTORS) == 0 &&
+              flip_bank_read(&gbank3, 5, bout, sizeof(bout)) == -1,
+              "bank scan skips garbage header sector");
+        memset(bpay, 0x55, sizeof(bpay));
+        CHECK(flip_bank_write(&gbank3, 6, bpay, sizeof(bpay)) == 0 &&
+              flip_bank_read(&gbank3, 6, bout, sizeof(bout)) ==
+                  FLIP_PRESET_SERIAL_SIZE && bout[0] == 0x55,
+              "bank appends after garbage header");
+        /* Backend read failure while CRC-checking a record during
+         * scan: the record is not indexed, bank still opens. */
+        bc.read_calls = 0;
+        /* header_valid x2 + garbage + record header, then CRC read */
+        bc.fail_read_from = 5;
+        static flip_bank_t gbank4;
+        CHECK(flip_bank_init(&gbank4, &bb, sizeof(gflash), 0x40000,
+                             FLIP_BANK_MIN_HALF_SECTORS) == 0 &&
+              flip_bank_read(&gbank4, 6, bout, sizeof(bout)) == -1,
+              "bank scan CRC read failure drops record, opens");
+        bc.fail_read_from = 0;
+
+        /* Power loss during GC copy (chunk program and commit
+         * byte): the write fails, the old half stays authoritative
+         * and every live slot still reads back after reopen. Fill
+         * the journal exactly so the next write must GC first. */
+        for (int scenario = 0; scenario < 2; scenario++) {
+            memset(gflash, 0xFF, sizeof(gflash));
+            flip_store_init(&ram_store, gflash, sizeof(gflash), 0);
+            fault_ctx_t gc_ctx;
+            flip_store_backend_t gb =
+                fault_backend(&gc_ctx, &ram_store.backend);
+            static flip_bank_t gc_bank;
+            bool filled = flip_bank_init(&gc_bank, &gb, sizeof(gflash),
+                                         0x40000,
+                                         FLIP_BANK_MIN_HALF_SECTORS) == 0;
+            uint32_t capacity = (FLIP_BANK_MIN_HALF_SECTORS - 1u) *
+                                FLIP_STORE_SECTOR / FLIP_BANK_RECORD_SIZE;
+            for (uint32_t i = 0; i < capacity && filled; i++) {
+                memset(bpay, (int)(i % FLIP_BANK_SLOTS), sizeof(bpay));
+                filled = flip_bank_write(&gc_bank,
+                                         (uint8_t)(i % FLIP_BANK_SLOTS),
+                                         bpay, sizeof(bpay)) == 0;
+            }
+            /* GC copies slot 0 first: header 16 B, payload 768 B,
+             * then the commit byte. Cut inside the payload chunk
+             * (scenario 0) and exactly at the commit (scenario 1). */
+            flip_bank_inject_fault(&gc_bank, scenario == 0 ? 116u : 784u);
+            memset(bpay, 0x77, sizeof(bpay));
+            int rc = flip_bank_write(&gc_bank, 1, bpay, sizeof(bpay));
+            static flip_bank_t gc_reopen;
+            bool reopened = flip_bank_init(&gc_reopen, &gb,
+                                           sizeof(gflash), 0x40000,
+                                           FLIP_BANK_MIN_HALF_SECTORS) == 0;
+            bool live = reopened &&
+                flip_bank_read(&gc_reopen, 0, bout, sizeof(bout)) ==
+                    FLIP_PRESET_SERIAL_SIZE && bout[0] == 0 &&
+                flip_bank_read(&gc_reopen, 1, bout, sizeof(bout)) ==
+                    FLIP_PRESET_SERIAL_SIZE && bout[0] == 1;
+            CHECK(filled && rc == -2 && live &&
+                  gc_reopen.generation == 1,
+                  scenario == 0
+                      ? "GC chunk power loss keeps old half live"
+                      : "GC commit power loss keeps old half live");
+        }
     }
 
     printf(failures ? "RESULT: %d FAILURE(S)\n" : "RESULT: ALL PASS\n",
