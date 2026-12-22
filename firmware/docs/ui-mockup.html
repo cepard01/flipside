@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Flipside Pocket AMP — UI Mockup</title>
+<style>
+  :root {
+    --bg:#0F0F23; --panel:#1B1B30; --fg:#F8FAFC; --muted:#94A3B8;
+    --primary:#1E1B4B; --secondary:#4338CA; --border:#312E81;
+    --accent:#22C55E; --accent-fg:#0F172A;
+    --warn:#F59E0B; --destructive:#EF4444; --cyan:#07FF; --orange:#FC60;
+    --font:'Courier New', monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:#0a0a14;color:var(--fg);font-family:var(--font);padding:24px}
+  h1{font-size:20px;margin-bottom:16px;color:var(--accent)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,240px);gap:20px}
+  .screen{width:240px;height:240px;background:var(--bg);border:1px solid var(--border);
+    border-radius:8px;overflow:hidden;position:relative;font-size:10px;line-height:1.1}
+  .bar{height:40px;background:var(--panel);padding:6px 8px;display:flex;justify-content:space-between;align-items:flex-start}
+  .brand{color:var(--cyan);font-weight:bold;font-size:12px}
+  .brand2{color:var(--orange);font-weight:bold;font-size:12px;margin-left:4px}
+  .idx{color:var(--fg);font-size:11px}
+  .title{color:var(--fg);font-size:9px;margin-top:2px}
+  .body{padding:8px}
+  .preset{font-size:22px;font-weight:bold;color:var(--fg);margin:4px 0}
+  .dirty{color:var(--warn)}
+  .fxgrid{display:grid;grid-template-columns:repeat(4,52px);gap:6px;margin:8px 0}
+  .fx{height:15px;border-radius:2px;display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:bold}
+  .on{background:var(--cyan);color:var(--bg)}
+  .off{background:var(--muted);color:var(--fg);opacity:.5}
+  .param{color:var(--orange);font-size:12px;font-weight:bold;margin:6px 0}
+  .barrow{height:12px;background:var(--muted);border-radius:2px;overflow:hidden;margin:4px 0}
+  .barfill{height:100%;background:var(--orange)}
+  .meter{height:9px;background:var(--muted);border-radius:2px;overflow:hidden;margin:2px 0}
+  .meterfill{height:100%}
+  .foot{position:absolute;bottom:4px;left:8px;right:8px;font-size:8px;color:var(--muted)}
+  .row{padding:6px 8px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;font-size:10px}
+  .sel{background:var(--secondary);color:var(--fg)}
+  .big{font-size:28px;font-weight:bold;text-align:center;margin:12px 0}
+  .label{font-size:9px;color:var(--muted);text-align:center}
+  .leds{display:flex;gap:8px;justify-content:center;margin:8px 0}
+  .led{width:12px;height:12px;border-radius:50%;background:var(--muted)}
+  .led.on{background:var(--accent)}
+  .screen h2{position:absolute;top:4px;left:8px;font-size:11px;color:var(--accent)}
+  .stage .big{font-size:36px;color:var(--accent)}
+  .wave{height:30px;background:var(--muted);border-radius:2px;margin:8px 0;position:relative;overflow:hidden}
+  .wavefill{position:absolute;left:0;top:0;bottom:0;width:40%;background:var(--accent);opacity:.6}
+  .list{padding:4px 0}
+  .list .row{font-size:9px}
+  .settings .row{font-size:9px}
+</style>
+</head>
+<body>
+<h1>Flipside Pocket AMP — UI Mockup (240×240, dark OLED)</h1>
+<div class="grid">
+
+<!-- HOME -->
+<div class="screen">
+  <div class="bar">
+    <div><span class="brand">FLIP</span><span class="brand2">SIDE</span><div class="title">POCKET AMP</div></div>
+    <div class="idx">01/04 <span style="color:var(--accent)">BAT 78%</span></div>
+  </div>
+  <div class="body">
+    <div class="preset">CLEAN <span class="dirty">*</span></div>
+    <div class="fxgrid">
+      <div class="fx on">GATE</div><div class="fx on">COMP</div><div class="fx on">DRV</div><div class="fx off">TONE</div>
+      <div class="fx on">EQ</div><div class="fx on">CAB</div><div class="fx on">DLY</div><div class="fx on">REV</div>
+    </div>
+    <div class="param">BASS 42</div>
+    <div class="barrow"><div class="barfill" style="width:42%"></div></div>
+    <div style="display:flex;align-items:center;gap:4px;font-size:8px">IN<div class="meter" style="flex:1"><div class="meterfill" style="width:60%;background:var(--cyan)"></div></div></div>
+    <div style="display:flex;align-items:center;gap:4px;font-size:8px">OUT<div class="meter" style="flex:1"><div class="meterfill" style="width:75%;background:var(--orange)"></div></div></div>
+  </div>
+  <div class="foot">H/P PRESET  L+R SAVE  ENC EDIT</div>
+</div>
+
+<!-- CHAIN -->
+<div class="screen">
+  <div class="bar"><div><span class="brand">CHAIN</span></div><div class="idx">01 CLEAN</div></div>
+  <div class="list">
+    <div class="row sel"><span>&gt; FX  Noise Gate</span><span style="color:var(--accent)">ON</span></div>
+    <div class="row"><span>AMP Clean</span><span style="color:var(--accent)">ON</span></div>
+    <div class="row"><span>CAB 1x12 Open</span><span style="color:var(--accent)">ON</span></div>
+    <div class="row"><span>MOD (empty)</span><span style="color:var(--muted)">OFF</span></div>
+    <div class="row"><span>DLY Analog</span><span style="color:var(--accent)">ON</span></div>
+    <div class="row"><span>REV Room</span><span style="color:var(--accent)">ON</span></div>
+  </div>
+  <div class="foot">ENC scroll  PUSH edit  HOLD reorder</div>
+</div>
+
+<!-- PARAM EDIT -->
+<div class="screen">
+  <div class="bar"><div><span class="brand">PARAM EDIT</span></div><div class="idx">DRIVE GAIN</div></div>
+  <div class="body" style="text-align:center">
+    <div class="big">62</div>
+    <div class="barrow"><div class="barfill" style="width:62%"></div></div>
+    <div style="font-size:9px;color:var(--muted);margin-top:8px">related: DRIVE TONE, DRV LEVEL</div>
+    <div style="font-size:9px;color:var(--muted)">curve: log   range 0..100</div>
+  </div>
+  <div class="foot">ENC change   HOME exit   L+R save</div>
+</div>
+
+<!-- TUNER -->
+<div class="screen">
+  <div class="bar"><div><span class="brand">TUNER</span></div><div class="idx">ref 440 Hz</div></div>
+  <div class="body" style="text-align:center">
+    <div class="big" style="color:var(--accent)">E2</div>
+    <div style="display:flex;align-items:center;gap:4px;font-size:8px;margin:8px 0">
+      <span>-50</span><div class="barrow" style="flex:1"><div class="barfill" style="width:50%;background:var(--cyan)"></div></div><span>+50</span>
+    </div>
+    <div style="font-size:9px;color:var(--muted)">input: DI (pre-gate)   mute: ON</div>
+  </div>
+  <div class="foot">ENC push: tap ref   HOME exit</div>
+</div>
+
+<!-- METRONOME -->
+<div class="screen">
+  <div class="bar"><div><span class="brand">METRONOME</span></div><div class="idx">4/4  accent ON</div></div>
+  <div class="body" style="text-align:center">
+    <div class="big">120</div>
+    <div class="label">BPM</div>
+    <div class="leds">
+      <div class="led on"></div><div class="led"></div><div class="led"></div><div class="led"></div>
+    </div>
+    <div style="font-size:9px;color:var(--muted)">beat 1</div>
+  </div>
+  <div class="foot">tap: ENC push   +/- : BPM   HOME exit</div>
+</div>
+
+<!-- LOOPER -->
+<div class="screen">
+  <div class="bar"><div><span class="brand">LOOPER</span></div><div class="idx">len 0:08.2  sync</div></div>
+  <div class="body">
+    <div class="wave"><div class="wavefill"></div></div>
+    <div style="font-size:10px;color:var(--destructive);font-weight:bold;margin:4px 0">state: RECORDING</div>
+    <div style="display:flex;gap:4px;flex-wrap:wrap;margin:6px 0">
+      <span style="background:var(--accent);color:var(--bg);padding:2px 6px;border-radius:2px;font-size:8px;font-weight:bold">REC</span>
+      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">PLAY</span>
+      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">OVERDUB</span>
+      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">STOP</span>
+      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">UNDO</span>
+      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">CLR</span>
+    </div>
+    <div style="font-size:9px;color:var(--muted)">1/2 speed: OFF   reverse: OFF</div>
+  </div>
+  <div class="foot">HOME exit</div>
+</div>
+
+<!-- SCENE SELECT -->
+<div class="screen">
+  <div class="bar"><div><span class="brand">SCENES</span></div><div class="idx">preset 01 CLEAN</div></div>
+  <div class="list">
+    <div class="row sel"><span>&gt; A  Clean (default)</span></div>
+    <div class="row"><span>B  Lead burst</span></div>
+    <div class="row"><span>C  Ambient</span></div>
+    <div class="row"><span>D  (empty)</span></div>
+  </div>
+  <div class="foot">ENC scroll  PUSH load  HOLD save  L+R morph</div>
+</div>
+
+<!-- SETTINGS -->
+<div class="screen">
+  <div class="bar"><div><span class="brand">SETTINGS</span></div></div>
+  <div class="list settings">
+    <div class="row sel"><span>&gt; Audio: input gain</span><span>+6 dB</span></div>
+    <div class="row"><span>Audio: output level</span><span>80%</span></div>
+    <div class="row"><span>Audio: noise gate</span><span>-40 dB</span></div>
+    <div class="row"><span>Audio: load IR...</span><span></span></div>
+    <div class="row"><span>Control: footswitch</span><span></span></div>
+    <div class="row"><span>Control: MIDI ch</span><span>1</span></div>
+    <div class="row"><span>System: brightness</span><span>80%</span></div>
+    <div class="row"><span>System: battery</span><span>78%</span></div>
+    <div class="row"><span>System: firmware</span><span>70d5a8f</span></div>
+  </div>
+  <div class="foot">ENC scroll  PUSH edit  HOME back</div>
+</div>
+
+<!-- STAGE -->
+<div class="screen stage">
+  <div class="body" style="text-align:center;padding-top:40px">
+    <div class="big">LEAD</div>
+    <div style="font-size:14px;color:var(--accent);margin:4px 0">SCENE B</div>
+    <div style="display:flex;gap:8px;justify-content:center;margin:12px 0;font-size:9px">
+      <span>IN <span style="display:inline-block;width:60px;height:8px;background:var(--muted);vertical-align:middle"><span style="display:block;width:50%;height:100%;background:var(--cyan)"></span></span></span>
+      <span>OUT <span style="display:inline-block;width:60px;height:8px;background:var(--muted);vertical-align:middle"><span style="display:block;width:70%;height:100%;background:var(--orange)"></span></span></span>
+    </div>
+    <div style="font-size:10px;color:var(--muted);margin-top:8px">BPM 120   TUNER: E2 +3c</div>
+    <div style="font-size:9px;color:var(--muted);margin-top:4px">battery 78%</div>
+  </div>
+</div>
+
+</div>
+</body>
+</html>
