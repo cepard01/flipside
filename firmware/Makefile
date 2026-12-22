@@ -211,12 +211,22 @@ $(BANK_APP_BIN): $(BANK_APP_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(BANK_APP_SRCS) \
 	    $(HOST_LDFLAGS)
 
-test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(HOST_BIN)
+# Panel-behavior parity vs the observed stock trace: equivalent
+# semantics asserted, deliberate divergences pinned (parity-map.md).
+PARITY_BIN := $(BUILDDIR)/flip_panel_parity_test
+PARITY_SRCS := $(HOST_SRCS) tests/flip_panel_parity_test.c
+$(PARITY_BIN): $(PARITY_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(PARITY_SRCS) \
+	    $(HOST_LDFLAGS)
+
+test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(PARITY_BIN) $(HOST_BIN)
 	./$(TEST_BIN)
 	./$(HAL_TEST_BIN)
 	./$(STORE_HAL_BIN)
 	./$(SCRIPT_BIN)
 	./$(BANK_APP_BIN)
+	./$(PARITY_BIN)
 	python3 tools/test_make_fwsc.py
 	@python3 -c "import wave,math,struct; w=wave.open('$(BUILDDIR)/di_test.wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(44100); w.writeframes(b''.join(struct.pack('<h',int(12000*math.sin(2*math.pi*110*i/44100)*math.exp(-i/22050))) for i in range(22050))); w.close()"
 	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render1.wav --preset 1 > $(BUILDDIR)/render1.log
@@ -255,12 +265,19 @@ $(BANK_APP_SAN_BIN): $(BANK_APP_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(BANK_APP_SRCS) $(HOST_LDFLAGS)
-test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN)
+PARITY_SAN_BIN := $(BUILDDIR)/flip_panel_parity_test_san
+$(PARITY_SAN_BIN): $(PARITY_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(PARITY_SRCS) $(HOST_LDFLAGS)
+test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN) $(PARITY_SAN_BIN)
 	./$(SAN_BIN)
 	./$(HAL_SAN_BIN)
 	./$(STORE_HAL_SAN_BIN)
 	./$(SCRIPT_SAN_BIN)
 	./$(BANK_APP_SAN_BIN)
+	./$(PARITY_SAN_BIN)
 
 # Coverage (gcov): builds instrumented test, prints line coverage.
 coverage: $(TEST_SRCS)
@@ -285,7 +302,7 @@ analyze:
 	if echo 'int main(void){return 0;}' | \
 	    $(CC) -fanalyzer -x c - -c -o /dev/null >/dev/null 2>&1; then \
 	    echo "analyze: gcc -fanalyzer over portable + emu + tests"; \
-	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c tests/flip_bank_app_test.c; do \
+	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c tests/flip_bank_app_test.c tests/flip_panel_parity_test.c; do \
 	        $(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -fanalyzer -Werror \
 	            -c $$f -o /dev/null || exit 1; \
 	    done; \

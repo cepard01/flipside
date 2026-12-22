@@ -30,6 +30,35 @@ bring-up to prove).
 | Battery / power states | research | HAL hooks reserved; real fuel-gauge/sleep behavior needs hardware facts. |
 | Firmware update (.fwsc) | research | Packager + verifier + NOR simulation base-ready; SFC encryption unknown — flashing blocked, see flash-safety.md. |
 
+## Panel behavior vs the stock trace
+
+Observed stock behavior (study-only facts from the emulation spike,
+`stock-emulation-feasibility.md`): RIGHT P01->P02, LEFT back,
+VOL+/- PresetVol steps of 5, HOME opens the chain list, encoder
+moves module selection (FX->DLY in 3 detents), knob push enters
+edit mode, volume pot shows a master overlay. FLIPSIDE does not
+clone the stock UI; `tests/flip_panel_parity_test.c` (in
+`make test`/`test-sanitize`/`analyze`) asserts equivalent semantics
+where the design matches and pins current behavior where it
+differs, so changing a pin requires updating this table in the
+same commit.
+
+| Behavior | Stock (observed) | FLIPSIDE today | Status |
+|---|---|---|---|
+| Preset next/prev | RIGHT/LEFT, one preset per tap | PARA/HOME, one preset per tap, rising-edge only, wraps both ways | match (semantics); different buttons |
+| LEFT/RIGHT | preset navigation | parameter selection, one entry per tap, wraps | diverge (pinned) |
+| VOL+/- | PresetVol overlay, steps of exactly 5 | MASTER parameter steps of exactly 5 (0..100, mirror x10), clamps at rails, no auto-repeat | match (step); diverge: it is a dirty preset edit, feedback only when MASTER is selected (no overlay) |
+| HOME | toggles chain list | previous preset; no chain-list screen yet | diverge (pinned) |
+| Encoder | moves module selection, one step per detent | edits the selected parameter immediately (1/detent, delay 10 ms/detent, clamped); never moves selection | diverge (pinned): no select/edit modes |
+| Knob push | enters edit mode | no push input in the HAL button mask; unknown bits are masked inert | diverge (pinned) |
+| Volume pot | SARADC ch2, master overlay (900/1023 -> 88) | HAL reads it (0..1000, clamped, ch2 confirmed) but the app does not consume it yet | diverge (pinned): no overlay, no state change |
+| Unsaved edits | not observed | dirty `*` marker, explicit LEFT+RIGHT save, navigation discards | FLIPSIDE design, tested |
+| Wrap/clamp at rails | not observed | preset/selection wrap, volume/params clamp | FLIPSIDE design, tested — not a stock claim |
+
+Closing the divergences (chain list, select/edit modes, knob push,
+pot overlay) is feature work through the architecture gate, in
+FLIPSIDE's own UI language — not a stock-UI clone.
+
 ## Budgets (measured or explicitly estimated)
 
 - Audio block: 32 frames @ 44118 Hz = 0.725 ms. Host emulator runs the
