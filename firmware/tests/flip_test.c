@@ -557,6 +557,43 @@ int main(void)
               flip_param_from_cc(master, 127) == 100 &&
               flip_param_from_cc(master, 64) < 50,
               "CC exp curve endpoints + shape");
+        /* Remaining CC curves, with exact values from the integer
+         * formulas: LOG (delay_ms 30..900) rises fast early, STEP
+         * (drive_model 0..2) rounds to the nearest step, LINEAR
+         * (gate 0..100) is proportional. CC above 127 clamps. */
+        const flip_param_meta_t *delay = flip_param_meta(FLIP_PID_DELAY_MS);
+        CHECK(flip_param_from_cc(delay, 0) == 30 &&
+              flip_param_from_cc(delay, 64) == 686 &&
+              flip_param_from_cc(delay, 127) == 900 &&
+              flip_param_from_cc(delay, 255) == 900,
+              "CC log curve endpoints, midpoint, clamp");
+        const flip_param_meta_t *model = flip_param_meta(FLIP_PID_DRIVE_MODEL);
+        CHECK(flip_param_from_cc(model, 0) == 0 &&
+              flip_param_from_cc(model, 31) == 0 &&
+              flip_param_from_cc(model, 32) == 1 &&
+              flip_param_from_cc(model, 95) == 1 &&
+              flip_param_from_cc(model, 96) == 2 &&
+              flip_param_from_cc(model, 127) == 2,
+              "CC step curve rounds at step boundaries");
+        const flip_param_meta_t *gate = flip_param_meta(FLIP_PID_GATE);
+        CHECK(flip_param_from_cc(gate, 0) == 0 &&
+              flip_param_from_cc(gate, 1) == 0 &&
+              flip_param_from_cc(gate, 64) == 50 &&
+              flip_param_from_cc(gate, 127) == 100,
+              "CC linear curve proportional");
+        CHECK(flip_param_from_cc(NULL, 64) == 0, "CC NULL meta rejected");
+        /* NULL / invalid-ID guards on get/set. */
+        int32_t got = -7;
+        CHECK(flip_param_get(NULL, FLIP_PID_GATE, &got) == -1 && got == -7 &&
+              flip_param_get(&pp, FLIP_PID_GATE, NULL) == -1 &&
+              flip_param_get(&pp, FLIP_PID_COUNT, &got) == -1 && got == -7,
+              "param get NULL/invalid rejected, out untouched");
+        CHECK(flip_param_set(NULL, FLIP_PID_GATE, 10) == -1,
+              "param set NULL rejected");
+        CHECK(flip_param_set(&pp, FLIP_PID_GATE, -50) == 0 && pp.gate == 0 &&
+              flip_param_get(&pp, FLIP_PID_GATE, &got) == 0 && got == 0 &&
+              flip_param_get(&pp, FLIP_PID_DELAY_MS, &got) == 0 && got == 30,
+              "param set clamps below min, get reads back");
         /* Preset schema round-trip incl scenes. */
         flip_preset_data_t preset, back;
         memset(&preset, 0, sizeof(preset));
@@ -584,6 +621,28 @@ int main(void)
               "future schema version rejected, not guessed");
         CHECK(flip_preset_deserialize(&back, buf, 10) == -1,
               "truncated preset rejected");
+        /* NULL / undersized serialize + deserialize guards. */
+        CHECK(flip_preset_serialize(NULL, buf, sizeof(buf)) == -1 &&
+              flip_preset_serialize(&preset, NULL, sizeof(buf)) == -1 &&
+              flip_preset_serialize(&preset, buf,
+                                    FLIP_PRESET_SERIAL_SIZE - 1) == -1 &&
+              flip_preset_deserialize(NULL, buf, sizeof(buf)) == -1 &&
+              flip_preset_deserialize(&back, NULL, sizeof(buf)) == -1,
+              "preset NULL/undersized rejected");
+        CHECK(flip_preset_serialize(&preset, buf, sizeof(buf)) > 0,
+              "re-serialize for magic/version checks");
+        buf[0] = 'X'; /* bad magic, CRC now stale too: magic wins */
+        CHECK(flip_preset_deserialize(&back, buf, sizeof(buf)) == -1,
+              "bad preset magic rejected");
+        CHECK(flip_preset_serialize(&preset, buf, sizeof(buf)) > 0,
+              "re-serialize for version-zero check");
+        buf[4] = 0; buf[5] = 0; /* version zero, with a valid CRC */
+        crc = flip_crc32(buf, FLIP_PRESET_SERIAL_SIZE - 4);
+        memcpy(buf + FLIP_PRESET_SERIAL_SIZE - 4, &crc, 4);
+        CHECK(flip_preset_deserialize(&back, buf, sizeof(buf)) == -1,
+              "schema version zero rejected");
+        CHECK(flip_crc32(NULL, 9) == 0 && flip_crc32(buf, 0) == 0,
+              "CRC32 NULL/empty is zero");
         CHECK(flip_crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u,
               "CRC32 known vector");
     }
