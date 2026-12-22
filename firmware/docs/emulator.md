@@ -44,10 +44,13 @@ no LONG_PRESS for a tap.
 ## Front panel (X11)
 
 The window carries a labeled panel strip below the LCD: HOME,
-PARA, VOL-, VOL+, LEFT, RIGHT, ENC-, ENC+. Clicking a button holds
-it until mouse release (wherever the pointer ends up); clicking an
-encoder zone steps one detent. Held buttons invert. Keyboard input
-(h/p/-/=, arrows, ESC) works as before and shares the same state.
+PARA, VOL-, VOL+, LEFT, RIGHT, PUSH, ENC-, ENC+. Clicking a button
+holds it until mouse release (wherever the pointer ends up);
+clicking an encoder zone steps one detent. Held buttons invert.
+Keyboard input (h/p/-/=, arrows, Return/KP_Enter = knob PUSH, ESC)
+shares the same state. PARA is an emulator-only next-preset alias;
+the chip has no PARA pin (its six buttons are PUSH/HOME/VOL-/VOL+/
+LEFT/RIGHT).
 The geometry is a pure function (`flip_emu_panel_region/hit` in
 `emu/flip_emu.h`, no X11 dependency): the headless contract suite
 pins region order, labels, centers/corners, gaps, LCD-area and
@@ -60,7 +63,8 @@ unaffected.
 The scripted-input suite pins exact FNV-1a frame hashes for the
 key UI states: each factory preset, the wrapped-around clean
 preset (must equal the first), the dirty `*` marker after an
-encoder edit, and a parameter edit on a non-default selection.
+encoder edit, CHAIN SELECT/EDIT list frames, a parameter edit on
+a non-default selection, and PLAY after returning from CHAIN.
 Rendering is headless and deterministic, so any hash change is a
 UI change or a rendering regression. To regenerate after an
 intentional UI change:

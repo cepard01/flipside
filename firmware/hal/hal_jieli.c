@@ -13,7 +13,9 @@
  *   Display: ST7789 240x240 RGB565, SPI1
  *     CS PB1, DC PB5, Backlight PA9 (active-low)
  *     MADCTL 0x60, RASET rows 40-279
- *   Controls: 6 buttons (PH6, PH8, PH9, PA0, PA1, PA3 active-low)
+ *   Controls: 6 buttons active-low, stock pin map: PH6=PUSH (knob),
+ *     PH8=HOME, PH9=VOL-, PA0=VOL+, PA1=LEFT, PA3=RIGHT.
+ *     FLIP_BTN_PARA is emulator-only; there is no PARA chip pin.
  *     Encoder PC0/PC1, Volume pot PA10 (SARADC ch2, confirmed vs stock),
  *     Battery PC10 (SARADC ch9, UNVERIFIED: stock UI did not confirm it)
  *   USB Device FS: MIDI EP1, CDC EP2/3, UAC EP4
@@ -619,8 +621,26 @@ static int fl_read(uint32_t off, uint8_t *dst_ram, uint32_t n)
  * ======================================================================== */
 
 static bool hal_initialized = false;
-static uint64_t boot_time_ns = 0;
 static uint32_t button_state = 0;
+/* TIMER4 epoch extension: the raw 24 MHz counter wraps every
+ * ~179 s (2^32 ticks). t4_ticks accumulates unsigned raw deltas,
+ * sampled every flip_hal_run iteration and on every ms/us read,
+ * so callers see a monotonic clock whose only wrap is the
+ * documented 2^32 ms/us one. Correct as long as sampling happens
+ * at least once per 179 s wrap period (the run loop spins far
+ * faster). Seeded once at first init, never rewound by
+ * deinit/re-init. UNVERIFIED on hardware (TIMER4 rate/source). */
+static uint64_t t4_ticks = 0;
+static uint32_t t4_last = 0;
+static bool t4_started = false;
+static uint64_t t4_now_ticks(void)
+{
+    uint32_t now = FM1_T4_CNT;
+    if (!t4_started) return 0;
+    t4_ticks += (uint32_t)(now - t4_last);
+    t4_last = now;
+    return t4_ticks;
+}
 static int32_t encoder_delta = 0;
 static uint32_t adc_values[4] = {2048, 2048, 2048, 2048};
 
@@ -781,7 +801,11 @@ int flip_hal_init(void)
     /* Watchdog */
     fm1_wdt_arm(0xAu);
 
-    boot_time_ns = (uint64_t)FM1_T4_CNT;
+    if (!t4_started) {
+        t4_last = FM1_T4_CNT;
+        t4_ticks = t4_last;
+        t4_started = true;
+    }
     hal_initialized = true;
 
     flip_log("hal: JieLi HAL initialized (JEDEC 0x%06X)\n", fl_jedec());
@@ -801,11 +825,21 @@ int flip_hal_run(void)
     uint32_t iter = 0;
     while (1) {
         flip_hal_wdt_feed();
+        (void)t4_now_ticks(); /* keep the TIMER4 epoch current */
         if ((iter++ & 0x3FFu) == 0) saradc_poll();
 
+        /* Stock pin map (active-low, inverted here): PH6=PUSH,
+         * PH8=HOME, PH9=MINUS, PA0=PLUS, PA1=LEFT, PA3=RIGHT.
+         * FLIP_BTN_PARA has no chip pin and is never reported. */
         uint32_t a = ~FM1_PR(FM1_PA, FM1_IN);
         uint32_t h = ~FM1_PR(FM1_PH, FM1_IN);
-        button_state = ((h >> 6) & 1u) | ((h >> 7) & 2u) | ((h >> 7) & 4u) | ((a << 3) & 8u) | ((a << 3) & 16u) | ((a << 2) & 32u);
+        button_state = 0;
+        if (h & (1u << 6)) button_state |= FLIP_BTN_PUSH;
+        if (h & (1u << 8)) button_state |= FLIP_BTN_HOME;
+        if (h & (1u << 9)) button_state |= FLIP_BTN_MINUS;
+        if (a & (1u << 0)) button_state |= FLIP_BTN_PLUS;
+        if (a & (1u << 1)) button_state |= FLIP_BTN_LEFT;
+        if (a & (1u << 3)) button_state |= FLIP_BTN_RIGHT;
 
         static uint32_t last_pc = 0;
         uint32_t pc = FM1_PR(FM1_PC, FM1_IN) & 3u;
@@ -1225,9 +1259,11 @@ int flip_flash_erase_sector(uint32_t addr)
 
 uint32_t flip_hal_ms(void)
 {
-    /* TIMER4 free-runs at 24 MHz; wraps every ~179 s. Callers must
-     * use unsigned deltas. UNVERIFIED clock source on hardware. */
-    return FM1_T4_CNT / 24000u;
+    /* Epoch-extended TIMER4 (see t4_now_ticks): the raw ~179 s
+     * wrap never reaches callers; only the 2^32 ms wrap remains.
+     * 0 before first init. UNVERIFIED clock source on hardware. */
+    if (!t4_started) return 0;
+    return (uint32_t)(t4_now_ticks() / 24000u);
 }
 
 /* ---- SARADC ----
@@ -1298,7 +1334,8 @@ uint32_t flip_hal_clock_check(void)
 
 uint32_t flip_hal_us(void)
 {
-    return FM1_T4_CNT / 24u;
+    if (!t4_started) return 0;
+    return (uint32_t)(t4_now_ticks() / 24u);
 }
 
 void flip_hal_wdt_stop(void)

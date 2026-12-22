@@ -5,19 +5,55 @@
  * flip_app.h — Application: presets, parameter editing, UI, audio
  * Open-source firmware for M-VAVE / Donner Pocket AMP (JieLi AC791N / pi32v2)
  *
+ * UI: two screens, PLAY (boot) and CHAIN (parameter list), with
+ * SELECT/EDIT modes inside CHAIN. Original FLIPSIDE design; stock
+ * panel behavior was study-only input to the semantics
+ * (docs/parity-map.md), no stock UI/code/assets are copied.
+ *
  * Controls (emulator keys in parentheses):
- *   HOME (h) / PARA (p)   previous / next preset
- *   LEFT / RIGHT arrows   select parameter
- *   LEFT+RIGHT chord      save current preset to the flash bank
- *   encoder (up/down)     edit selected parameter
- *   VOL- / VOL+ (- / +)   master volume
+ *   HOME (h)              toggle PLAY <-> CHAIN (entering = SELECT)
+ *   PUSH (Enter)          PLAY: open CHAIN in EDIT on the selected
+ *                         parameter; CHAIN: toggle SELECT <-> EDIT
+ *   LEFT / RIGHT          PLAY: previous / next preset;
+ *                         CHAIN: move parameter selection (in EDIT
+ *                         the mode stays EDIT)
+ *   PARA (p)              PLAY only: next preset (legacy emulator
+ *                         alias; no PARA pin on chip, ignored in CHAIN)
+ *   encoder (up/down)     PLAY (quick edit) and CHAIN EDIT: edit the
+ *                         selected parameter; CHAIN SELECT: move
+ *                         the selection, one entry per detent, wraps
+ *   VOL- / VOL+ (- / +)   preset master -/+ 5, both screens
+ *   LEFT+RIGHT chord      CHAIN only: save current preset to the
+ *                         flash bank (latched once, selection/nav
+ *                         suppressed while held). In PLAY the chord
+ *                         is just the two navigation edges; save
+ *                         from CHAIN.
+ *
+ * Same-frame order is defined: save-chord latch, HOME, PUSH,
+ * LEFT/RIGHT/PARA, VOL-/+, then the encoder in the resulting
+ * screen/mode (so PUSH+encoder edits in the new mode, and
+ * HOME+encoder acts on the new screen). Raw rising edges only;
+ * a held button fires once (flip_control wiring is a later block).
+ *
+ * Volume pot (runtime, not preset state): flip_app_main_iter
+ * samples flip_hal_read_volume_pct() (0..1000 permille). The first
+ * sample after flip_app_init is the baseline: it adopts the pot
+ * position as the runtime output trim with no overlay and no gain
+ * jump (emulator baseline 1000 = unity, so untouched audio hashes
+ * are unchanged; chip baseline adopts the real pot position).
+ * Later samples update the stored reading silently; only a move
+ * of more than 12 permille from the accepted runtime gain updates
+ * the gain and shows the VOL overlay for 1200 ms (slow drift
+ * accumulates against the accepted gain, so it still triggers).
+ * VOL-/+ shows the same overlay with the preset master percent.
+ * The runtime trim is separate from the preset MASTER parameter
+ * (flip_master_volume mirrors the preset only) and is applied as
+ * an integer output trim in flip_app_process_block.
  *
  * Presets persist in the flash bank (flip_bank.h): boot/navigation
  * loads the stored record, falling back to the factory preset when
  * the slot is empty or corrupt. Edits are explicit-save only: an
  * unsaved edit (UI shows "*") is discarded by navigating away.
- * The chord uses existing buttons only; long-press save can replace
- * it once the app consumes flip_control timestamped events.
  *
  * License: GPL-3.0-only (see LICENSE)
  */
@@ -86,6 +122,17 @@ bool flip_app_preset_dirty(void);
 /* Open bank for tests/editor, NULL when unavailable (factory-only). */
 flip_bank_t *flip_app_bank(void);
 uint8_t flip_app_selected_param(void);
+/* UI screen/mode. Mode is meaningful in CHAIN; PLAY is quick-edit
+ * (encoder edits immediately) and reports FLIP_MODE_SELECT. */
+typedef enum { FLIP_SCREEN_PLAY = 0, FLIP_SCREEN_CHAIN } flip_screen_t;
+typedef enum { FLIP_MODE_SELECT = 0, FLIP_MODE_EDIT } flip_edit_mode_t;
+flip_screen_t flip_app_screen(void);
+flip_edit_mode_t flip_app_edit_mode(void);
+/* Runtime volume-pot trim in permille (0..1000, 1000 = unity
+ * before the first main-iteration sample) and VOL overlay
+ * visibility (expiry is evaluated in flip_app_main_iter). */
+uint32_t flip_app_pot_permille(void);
+bool flip_app_overlay_visible(void);
 const char *flip_app_param_name(uint8_t param);
 int flip_app_param_value(uint8_t param);
 void flip_app_edit_param(int32_t delta);

@@ -112,8 +112,7 @@ static inline unsigned long rgb565_to_xpixel(uint16_t c565)
  *  Input state
  * ======================================================================== */
 
-#define EMU_BTN_KNOWN (FLIP_BTN_HOME | FLIP_BTN_PARA | FLIP_BTN_MINUS | \
-                       FLIP_BTN_PLUS | FLIP_BTN_LEFT | FLIP_BTN_RIGHT)
+#define EMU_BTN_KNOWN FLIP_BTN_ALL
 static uint32_t emu_buttons = 0;
 static uint32_t emu_mouse_button = 0; /* panel button held by mouse */
 static int32_t  emu_encoder_delta = 0;
@@ -646,6 +645,10 @@ static void emu_handle_key(KeySym keysym, bool pressed)
         case XK_Right:
                           emu_buttons = pressed ? (emu_buttons | FLIP_BTN_RIGHT)
                                                   : (emu_buttons & ~FLIP_BTN_RIGHT); break;
+        case XK_Return:
+        case XK_KP_Enter:
+                          emu_buttons = pressed ? (emu_buttons | FLIP_BTN_PUSH)
+                                                  : (emu_buttons & ~FLIP_BTN_PUSH); break;
         /* Encoder keys step on press only: press+release used to
          * count two steps per tap. */
         case XK_Up:       if (pressed) emu_encoder_add(1); break;
@@ -907,7 +910,7 @@ int flip_emu_gesture_encoder(int32_t detents)
     return rc;
 }
 
-/* Front-panel geometry (see flip_emu.h): eight equal cells across
+/* Front-panel geometry (see flip_emu.h): nine equal cells across
  * the strip below the LCD, inset so gaps between regions are dead
  * zones. Pure function of window size; no X11 types involved. */
 static const struct { const char *label; uint32_t button; int32_t detents; }
@@ -915,6 +918,7 @@ emu_panel_controls[FLIP_EMU_PANEL_REGIONS] = {
     { "HOME", FLIP_BTN_HOME, 0 },  { "PARA", FLIP_BTN_PARA, 0 },
     { "VOL-", FLIP_BTN_MINUS, 0 }, { "VOL+", FLIP_BTN_PLUS, 0 },
     { "LEFT", FLIP_BTN_LEFT, 0 },  { "RIGHT", FLIP_BTN_RIGHT, 0 },
+    { "PUSH", FLIP_BTN_PUSH, 0 },
     { "ENC-", 0, -1 },             { "ENC+", 0, 1 },
 };
 
@@ -1192,7 +1196,7 @@ int main(int argc, char **argv)
                      FLIP_BLOCK_SIZE);
     flip_audio_start();
 
-    flip_log("emu: running. Keys: h/home p/para -/+=vol arrows=encoder ESC=quit\n");
+    flip_log("emu: running. Keys: h=HOME p=PARA -/+=vol L/R arrows up/down=encoder Enter=PUSH ESC=quit\n");
 
     flip_hal_run();
 

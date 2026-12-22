@@ -35,6 +35,8 @@ static void tap(uint32_t button)
 typedef struct {
     uint8_t slot;
     uint8_t param;
+    uint8_t screen;
+    uint8_t mode;
     int values[FLIP_PARAM_COUNT];
     uint32_t master;
     uint32_t frame_hash;
@@ -43,24 +45,30 @@ typedef struct {
 static snapshot_t run_script(void)
 {
     flip_emu_set_headless(true);
+    flip_emu_set_virtual_clock(true); /* overlay timing deterministic */
     (void)flip_hal_init();
     flip_app_init();
     step(0, 0);                              /* first frame */
-    tap(FLIP_BTN_PARA);                      /* preset 1 */
-    tap(FLIP_BTN_PARA);                      /* preset 2 */
-    tap(FLIP_BTN_HOME);                      /* back to preset 1 */
-    tap(FLIP_BTN_RIGHT);                     /* select next param */
+    tap(FLIP_BTN_RIGHT);                     /* preset 1 */
+    tap(FLIP_BTN_PARA);                      /* preset 2 (alias) */
+    tap(FLIP_BTN_LEFT);                      /* back to preset 1 */
+    tap(FLIP_BTN_HOME);                      /* CHAIN SELECT */
+    step(0, 1);                              /* select BASS */
+    tap(FLIP_BTN_PUSH);                      /* EDIT */
     step(0, 7);                              /* encoder edit +7 */
     step(0, -3);                             /* encoder edit -3 */
     tap(FLIP_BTN_PLUS);                      /* master +5 */
     tap(FLIP_BTN_MINUS);                     /* master -5 */
-    tap(FLIP_BTN_LEFT);                      /* select prev param */
+    tap(FLIP_BTN_LEFT);                      /* select DRIVE, EDIT */
+    tap(FLIP_BTN_HOME);                      /* PLAY quick-edit */
     step(0, 100000);                         /* clamp at max */
     step(0, -200000);                        /* clamp at min */
     step(0, 25);
     snapshot_t snap;
     snap.slot = flip_preset_slot;
     snap.param = flip_app_selected_param();
+    snap.screen = (uint8_t)flip_app_screen();
+    snap.mode = (uint8_t)flip_app_edit_mode();
     for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++)
         snap.values[i] = flip_app_param_value(i);
     snap.master = flip_master_volume;
@@ -69,13 +77,13 @@ static snapshot_t run_script(void)
     return snap;
 }
 
-
 /* Deterministic soak: 20000 pseudo-random control steps (fixed LCG
  * seed) through the real app, audio block every 10 steps. Invariants
  * checked throughout; final state must match across two runs. */
 static snapshot_t run_soak(bool *invariants_ok)
 {
     flip_emu_set_headless(true);
+    flip_emu_set_virtual_clock(true); /* overlay expiry deterministic */
     (void)flip_hal_init();
     flip_app_init();
     uint32_t rng = 0x12345678u;
@@ -84,7 +92,7 @@ static snapshot_t run_soak(bool *invariants_ok)
     static int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
     for (int i = 0; i < 20000; i++) {
         rng = rng * 1664525u + 1013904223u;
-        uint32_t buttons = (rng >> 16) & 0x3Fu; /* all six buttons */
+        uint32_t buttons = (rng >> 16) & FLIP_BTN_ALL; /* all 7, incl PUSH */
         int32_t encoder = (int32_t)((rng >> 24) & 0x1Fu) - 16;
         if ((rng & 0xF0u) == 0) encoder *= 1000; /* occasional slam */
         step(buttons, encoder);
@@ -103,13 +111,19 @@ static snapshot_t run_soak(bool *invariants_ok)
         }
         if (flip_preset_slot >= FLIP_FACTORY_PRESET_COUNT ||
             flip_app_selected_param() >= FLIP_PARAM_COUNT ||
-            flip_master_volume > 1000)
+            flip_master_volume > 1000 ||
+            flip_app_screen() > FLIP_SCREEN_CHAIN ||
+            flip_app_edit_mode() > FLIP_MODE_EDIT ||
+            (flip_app_screen() == FLIP_SCREEN_PLAY &&
+             flip_app_edit_mode() != FLIP_MODE_SELECT))
             *invariants_ok = false;
     }
     step(0, 0);
     snapshot_t snap;
     snap.slot = flip_preset_slot;
     snap.param = flip_app_selected_param();
+    snap.screen = (uint8_t)flip_app_screen();
+    snap.mode = (uint8_t)flip_app_edit_mode();
     for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++)
         snap.values[i] = flip_app_param_value(i);
     snap.master = flip_master_volume;
@@ -137,7 +151,8 @@ int main(void)
 {
     printf("scripted-input determinism\n");
     snapshot_t a = run_script();
-    CHECK(a.slot == 1, "PARA/PARA/HOME lands on preset 1");
+    CHECK(a.slot == 1 && a.screen == FLIP_SCREEN_PLAY,
+          "RIGHT/PARA/LEFT lands on preset 1 in PLAY");
     snapshot_t b = run_script();
     CHECK(memcmp(&a, &b, sizeof(a)) == 0,
           "identical script -> identical state and frame hash");
@@ -160,9 +175,9 @@ int main(void)
     CHECK(flip_preset_slot == (uint8_t)(before + 1),
           "PARA wraps around the preset bank");
     for (int i = 0; i < FLIP_FACTORY_PRESET_COUNT; i++)
-        tap(FLIP_BTN_HOME);
+        tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == (uint8_t)(before + 1),
-          "HOME wraps around the preset bank");
+          "LEFT wraps around the preset bank");
     /* Encoder delta accumulates until read, then clears. */
     flip_emu_inject_encoder(5);
     flip_emu_inject_encoder(-2);
@@ -219,6 +234,13 @@ int main(void)
     CHECK(flip_emu_gesture_encoder(0) < 0 &&
           flip_emu_gesture_encoder(10001) < 0,
           "encoder gesture rejects zero/runaway detents");
+    CHECK(flip_emu_gesture_tap(FLIP_BTN_PUSH) == 0 &&
+          flip_app_screen() == FLIP_SCREEN_CHAIN &&
+          flip_app_edit_mode() == FLIP_MODE_EDIT,
+          "gesture tap PUSH opens CHAIN EDIT");
+    CHECK(flip_emu_gesture_tap(FLIP_BTN_HOME) == 0 &&
+          flip_app_screen() == FLIP_SCREEN_PLAY,
+          "gesture tap HOME returns to PLAY");
     /* Other held buttons survive a gesture on a different button. */
     step(FLIP_BTN_PLUS, 0);
     uint32_t master_held = flip_master_volume;
@@ -271,35 +293,46 @@ int main(void)
     }
     flip_emu_set_virtual_clock(false);
 
-    /* Golden frames: each preset, dirty marker, param edit. */
+    /* Golden frames: each preset, dirty marker, chain SELECT/EDIT,
+     * param edit. Regenerated for the PLAY/CHAIN UI (PLAY hint +
+     * footer, chain list); see docs/emulator.md. */
     flip_emu_set_headless(true);
+    flip_emu_set_virtual_clock(true);
     (void)flip_hal_init();
     flip_app_init();
     step(0, 0);
-    check_golden("preset0-clean", 0x97fb8df7u);
-    tap(FLIP_BTN_PARA);
-    check_golden("preset1-crunch", 0x2a37c56bu);
-    tap(FLIP_BTN_PARA);
-    check_golden("preset2-highgain", 0x542be068u);
-    tap(FLIP_BTN_PARA);
-    check_golden("preset3-lead", 0x8f7b7cdfu);
-    tap(FLIP_BTN_PARA); /* wraps to preset 0, clean again */
-    check_golden("preset0-wrapped", 0x97fb8df7u);
-    step(0, 1); /* encoder edit: dirty "*" appears */
+    check_golden("preset0-clean", 0x0648c416u);
+    tap(FLIP_BTN_RIGHT);
+    check_golden("preset1-crunch", 0x3aa6e782u);
+    tap(FLIP_BTN_RIGHT);
+    check_golden("preset2-highgain", 0xf2e53965u);
+    tap(FLIP_BTN_RIGHT);
+    check_golden("preset3-lead", 0xf706e2beu);
+    tap(FLIP_BTN_RIGHT); /* wraps to preset 0, clean again */
+    check_golden("preset0-wrapped", 0x0648c416u);
+    step(0, 1); /* quick-edit: dirty "*" appears */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
-    check_golden("preset0-dirty", 0x1e3953ffu);
-    tap(FLIP_BTN_RIGHT); /* select BASS */
+    check_golden("preset0-dirty", 0x6a4c179eu);
+    tap(FLIP_BTN_HOME); /* CHAIN SELECT, dirty header */
+    check_golden("chain-select-dirty", 0x12ff7cddu);
+    step(0, 1); /* select BASS */
+    check_golden("chain-select-bass", 0x1a028f45u);
+    tap(FLIP_BTN_PUSH); /* EDIT */
+    check_golden("chain-edit-bass", 0x667cea14u);
     step(0, 5);
-    check_golden("param-edit-bass", 0xed3a47efu);
+    check_golden("param-edit-bass", 0xca6e23d4u);
+    tap(FLIP_BTN_HOME); /* PLAY, BASS selected + dirty */
+    check_golden("play-after-chain", 0x0e76deaeu);
     flip_hal_deinit();
 
     bool inv_a = false, inv_b = false;
     snapshot_t soak_a = run_soak(&inv_a);
     snapshot_t soak_b = run_soak(&inv_b);
     CHECK(inv_a && inv_b,
-          "soak invariants: slot/param/master in range, audio bounded");
+          "soak invariants: slot/param/master/screen/mode in range");
     CHECK(memcmp(&soak_a, &soak_b, sizeof(soak_a)) == 0,
           "20000-step random soak is deterministic");
+    flip_emu_set_virtual_clock(false);
     printf("  soak frame hash %08x slot %u master %u\n",
            soak_a.frame_hash, soak_a.slot, soak_a.master);
     printf(failures ? "RESULT: %d FAILURES\n"

@@ -54,7 +54,8 @@ int flip_emu_gesture_hold(uint32_t button, uint32_t duration_ms);
 int flip_emu_gesture_encoder(int32_t detents);
 
 /* Front panel (X11 window strip below the LCD): labeled clickable
- * regions for the six buttons plus encoder -/+ zones. The mapping
+ * regions for the seven buttons (HOME PARA VOL- VOL+ LEFT RIGHT
+ * PUSH) plus encoder -/+ zones. The mapping
  * is pure integer geometry with no X11 dependency, so headless
  * tests pin it exactly; the X11 loop only draws what these
  * functions describe and feeds hits into the same button/encoder
@@ -63,9 +64,9 @@ int flip_emu_gesture_encoder(int32_t detents);
  * FLIP_EMU_PANEL_HEIGHT rows. Hits on the LCD area, in the gaps
  * between regions, or outside the window return NULL. */
 #define FLIP_EMU_PANEL_HEIGHT 96
-#define FLIP_EMU_PANEL_REGIONS 8
+#define FLIP_EMU_PANEL_REGIONS 9
 typedef struct {
-    const char *label;  /* "HOME", "PARA", ..., "ENC-", "ENC+" */
+    const char *label;  /* "HOME", "PARA", ..., "PUSH", "ENC-", "ENC+" */
     uint32_t button;    /* FLIP_BTN_* bit, 0 for encoder zones */
     int32_t detents;    /* encoder step on click, 0 for buttons */
     int x, y, w, h;     /* window-pixel rectangle for this window */

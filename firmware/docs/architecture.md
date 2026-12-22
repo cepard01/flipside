@@ -39,11 +39,17 @@ never leak into `app/` or `dsp/`.
   Host emulator text ~42 KiB; framebuffer 115,200 B static.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
-  pi32v2 cross-build can measure the real thing): text <= 32 KiB
-  (measured 32,434 B after preset-bank wiring), data <= 1,536 B (measured 964 B), BSS <= 320 KiB (real SRAM budget: docs/memory-map.md)
-  (measured 212,376 B = framebuffer + chain + bank state + misc). Headroom is small
-  on purpose: exceeding a budget means documenting the new state here
-  and bumping the budget in the same commit, never silent growth.
+  pi32v2 cross-build can measure the real thing): text <= 36 KiB
+  (measured 35,398 B after the PLAY/CHAIN UI parity screens + pot
+  overlay; bumped from 32 KiB in that block — the app flash area
+  is 659,456 B and the pi32v2 cross binary is ~40 KiB against the
+  397,312 B load-image gate before the preset bank, so portable
+  text at 36 KiB keeps >90% flash headroom), data <= 1,536 B
+  (measured 968 B), BSS <= 320 KiB (real SRAM budget:
+  docs/memory-map.md) (measured 212,408 B = framebuffer + chain +
+  bank state + misc). Headroom is small on purpose: exceeding a
+  budget means documenting the new state here and bumping the
+  budget in the same commit, never silent growth.
 - Stack: audio path uses small fixed arrays only (<= 32 frames). The
   240x240 framebuffer is static, not stack.
 - Flash: 1 MiB NOR, app at 0x4000, OTA staging at 0xB8000, chip key
@@ -58,7 +64,8 @@ boot and navigation load the stored record for the slot, falling
 back to the factory preset when the slot is empty/corrupt or the
 bank cannot open (both headers invalid and non-blank: nothing is
 erased, saves fail, factory presets play). Saving is explicit —
-LEFT+RIGHT chord or `flip_app_save_preset()` — and unsaved edits
+LEFT+RIGHT chord in the CHAIN screen or `flip_app_save_preset()`
+— and unsaved edits
 (UI "*") are discarded by navigating away. The bank region is the
 tail of the app area, `[0x65000, 0xA5000)` (2 x 32 sectors): the VM
 region is only 96 KiB with OTA staging inside it, and

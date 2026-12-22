@@ -11,7 +11,10 @@ register protocols marked PA-MOD are adapted from pendel-bsp
 
 ## Implemented in `hal/hal_jieli.c`
 
-- GPIO buttons/encoder (port map corrected to 0x40-stride blocks
+- GPIO buttons/encoder: stock pin map PH6=PUSH (knob), PH8=HOME,
+  PH9=VOL-, PA0=VOL+, PA1=LEFT, PA3=RIGHT (active-low);
+  `FLIP_BTN_PARA` is emulator-only, never reported on chip.
+  (Port map corrected to 0x40-stride blocks
   PA 0x50000/PB 0x50040/PC 0x50080/PH 0x501C0, OUT/IN/DIR/DIE/PU/PD
   at +0/+4/+8/+0xC/+0x10/+0x14 per pendel-bsp fm1_gpio.h; the
   earlier 0x20-stride map addressed wrong registers), ALNK0 audio double-buffer + IRQ 11 ISR,
@@ -57,7 +60,13 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   ISR block), RX sample conversion vs the not-sign-extended 24-bit
   format, PC5/PC9 driven high here but low in stock (PC OUT 0x1C0),
   battery ch9 unconfirmed.
-- `flip_hal_ms/us` from TIMER4 (24 MHz), `flip_hal_clock_check()`
+- `flip_hal_ms/us` from TIMER4 (24 MHz) with a 64-bit epoch
+  accumulated in `flip_hal_run` and on every read, so the raw
+  ~179 s counter wrap never reaches callers (only the documented
+  2^32 ms/us wrap remains; sampling at least once per wrap period
+  is required, the run loop spins far faster). 0 before first
+  init, never rewound by deinit/re-init. UNVERIFIED on hardware.
+  `flip_hal_clock_check()`
   read-only comparison against stock 360 MHz register values
   (CLK_SYS_CON/PLL1/HSB/CLK_MUX) — reports mismatches, never
   reprograms clocks (reprogramming must run from RAM, IRQs off).

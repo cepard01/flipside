@@ -1,7 +1,7 @@
 /*
  * flip_bank_app_test.c — Preset bank wired into the app, end to end:
  * real app + emulator HAL flash. Empty bank loads factory presets,
- * edit -> LEFT+RIGHT chord save -> navigation and simulated reboot
+ * edit -> LEFT+RIGHT chord save in CHAIN -> navigation and reboot
  * (flash image survives deinit/init) load the stored values, unsaved
  * edits are discarded, corrupt records fall back to factory, and a
  * save interrupted by power loss at sampled byte cuts leaves the old
@@ -86,21 +86,23 @@ int main(void)
     }
     CHECK(factory_ok, "empty bank loads factory defaults, clean");
 
-    /* Edit slot 0, save via the LEFT+RIGHT chord, navigate away and
-     * back: stored values load, not factory. */
+    /* Edit slot 0, save via the LEFT+RIGHT chord in CHAIN,
+     * navigate away and back: stored values load, not factory. */
     flip_app_load_preset(0);
     flip_app_edit_param(+20); /* DRIVE 25 -> 45 (selected at boot) */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
+    tap(FLIP_BTN_HOME); /* CHAIN: chord saves only here */
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* chord: save */
     step(0, 0);
     CHECK(!flip_app_preset_dirty(), "chord save clears dirty");
     CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE,
           "chord does not move parameter selection");
+    tap(FLIP_BTN_HOME); /* PLAY */
     tap(FLIP_BTN_PARA);
     CHECK(flip_preset_slot == 1 &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 55,
           "navigation loads next slot (factory)");
-    tap(FLIP_BTN_HOME);
+    tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0 &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 45,
           "navigation back loads stored values");
@@ -108,14 +110,15 @@ int main(void)
     /* Unsaved edits are discarded by navigation (explicit save). */
     flip_app_edit_param(+10); /* 45 -> 55, not saved */
     tap(FLIP_BTN_PARA);
-    tap(FLIP_BTN_HOME);
+    tap(FLIP_BTN_LEFT);
     CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 45 &&
           !flip_app_preset_dirty(),
           "unsaved edit discarded on navigation");
 
     /* Edit several params, save via API, reboot: identical params. */
     flip_app_edit_param(+5);                    /* DRIVE 50 */
-    tap(FLIP_BTN_RIGHT);                        /* BASS */
+    tap(FLIP_BTN_PUSH);                         /* CHAIN EDIT */
+    tap(FLIP_BTN_RIGHT);                        /* BASS, stays EDIT */
     step(0, -15);                               /* BASS 55 -> 40 */
     tap(FLIP_BTN_PLUS);                         /* master +5 */
     CHECK(flip_app_save_preset() == 0, "explicit save succeeds");
@@ -182,6 +185,7 @@ int main(void)
     flip_app_edit_param(+10);
     CHECK(flip_app_save_preset() != 0 && flip_app_preset_dirty(),
           "save with closed bank fails, edit kept dirty");
+    tap(FLIP_BTN_HOME); /* CHAIN */
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* chord: no crash */
     step(0, 0);
     CHECK(flip_app_preset_dirty(), "chord with closed bank is safe");

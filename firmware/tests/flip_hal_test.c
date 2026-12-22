@@ -228,10 +228,9 @@ static void test_audio_and_input(void)
     /* Scripted input hardening: unknown button bits are masked,
      * encoder accumulation saturates instead of overflowing. */
     flip_emu_inject_buttons(0xFFFFFFFFu);
-    CHECK(flip_hal_read_buttons() ==
-          (FLIP_BTN_HOME | FLIP_BTN_PARA | FLIP_BTN_MINUS |
-           FLIP_BTN_PLUS | FLIP_BTN_LEFT | FLIP_BTN_RIGHT),
-          "injected unknown button bits masked off");
+    CHECK(flip_hal_read_buttons() == FLIP_BTN_ALL &&
+          FLIP_BTN_ALL == 0x7Fu && FLIP_BTN_PUSH == (1u << 6),
+          "injected unknown button bits masked off (FLIP_BTN_ALL)");
     flip_emu_inject_buttons(0);
     flip_emu_inject_encoder(INT32_MAX);
     flip_emu_inject_encoder(INT32_MAX);
@@ -338,9 +337,13 @@ int main(void)
      * scaled LCD (720x720) plus the panel strip below it. */
     {
         const int W = 720, H = 720 + FLIP_EMU_PANEL_HEIGHT;
-        static const uint32_t want_btn[6] = {
+        static const uint32_t want_btn[7] = {
             FLIP_BTN_HOME, FLIP_BTN_PARA, FLIP_BTN_MINUS,
-            FLIP_BTN_PLUS, FLIP_BTN_LEFT, FLIP_BTN_RIGHT
+            FLIP_BTN_PLUS, FLIP_BTN_LEFT, FLIP_BTN_RIGHT, FLIP_BTN_PUSH
+        };
+        static const char *want_label[FLIP_EMU_PANEL_REGIONS] = {
+            "HOME", "PARA", "VOL-", "VOL+", "LEFT", "RIGHT", "PUSH",
+            "ENC-", "ENC+"
         };
         bool regions_ok = true, centers_ok = true, labels_ok = true;
         for (int i = 0; i < FLIP_EMU_PANEL_REGIONS; i++) {
@@ -349,15 +352,16 @@ int main(void)
                 regions_ok = false;
                 continue;
             }
-            if (!r.label || r.label[0] == '\0') labels_ok = false;
+            if (!r.label || strcmp(r.label, want_label[i]) != 0)
+                labels_ok = false;
             if (r.x < 0 || r.y < 720 || r.x + r.w > W ||
                 r.y + r.h > H || r.w <= 0 || r.h <= 0)
                 regions_ok = false;
-            if (i < 6 && (r.button != want_btn[i] || r.detents != 0))
+            if (i < 7 && (r.button != want_btn[i] || r.detents != 0))
                 regions_ok = false;
-            if (i == 6 && (r.button != 0 || r.detents != -1))
+            if (i == 7 && (r.button != 0 || r.detents != -1))
                 regions_ok = false;
-            if (i == 7 && (r.button != 0 || r.detents != 1))
+            if (i == 8 && (r.button != 0 || r.detents != 1))
                 regions_ok = false;
             const flip_emu_panel_region_t *hit =
                 flip_emu_panel_hit(r.x + r.w / 2, r.y + r.h / 2, W, H);
@@ -371,8 +375,8 @@ int main(void)
                 !flip_emu_panel_hit(r.x + r.w - 1, r.y + r.h - 1, W, H))
                 centers_ok = false;
         }
-        CHECK(regions_ok, "panel regions: 6 buttons + ENC-/ENC+ in strip");
-        CHECK(labels_ok, "panel regions all labeled");
+        CHECK(regions_ok, "panel regions: 7 buttons + ENC-/ENC+ in strip");
+        CHECK(labels_ok, "panel region labels exact, PUSH before ENC-/ENC+");
         CHECK(centers_ok, "panel hit at region centers/corners exact");
         CHECK(flip_emu_panel_hit(W / 2, 360, W, H) == NULL,
               "panel hit on LCD area is none");

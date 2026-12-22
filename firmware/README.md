@@ -128,7 +128,7 @@ without risk of bricking:
 - **SRAM / POOL** — same memory map as the chip
 - **ST7789 display 240×240 RGB565** — X11 window
 - **ALNK0 I2S audio** — ALSA playback at 44118 Hz, 32-frame blocks
-- **GPIO buttons, encoder, ADC pots** — keyboard-mapped (`h`=HOME, `p`=PARA, `-`/`+`=VOL, arrows=encoder)
+- **GPIO buttons, encoder, ADC pots** — keyboard-mapped (`h`=HOME, `p`=PARA, `-`/`+`=VOL, arrows, Enter=PUSH)
 - **Watchdog, timers, millis/micros**
 
 The same `app/` and `dsp/` sources compile for both the emulator and the chip.
@@ -153,12 +153,13 @@ make            # builds flipside_emu
 make run        # builds and runs the emulator
 ```
 
-Emulator keys:
-- `h` / `H` — HOME button (previous preset)
-- `p` / `P` — PARA button (next preset)
-- `-` / `=` — VOL- / VOL+ (master volume)
-- `↑` / `↓` — encoder (edit selected parameter)
-- `←` / `→` — LEFT / RIGHT buttons (select parameter; both together save the preset to the flash bank)
+Emulator keys (PLAY screen at boot; HOME toggles the CHAIN list):
+- `h` / `H` — HOME button (PLAY <-> CHAIN parameter list)
+- `Enter` — knob PUSH (PLAY: open CHAIN EDIT; CHAIN: SELECT <-> EDIT)
+- `←` / `→` — LEFT / RIGHT (PLAY: previous/next preset; CHAIN: select parameter; both together in CHAIN save the preset to the flash bank)
+- `p` / `P` — PARA button (PLAY only: next preset, emulator alias)
+- `-` / `=` — VOL- / VOL+ (preset master volume -/+ 5)
+- `↑` / `↓` — encoder (CHAIN SELECT: move selection; EDIT/PLAY: edit)
 - `Esc` — quit
 
 Headless / CI usage:

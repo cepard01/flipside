@@ -108,13 +108,20 @@ uint32_t flip_hal_read_volume_pct(void);
  *  Input (buttons, encoder, pots)
  * ======================================================================== */
 
-/* Button masks */
+/* Button masks. PUSH is the encoder knob push (chip pin PH6).
+ * PARA is a legacy/emulator-only next-preset alias: the chip has
+ * six physical buttons (PUSH/HOME/MINUS/PLUS/LEFT/RIGHT) and no
+ * PARA pin, so the chip HAL never reports FLIP_BTN_PARA. */
 #define FLIP_BTN_HOME    (1u << 0)
 #define FLIP_BTN_PARA    (1u << 1)
 #define FLIP_BTN_MINUS   (1u << 2)
 #define FLIP_BTN_PLUS    (1u << 3)
 #define FLIP_BTN_LEFT    (1u << 4)
 #define FLIP_BTN_RIGHT   (1u << 5)
+#define FLIP_BTN_PUSH    (1u << 6)
+#define FLIP_BTN_ALL     (FLIP_BTN_HOME | FLIP_BTN_PARA | FLIP_BTN_MINUS | \
+                          FLIP_BTN_PLUS | FLIP_BTN_LEFT | FLIP_BTN_RIGHT | \
+                          FLIP_BTN_PUSH)
 
 /* Read current button state (1 = pressed, active-low on hardware). */
 uint32_t flip_hal_read_buttons(void);
@@ -179,7 +186,11 @@ int flip_flash_erase_sector(uint32_t addr);
 
 /* Return milliseconds (monotonic, wraps at 2^32 ms ~49 days).
  * 0 before the first flip_hal_init; never goes backwards across
- * deinit/re-init. */
+ * deinit/re-init. On chip the 24 MHz TIMER4 wraps every ~179 s;
+ * the HAL extends it with an epoch accumulated in flip_hal_run
+ * (and on every ms/us read), so the 179 s wrap never reaches
+ * callers as long as the run loop (or a read) runs at least once
+ * per wrap period. UNVERIFIED on hardware. */
 uint32_t flip_hal_ms(void);
 
 /* Return microseconds (monotonic, wraps at 2^32 us ~71 min). */

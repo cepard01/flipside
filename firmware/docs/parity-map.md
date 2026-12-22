@@ -13,7 +13,7 @@ bring-up to prove).
 
 | Stock capability | FLIPSIDE base status | Notes / budget |
 |---|---|---|
-| 80 presets (40 factory + 40 user), banks | base-ready (4) | Preset schema v1 + 128-slot journal bank wired into the app (boot/navigation load, explicit LEFT+RIGHT save, factory fallback, power-loss atomic). 4 slots exposed today; bank region `[0x65000,0xA5000)` UNVERIFIED on hardware (loader must preserve it). |
+| 80 presets (40 factory + 40 user), banks | base-ready (4) | Preset schema v1 + 128-slot journal bank wired into the app (boot/navigation load, explicit LEFT+RIGHT save in CHAIN, factory fallback, power-loss atomic). 4 slots exposed today; bank region `[0x65000,0xA5000)` UNVERIFIED on hardware (loader must preserve it). |
 | 6 module slots (FX/AMP/CAB/MOD/DLY/REV), reorderable | interface | Slot graph base: reorderable module IDs, tails bus outside slots, crossfade points defined. Current chain is fixed-order; graph execution is the next base step. |
 | 20 amp models | base-ready (3) | Drive models clean/crunch/high-gain in Q21; model = parameter set, adding models is data + voicing, not architecture. |
 | 20 cab sims + user IR loading | interface | FIR cab today (48 taps). IR region in flash layout; IR length budget: 512 taps @44.1kHz max by CPU (measure on chip), stored int16. |
@@ -45,19 +45,18 @@ same commit.
 
 | Behavior | Stock (observed) | FLIPSIDE today | Status |
 |---|---|---|---|
-| Preset next/prev | RIGHT/LEFT, one preset per tap | PARA/HOME, one preset per tap, rising-edge only, wraps both ways | match (semantics); different buttons |
-| LEFT/RIGHT | preset navigation | parameter selection, one entry per tap, wraps | diverge (pinned) |
-| VOL+/- | PresetVol overlay, steps of exactly 5 | MASTER parameter steps of exactly 5 (0..100, mirror x10), clamps at rails, no auto-repeat | match (step); diverge: it is a dirty preset edit, feedback only when MASTER is selected (no overlay) |
-| HOME | toggles chain list | previous preset; no chain-list screen yet | diverge (pinned) |
-| Encoder | moves module selection, one step per detent | edits the selected parameter immediately (1/detent, delay 10 ms/detent, clamped); never moves selection | diverge (pinned): no select/edit modes |
-| Knob push | enters edit mode | no push input in the HAL button mask; unknown bits are masked inert | diverge (pinned) |
-| Volume pot | SARADC ch2, master overlay (900/1023 -> 88) | HAL reads it (0..1000, clamped, ch2 confirmed) but the app does not consume it yet | diverge (pinned): no overlay, no state change |
-| Unsaved edits | not observed | dirty `*` marker, explicit LEFT+RIGHT save, navigation discards | FLIPSIDE design, tested |
+| Preset next/prev | RIGHT/LEFT, one preset per tap | RIGHT/LEFT in PLAY, one preset per tap, rising-edge only, wraps both ways; PARA is a legacy emulator-only next alias (no chip pin, ignored in CHAIN) | match; PARA alias diverge (pinned) |
+| HOME | toggles chain list | toggles PLAY <-> CHAIN list (entering = SELECT, leaving = PLAY); original chain rendering, 10 parameter rows in signal order | match (semantics) |
+| Encoder | moves module selection, one step per detent | CHAIN SELECT: moves parameter selection, one entry per detent, wraps, extreme deltas clamped then wrapped; CHAIN EDIT: edits; PLAY: quick-edits the selected parameter | match in CHAIN; PLAY quick-edit diverge (pinned) |
+| Knob push | enters edit mode | PUSH (PH6 / Enter): PLAY opens CHAIN EDIT on the selected parameter, CHAIN toggles SELECT <-> EDIT, held push fires once; same-frame PUSH+encoder applies the transition first | match (semantics) |
+| VOL+/- | PresetVol overlay, steps of exactly 5 | MASTER parameter steps of exactly 5 (0..100, mirror x10) on both screens, clamps at rails, no auto-repeat, VOL overlay (preset percent) for 1200 ms over both screens | match (step + overlay); diverge: it is a dirty preset edit |
+| Volume pot | SARADC ch2, master overlay (900/1023 -> 88) | Runtime trim separate from preset MASTER: first sample after init is the baseline (adopted, no overlay; emulator 1000 = unity), moves >12 permille from the accepted gain update the integer output trim and show VOL overlay (pot/10 percent) for 1200 ms, smaller moves stored silently and accumulate | match (overlay); diverge: runtime trim vs preset master (pinned) |
+| Unsaved edits | not observed | dirty `*` marker, explicit LEFT+RIGHT save chord inside CHAIN (latched once, selection/nav suppressed while held; in PLAY the chord is just navigation), navigation discards | FLIPSIDE design, tested |
 | Wrap/clamp at rails | not observed | preset/selection wrap, volume/params clamp | FLIPSIDE design, tested — not a stock claim |
 
-Closing the divergences (chain list, select/edit modes, knob push,
-pot overlay) is feature work through the architecture gate, in
-FLIPSIDE's own UI language — not a stock-UI clone.
+Remaining divergences (PARA alias, PLAY quick-edit, save chord,
+VOL as preset edit, pot as runtime trim) are pinned in the parity
+suite, in FLIPSIDE's own UI language — not a stock-UI clone.
 
 ## Budgets (measured or explicitly estimated)
 

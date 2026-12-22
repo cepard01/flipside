@@ -42,7 +42,15 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # >= 120 KiB of POOL/RAM for HAL state, IR/looper buffers and morph
 # state. Growing past it requires a conscious budget bump with the
 # new state documented, not silence.
-TEXT_BUDGET_BYTES = 32 * 1024
+# Text budget bumped 32 -> 36 KiB for the UI parity block
+# (PLAY/CHAIN screens, SELECT/EDIT modes, chain list, pot overlay;
+# measured 35,398 B with the pot overlay). Justification: the
+# app flash area is 659,456 B and the pi32v2 cross binary is
+# ~40 KiB against the 397,312 B load-image gate before the preset
+# bank region, so 36 KiB of portable text keeps >90% flash
+# headroom while still catching unreviewed growth. Data/BSS
+# budgets are unchanged.
+TEXT_BUDGET_BYTES = 36 * 1024
 DATA_BUDGET_BYTES = 1536
 BSS_BUDGET_BYTES = 320 * 1024
 

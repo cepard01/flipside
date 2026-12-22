@@ -59,8 +59,10 @@ int32_t flip_hal_read_encoder_delta(void)
     return d;
 }
 uint32_t flip_hal_read_adc(uint32_t channel) { (void)channel; return 2048; }
-uint32_t flip_hal_read_volume_pct(void) { return 800; }
-uint32_t flip_hal_ms(void) { return 0; }
+static uint32_t stub_volume = 800;
+static uint32_t stub_ms = 0;
+uint32_t flip_hal_read_volume_pct(void) { return stub_volume; }
+uint32_t flip_hal_ms(void) { return stub_ms; }
 uint32_t flip_hal_us(void) { return 0; }
 void flip_hal_wdt_feed(void) {}
 void flip_hal_wdt_stop(void) {}
@@ -201,6 +203,13 @@ static void render_di(double seconds, double *rms_out, int *peak_out,
     *dc_out = sum / total;
 }
 
+/* One button tap through the app input path (press + release). */
+static void tap_btn(uint32_t button)
+{
+    flip_app_handle_input(button, 0);
+    flip_app_handle_input(0, 0);
+}
+
 int main(void)
 {
     printf("flipside offline test\n");
@@ -290,27 +299,55 @@ int main(void)
         CHECK(tail_energy > 1000.0, "delay produces an audible tail");
     }
 
-    /* Input navigation. */
+    /* Input navigation: PLAY LEFT/RIGHT/PARA presets, HOME chain,
+     * encoder selection in SELECT, edit in EDIT / PLAY quick-edit. */
+    flip_app_init();
     flip_app_load_preset(0);
+    CHECK(flip_app_screen() == FLIP_SCREEN_PLAY &&
+          flip_app_edit_mode() == FLIP_MODE_SELECT,
+          "boot screen is PLAY/SELECT");
     flip_app_handle_input(FLIP_BTN_PARA, 0);
     CHECK(flip_preset_slot == 1, "PARA advances to next preset");
     flip_app_handle_input(FLIP_BTN_PARA, 0);   /* held: no retrigger */
     CHECK(flip_preset_slot == 1, "held PARA does not retrigger");
     flip_app_handle_input(0, 0);
-    flip_app_handle_input(FLIP_BTN_HOME, 0);
-    CHECK(flip_preset_slot == 0, "HOME goes to previous preset");
-    flip_app_handle_input(0, 0);
-    flip_app_handle_input(FLIP_BTN_RIGHT, 0);
+    tap_btn(FLIP_BTN_LEFT);
+    CHECK(flip_preset_slot == 0, "LEFT goes to previous preset");
+    tap_btn(FLIP_BTN_HOME);
+    CHECK(flip_app_screen() == FLIP_SCREEN_CHAIN &&
+          flip_app_edit_mode() == FLIP_MODE_SELECT &&
+          flip_preset_slot == 0,
+          "HOME opens CHAIN SELECT, no navigation");
+    tap_btn(FLIP_BTN_RIGHT);
+    CHECK(flip_app_selected_param() == FLIP_PARAM_BASS &&
+          flip_preset_slot == 0,
+          "RIGHT in CHAIN selects next parameter");
+    flip_app_handle_input(0, +1);
+    CHECK(flip_app_selected_param() == FLIP_PARAM_MID,
+          "encoder in SELECT moves selection");
+    tap_btn(FLIP_BTN_LEFT);
     CHECK(flip_app_selected_param() == FLIP_PARAM_BASS,
-          "RIGHT selects next parameter");
-    flip_app_handle_input(0, 0);
+          "LEFT in CHAIN selects previous parameter");
+    tap_btn(FLIP_BTN_PUSH);
+    CHECK(flip_app_edit_mode() == FLIP_MODE_EDIT,
+          "PUSH toggles SELECT to EDIT");
     int before = flip_app_param_value(FLIP_PARAM_BASS);
     flip_app_handle_input(0, +7);
     CHECK(flip_app_param_value(FLIP_PARAM_BASS) == before + 7,
-          "encoder edits selected parameter");
+          "encoder in EDIT edits selected parameter");
     flip_app_handle_input(0, -1000);
     CHECK(flip_app_param_value(FLIP_PARAM_BASS) == 0,
           "parameter clamps at minimum");
+    tap_btn(FLIP_BTN_HOME);
+    CHECK(flip_app_screen() == FLIP_SCREEN_PLAY &&
+          flip_app_edit_mode() == FLIP_MODE_SELECT,
+          "HOME returns to PLAY");
+    tap_btn(FLIP_BTN_PUSH);
+    CHECK(flip_app_screen() == FLIP_SCREEN_CHAIN &&
+          flip_app_edit_mode() == FLIP_MODE_EDIT &&
+          flip_app_selected_param() == FLIP_PARAM_BASS,
+          "PUSH in PLAY opens CHAIN EDIT on selected parameter");
+    tap_btn(FLIP_BTN_HOME);
 
     /* Tap tempo: two taps 500 ms apart -> 500 ms delay. */
     flip_app_tap_tempo(10000);
@@ -336,10 +373,10 @@ int main(void)
 
     /* DELAY_MS editing: 10 ms per detent, clamped 30..900. */
     flip_app_load_preset(0);
-    while (flip_app_selected_param() != FLIP_PARAM_DELAY_MS) {
-        flip_app_handle_input(FLIP_BTN_RIGHT, 0);
-        flip_app_handle_input(0, 0);
-    }
+    tap_btn(FLIP_BTN_HOME); /* CHAIN SELECT */
+    while (flip_app_selected_param() != FLIP_PARAM_DELAY_MS)
+        flip_app_handle_input(0, 1);
+    tap_btn(FLIP_BTN_PUSH); /* EDIT */
     {
         int ms0 = flip_app_param_value(FLIP_PARAM_DELAY_MS);
         flip_app_handle_input(0, 2);
@@ -351,10 +388,11 @@ int main(void)
         flip_app_handle_input(0, 1000);
         CHECK(flip_app_param_value(FLIP_PARAM_DELAY_MS) == 900,
               "delay ms clamps at 900");
-        flip_app_render_ui(); /* dirty marker + delay bar render */
+        flip_app_render_ui(); /* chain EDIT render, dirty header */
     }
 
-    /* PLUS/MINUS edit master without moving the selection. */
+    /* PLUS/MINUS edit master without moving the selection
+     * (still in CHAIN EDIT from the delay section). */
     {
         uint8_t sel = flip_app_selected_param();
         uint32_t vol0 = flip_master_volume;
@@ -371,30 +409,26 @@ int main(void)
         CHECK(flip_app_selected_param() ==
                   (uint8_t)((sel + FLIP_PARAM_COUNT - 1) %
                             FLIP_PARAM_COUNT),
-              "LEFT selects previous parameter");
+              "LEFT in EDIT selects previous, mode kept");
     }
 
     /* Save chord + bank load: edit, chord-save, navigate away and
      * back, reboot; the stored value must survive all three. */
     stub_flash_reset();
-    flip_app_init();
+    flip_app_init(); /* PLAY, DRIVE selected */
     flip_app_load_preset(0);
-    while (flip_app_selected_param() != FLIP_PARAM_DRIVE) {
-        flip_app_handle_input(FLIP_BTN_RIGHT, 0);
-        flip_app_handle_input(0, 0);
-    }
-    flip_app_handle_input(0, 11); /* drive 25 -> 36, dirty */
+    flip_app_handle_input(0, 11); /* quick-edit drive 25 -> 36 */
     CHECK(flip_app_preset_dirty() &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 36,
           "edit before chord save");
+    tap_btn(FLIP_BTN_HOME); /* CHAIN: chord saves only here */
     flip_app_handle_input(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     flip_app_handle_input(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     flip_app_handle_input(0, 0);
     CHECK(!flip_app_preset_dirty(), "LEFT+RIGHT chord saves once");
-    flip_app_handle_input(FLIP_BTN_PARA, 0);
-    flip_app_handle_input(0, 0);
-    flip_app_handle_input(FLIP_BTN_HOME, 0);
-    flip_app_handle_input(0, 0);
+    tap_btn(FLIP_BTN_HOME); /* PLAY */
+    tap_btn(FLIP_BTN_PARA);
+    tap_btn(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0 &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 36,
           "navigation reloads stored preset from bank");
@@ -417,6 +451,7 @@ int main(void)
     flip_app_handle_input(0, 3);
     CHECK(flip_app_save_preset() < 0 && flip_app_preset_dirty(),
           "save with closed bank fails, edit kept dirty");
+    tap_btn(FLIP_BTN_HOME); /* CHAIN */
     flip_app_handle_input(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     flip_app_handle_input(0, 0);
     CHECK(flip_preset_slot == 0, "chord with closed bank is safe");
@@ -438,6 +473,77 @@ int main(void)
     CHECK(flip_app_param_value(flip_app_selected_param()) == 61,
           "main_iter edits from HAL encoder");
     flip_app_load_preset(0);
+
+    /* Volume pot runtime trim + overlay: baseline adoption,
+     * deadband, expiry, exact integer trim, preset untouched. */
+    {
+        int16_t in[FLIP_BLOCK_SIZE], out_full[FLIP_BLOCK_SIZE];
+        int16_t out_half[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) in[i] = 10000;
+        stub_buttons = 0;
+        stub_encoder = 0;
+        stub_ms = 0;
+        stub_volume = 1000;
+        flip_app_init();
+        CHECK(flip_app_pot_permille() == 1000 &&
+              !flip_app_overlay_visible(),
+              "pot trim unity before first sample");
+        (void)flip_app_main_iter(); /* baseline 1000 */
+        CHECK(flip_app_pot_permille() == 1000 &&
+              !flip_app_overlay_visible(),
+              "baseline sample adopted, no overlay");
+        flip_app_load_preset(0);
+        flip_fx_reset_tails(&flip_fx);
+        flip_app_process_block(in, in, out_full, out_r, FLIP_BLOCK_SIZE);
+        stub_volume = 500;
+        flip_app_init();
+        (void)flip_app_main_iter(); /* baseline 500, no overlay */
+        CHECK(flip_app_pot_permille() == 500 &&
+              !flip_app_overlay_visible(),
+              "chip-style baseline adopts real pot position");
+        flip_app_load_preset(0);
+        flip_fx_reset_tails(&flip_fx);
+        flip_app_process_block(in, in, out_half, out_r, FLIP_BLOCK_SIZE);
+        bool half_ok = true, nonzero = false;
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+            if (out_half[i] != out_full[i] / 2) half_ok = false;
+            if (out_full[i] != 0) nonzero = true;
+        }
+        CHECK(nonzero && half_ok,
+              "pot trim scales output by exactly pot/1000");
+        CHECK(!flip_app_preset_dirty() &&
+              flip_master_volume == 800,
+              "pot trim leaves preset MASTER untouched");
+        /* Deadband + expiry on the stub clock. */
+        stub_volume = 512; /* +12 from accepted 500 */
+        (void)flip_app_main_iter();
+        CHECK(flip_app_pot_permille() == 500 &&
+              !flip_app_overlay_visible(),
+              "deadband: +12 permille silent");
+        stub_volume = 513; /* +13 */
+        (void)flip_app_main_iter();
+        CHECK(flip_app_pot_permille() == 513 &&
+              flip_app_overlay_visible(),
+              "deadband: +13 permille updates gain + overlay");
+        stub_ms += 1199;
+        (void)flip_app_main_iter();
+        CHECK(flip_app_overlay_visible(), "overlay visible at +1199 ms");
+        stub_ms += 1;
+        (void)flip_app_main_iter();
+        CHECK(!flip_app_overlay_visible(), "overlay hidden at +1200 ms");
+        /* VOL+/- overlay shows preset master percent. */
+        tap_btn(FLIP_BTN_PLUS);
+        CHECK(flip_app_overlay_visible() && flip_master_volume == 850,
+              "VOL+ shows overlay, master +5");
+        stub_ms += 1200;
+        (void)flip_app_main_iter();
+        CHECK(!flip_app_overlay_visible(), "VOL overlay expires");
+        /* Restore stub defaults + clean app state. */
+        stub_volume = 800;
+        stub_ms = 0;
+        flip_app_init();
+        flip_app_load_preset(0);
+    }
 
     /* ---- Base hardening: extremes must saturate, never UB ---- */
     {
