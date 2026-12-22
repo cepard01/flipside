@@ -259,7 +259,6 @@ void flip_app_render_ui(void)
     const flip_color_t panel   = 0x0841; /* dark gray-blue */
     const flip_color_t fg      = 0xffff; /* white */
     const flip_color_t accent  = 0xffe0; /* yellow */
-    const flip_color_t red     = 0xf800;
 
     fb_clear(bg);
 
