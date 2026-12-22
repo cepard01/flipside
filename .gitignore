@@ -21,3 +21,6 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Operational tooling
+.numasec/

@@ -1,3 +1,6 @@
 [submodule "reverse-engineering/_repos/Pendel"]
 	path = reverse-engineering/_repos/Pendel
 	url = https://github.com/hugelton/Pendel.git
+[submodule "reverse-engineering/_repos/pocketonyx"]
+	path = reverse-engineering/_repos/pocketonyx
+	url = https://github.com/28spawn/Pocket-Onyx.git
