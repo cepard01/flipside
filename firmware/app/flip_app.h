@@ -54,6 +54,13 @@
  * loads the stored record, falling back to the factory preset when
  * the slot is empty or corrupt. Edits are explicit-save only: an
  * unsaved edit (UI shows "*") is discarded by navigating away.
+ * 40 user slots are exposed (P01..P40, stock user-slot parity);
+ * only 4 factory voicings exist, so an empty/corrupt slot N falls
+ * back to voicing N mod 4 (P01/P05/... CLEAN, P02/P06/... CRUNCH,
+ * P03/P07/... HIGH GAIN, P04/P08/... LEAD). Slots past P04 are
+ * named "USER NN" until saved; no 40-preset factory table is
+ * invented. The bank journal itself holds 128 slots; the app
+ * exposes the first 40.
  *
  * License: GPL-3.0-only (see LICENSE)
  */
@@ -69,6 +76,7 @@ extern "C" {
 
 #define FLIP_PRESET_NAME_LEN 16
 #define FLIP_FACTORY_PRESET_COUNT 4
+#define FLIP_USER_PRESET_COUNT 40
 
 typedef struct {
     char name[FLIP_PRESET_NAME_LEN];

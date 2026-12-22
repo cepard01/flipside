@@ -238,10 +238,11 @@ int main(void)
               == -8192, "alnk round trip negative");
 
     flip_app_init();
-    CHECK(flip_app_preset_count() >= 4, "at least 4 factory presets");
+    CHECK(flip_app_preset_count() == FLIP_USER_PRESET_COUNT,
+          "40 user preset slots exposed");
 
     double rms_by_preset[FLIP_FACTORY_PRESET_COUNT];
-    for (uint8_t s = 0; s < flip_app_preset_count(); s++) {
+    for (uint8_t s = 0; s < FLIP_FACTORY_PRESET_COUNT; s++) {
         flip_app_load_preset(s);
         flip_fx_reset_tails(&flip_fx);
         double rms, dc;

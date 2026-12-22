@@ -93,8 +93,8 @@ int main(void)
     /* Wrap both ways (FLIPSIDE design; stock wrap unobserved). */
     tap(FLIP_BTN_LEFT);
     tap(FLIP_BTN_LEFT);
-    CHECK(flip_preset_slot == FLIP_FACTORY_PRESET_COUNT - 1,
-          "LEFT wraps first -> last");
+    CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1,
+          "LEFT wraps P01 -> P40 (40 user slots)");
     tap(FLIP_BTN_RIGHT);
     CHECK(flip_preset_slot == 0, "RIGHT wraps last -> first");
     /* Navigation discards unsaved edits and clears dirty, and

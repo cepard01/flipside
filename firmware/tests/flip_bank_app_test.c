@@ -130,6 +130,50 @@ int main(void)
           "edit->save->reboot->load identical params");
     CHECK(!flip_app_preset_dirty(), "clean after reboot load");
 
+    /* 40 user slots: empty-bank fallback cycles the 4 factory
+     * voicings (slot N -> voicing N mod 4), slots past P04 are
+     * named USER NN, navigation wraps P40 <-> P01, and a saved
+     * high slot survives reboot. */
+    boot_fresh();
+    bool cycle_ok = flip_app_preset_count() == FLIP_USER_PRESET_COUNT;
+    for (uint8_t slot = 0; slot < FLIP_USER_PRESET_COUNT; slot++) {
+        flip_app_load_preset(slot);
+        if (flip_preset_slot != slot || flip_app_preset_dirty() ||
+            flip_app_param_value(FLIP_PARAM_DRIVE) !=
+                factory_drive[slot % FLIP_FACTORY_PRESET_COUNT])
+            cycle_ok = false;
+    }
+    CHECK(cycle_ok, "all 40 empty slots: voicing cycles, clean");
+    CHECK(strcmp(flip_app_current_preset()->name, "USER 40") == 0,
+          "empty P40 named USER 40");
+    tap(FLIP_BTN_RIGHT); /* PLAY: P40 -> P01 wrap */
+    CHECK(flip_preset_slot == 0, "RIGHT wraps P40 -> P01");
+    tap(FLIP_BTN_LEFT);
+    CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1,
+          "LEFT wraps P01 -> P40");
+    flip_app_edit_param(+7); /* DRIVE (LEAD voicing 80) -> 87 */
+    CHECK(flip_app_preset_dirty() &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 87,
+          "edit on P40 marks dirty");
+    tap(FLIP_BTN_HOME); /* CHAIN: chord saves high slot */
+    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
+    step(0, 0);
+    CHECK(!flip_app_preset_dirty(), "chord saves P40");
+    tap(FLIP_BTN_HOME); /* PLAY */
+    tap(FLIP_BTN_RIGHT); /* wrap to P01 */
+    tap(FLIP_BTN_LEFT);  /* back to P40: stored, not fallback */
+    CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1 &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 87 &&
+          strcmp(flip_app_current_preset()->name, "USER 40") == 0,
+          "navigation reloads stored P40");
+    reboot();
+    flip_app_load_preset(FLIP_USER_PRESET_COUNT - 1);
+    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 87 &&
+          !flip_app_preset_dirty(),
+          "stored P40 survives reboot");
+    flip_app_load_preset(FLIP_USER_PRESET_COUNT); /* wraps mod 40 */
+    CHECK(flip_preset_slot == 0, "load_preset(40) wraps to P01");
+
     /* Corrupt the only record's payload (NOR AND a byte to 0x00):
      * bank CRC rejects it, app falls back to factory. */
     boot_fresh();

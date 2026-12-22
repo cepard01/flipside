@@ -13,7 +13,7 @@ bring-up to prove).
 
 | Stock capability | FLIPSIDE base status | Notes / budget |
 |---|---|---|
-| 80 presets (40 factory + 40 user), banks | base-ready (4) | Preset schema v1 + 128-slot journal bank wired into the app (boot/navigation load, explicit LEFT+RIGHT save in CHAIN, factory fallback, power-loss atomic). 4 slots exposed today; bank region `[0x65000,0xA5000)` UNVERIFIED on hardware (loader must preserve it). |
+| 80 presets (40 factory + 40 user), banks | base-ready (40 user) | Preset schema v1 + 128-slot journal bank wired into the app (boot/navigation load, explicit LEFT+RIGHT save in CHAIN, factory fallback, power-loss atomic). 40 user slots exposed (P01..P40, wrap both ways, only current preset resident); only 4 factory voicings exist, so an empty/corrupt slot N falls back to voicing N mod 4 and slots past P04 are named `USER NN` until saved — no invented 40-preset factory table. Bank region `[0x65000,0xA5000)` UNVERIFIED on hardware (loader must preserve it). |
 | 6 module slots (FX/AMP/CAB/MOD/DLY/REV), reorderable | interface | Slot graph base: reorderable module IDs, tails bus outside slots, crossfade points defined. Current chain is fixed-order; graph execution is the next base step. |
 | 20 amp models | base-ready (3) | Drive models clean/crunch/high-gain in Q21; model = parameter set, adding models is data + voicing, not architecture. |
 | 20 cab sims + user IR loading | interface | FIR cab today (48 taps). IR region in flash layout; IR length budget: 512 taps @44.1kHz max by CPU (measure on chip), stored int16. |

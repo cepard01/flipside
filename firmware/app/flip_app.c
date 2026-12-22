@@ -20,7 +20,10 @@ uint32_t flip_master_volume = 800;
 #endif
 FLIP_POOL flip_fx_chain_t flip_fx;
 
-static flip_preset_t presets[FLIP_FACTORY_PRESET_COUNT];
+/* Only the current preset is resident; navigation reloads the
+ * target slot from the bank (or factory fallback), so exposing
+ * 40 slots costs no per-slot RAM. */
+static flip_preset_t current_preset;
 static uint8_t selected_param = FLIP_PARAM_DRIVE;
 static uint32_t prev_buttons = 0;
 /* UI state: boot PLAY; mode meaningful in CHAIN (PLAY quick-edit
@@ -74,7 +77,8 @@ static flip_fx_params_t base_params(void)
 static void make_factory_preset(uint8_t slot)
 {
     flip_fx_params_t p;
-    switch (slot) {
+    const char *name = "CLEAN";
+    switch (slot % FLIP_FACTORY_PRESET_COUNT) {
     case 0:
 
     p = base_params();
@@ -82,8 +86,7 @@ static void make_factory_preset(uint8_t slot)
     p.gate = 15; p.comp = 45;
     p.bass = 55; p.mid = 45; p.treble = 60;
     p.delay_mix = 18; p.reverb_mix = 35; p.reverb_decay = 55;
-    memcpy(presets[0].name, "CLEAN", sizeof("CLEAN"));
-    presets[0].fx = p;
+    name = "CLEAN";
 
         break;
     case 1:
@@ -92,8 +95,7 @@ static void make_factory_preset(uint8_t slot)
     p.gate = 25; p.comp = 20;
     p.bass = 58; p.mid = 62; p.treble = 55;
     p.delay_mix = 12; p.reverb_mix = 22; p.reverb_decay = 45;
-    memcpy(presets[1].name, "CRUNCH", sizeof("CRUNCH"));
-    presets[1].fx = p;
+    name = "CRUNCH";
 
         break;
     case 2:
@@ -103,8 +105,7 @@ static void make_factory_preset(uint8_t slot)
     p.bass = 62; p.mid = 38; p.treble = 60;
     p.eq_low = 55; p.eq_mid = 45; p.eq_high = 55;
     p.delay_mix = 8; p.reverb_mix = 15; p.reverb_decay = 40;
-    memcpy(presets[2].name, "HIGH GAIN", sizeof("HIGH GAIN"));
-    presets[2].fx = p;
+    name = "HIGH GAIN";
 
         break;
     case 3:
@@ -114,25 +115,24 @@ static void make_factory_preset(uint8_t slot)
     p.bass = 50; p.mid = 70; p.treble = 58;
     p.delay_ms = 460; p.delay_fb = 45; p.delay_mix = 32;
     p.reverb_mix = 40; p.reverb_decay = 65;
-    memcpy(presets[3].name, "LEAD", sizeof("LEAD"));
-    presets[3].fx = p;
+    name = "LEAD";
         break;
     default:
         break;
     }
+    current_preset.fx = p;
+    if (slot < FLIP_FACTORY_PRESET_COUNT)
+        snprintf(current_preset.name, FLIP_PRESET_NAME_LEN, "%s", name);
+    else
+        snprintf(current_preset.name, FLIP_PRESET_NAME_LEN,
+                 "USER %02u", (unsigned)slot + 1u);
 }
 
-static void make_factory_presets(void)
-{
-    for (uint8_t i = 0; i < FLIP_FACTORY_PRESET_COUNT; i++)
-        make_factory_preset(i);
-}
-
-uint8_t flip_app_preset_count(void) { return FLIP_FACTORY_PRESET_COUNT; }
+uint8_t flip_app_preset_count(void) { return FLIP_USER_PRESET_COUNT; }
 
 const flip_preset_t *flip_app_current_preset(void)
 {
-    return &presets[flip_preset_slot];
+    return &current_preset;
 }
 
 /* Load one slot from the bank; empty/corrupt/unavailable bank
@@ -144,10 +144,10 @@ static bool load_slot(uint8_t slot)
                        sizeof(serial_buf)) == FLIP_PRESET_SERIAL_SIZE &&
         flip_preset_deserialize(&preset_data, serial_buf,
                                 sizeof(serial_buf)) == 0) {
-        memcpy(presets[slot].name, preset_data.name,
+        memcpy(current_preset.name, preset_data.name,
                FLIP_PRESET_NAME_LEN);
-        presets[slot].name[FLIP_PRESET_NAME_LEN - 1] = '\0';
-        presets[slot].fx = preset_data.fx;
+        current_preset.name[FLIP_PRESET_NAME_LEN - 1] = '\0';
+        current_preset.fx = preset_data.fx;
         return true;
     }
     make_factory_preset(slot);
@@ -156,13 +156,13 @@ static bool load_slot(uint8_t slot)
 
 void flip_app_load_preset(uint8_t slot)
 {
-    flip_preset_slot = (uint8_t)(slot % FLIP_FACTORY_PRESET_COUNT);
+    flip_preset_slot = (uint8_t)(slot % FLIP_USER_PRESET_COUNT);
     bool stored = load_slot(flip_preset_slot);
     preset_dirty = false; /* unsaved edits are discarded on load */
-    flip_fx_set_params(&flip_fx, &presets[flip_preset_slot].fx);
-    flip_master_volume = (uint32_t)presets[flip_preset_slot].fx.master * 10u;
+    flip_fx_set_params(&flip_fx, &current_preset.fx);
+    flip_master_volume = (uint32_t)current_preset.fx.master * 10u;
     flip_log("flip_app: preset %u %s (%s)\n", flip_preset_slot + 1,
-             presets[flip_preset_slot].name,
+             current_preset.name,
              stored ? "bank" : "factory");
 }
 
@@ -172,9 +172,9 @@ int flip_app_save_preset(void)
     /* The app edits name+fx only; side B/scenes are not app state
      * yet, so a save stores fx as B and disabled scenes. */
     memset(&preset_data, 0, sizeof(preset_data));
-    memcpy(preset_data.name, presets[flip_preset_slot].name,
+    memcpy(preset_data.name, current_preset.name,
            FLIP_PRESET_NAME_LEN);
-    preset_data.fx = presets[flip_preset_slot].fx;
+    preset_data.fx = current_preset.fx;
     preset_data.fx_b = preset_data.fx;
     for (int i = 0; i < FLIP_SCENE_COUNT; i++)
         preset_data.scenes[i] = preset_data.fx;
@@ -196,7 +196,7 @@ flip_bank_t *flip_app_bank(void) { return bank_open ? &bank : NULL; }
 
 void flip_app_init(void)
 {
-    make_factory_presets();
+    make_factory_preset(0);
     /* Blank region formats; corrupt region (both headers invalid,
      * non-blank) stays closed: factory presets, saves fail, and
      * nothing is erased without an explicit factory reset. */
@@ -204,7 +204,7 @@ void flip_app_init(void)
                                    FLIP_BANK_HALF_SECTORS) == 0;
     if (!bank_open)
         flip_log("flip_app: preset bank unavailable, factory only\n");
-    flip_fx_init(&flip_fx, &presets[0].fx);
+    flip_fx_init(&flip_fx, &current_preset.fx);
     flip_preset_slot = 0;
     selected_param = FLIP_PARAM_DRIVE;
     prev_buttons = 0;
@@ -219,7 +219,7 @@ void flip_app_init(void)
     overlay_deadline_ms = 0;
     flip_app_load_preset(0);
     flip_log("flip_app: initialized, %u presets, bank %s\n",
-             FLIP_FACTORY_PRESET_COUNT, bank_open ? "open" : "closed");
+             FLIP_USER_PRESET_COUNT, bank_open ? "open" : "closed");
 }
 
 /* ------------------------------------------------------------------ */
@@ -295,7 +295,7 @@ static uint8_t *param_ptr(flip_fx_params_t *p, uint8_t param)
 
 int flip_app_param_value(uint8_t param)
 {
-    flip_fx_params_t *p = &presets[flip_preset_slot].fx;
+    flip_fx_params_t *p = &current_preset.fx;
     if (param == FLIP_PARAM_DELAY_MS) return p->delay_ms;
     uint8_t *v = param_ptr(p, param);
     return v ? *v : 0;
@@ -306,7 +306,7 @@ void flip_app_edit_param(int32_t delta)
     /* Clamp delta first: extreme encoder values must not overflow int. */
     if (delta > 1000) delta = 1000;
     if (delta < -1000) delta = -1000;
-    flip_fx_params_t *p = &presets[flip_preset_slot].fx;
+    flip_fx_params_t *p = &current_preset.fx;
     if (selected_param == FLIP_PARAM_DELAY_MS) {
         int v = (int)p->delay_ms + (int)delta * 10;
         if (v < 30) v = 30;
@@ -328,7 +328,7 @@ void flip_app_edit_param(int32_t delta)
 void flip_app_tap_tempo(uint32_t now_ms)
 {
     uint16_t ms = flip_fx_tap_tempo(&flip_fx, now_ms);
-    presets[flip_preset_slot].fx.delay_ms = ms;
+    current_preset.fx.delay_ms = ms;
     preset_dirty = true;
 }
 
@@ -408,7 +408,7 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
          * on the chord's own edges. */
         if (!chord_suppress && (pressed & FLIP_BTN_LEFT)) {
             flip_app_load_preset((uint8_t)(flip_preset_slot +
-                                           FLIP_FACTORY_PRESET_COUNT - 1));
+                                           FLIP_USER_PRESET_COUNT - 1));
         }
         if (!chord_suppress && (pressed & FLIP_BTN_RIGHT)) {
             flip_app_load_preset((uint8_t)(flip_preset_slot + 1));
@@ -576,9 +576,9 @@ static void render_header(flip_color_t panel, flip_color_t fg,
     fb_rect(0, 0, FB_W, 40, panel);
     fb_puts(8, 6, "FLIP", cyan, panel, 2);
     fb_puts(8 + 4 * 12, 6, "SIDE", orange, panel, 2);
-    snprintf(buf, sizeof(buf), "%02u/%02u", flip_preset_slot + 1,
-             FLIP_FACTORY_PRESET_COUNT);
-    fb_puts(FB_W - 8 - 5 * 12, 6, buf, fg, panel, 2);
+    snprintf(buf, sizeof(buf), "P%02u/%02u", flip_preset_slot + 1,
+             FLIP_USER_PRESET_COUNT);
+    fb_puts(FB_W - 8 - 6 * 12, 6, buf, fg, panel, 2);
 }
 
 static void render_play(flip_color_t bg, flip_color_t panel,
