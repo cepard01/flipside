@@ -1,24 +1,45 @@
 # SFC encryption — research notes (what blocks flashing)
 
-Status: **not implemented, not understood well enough to fake.**
-Packages from `tools/make_fwsc.py` are plaintext (`encrypted=false`)
-and must not be flashed to a real unit.
+Status (2026-12-22): **algorithm documented and implemented in the
+packager (`--encrypt`), but NOT verified against a captured vector and
+NOT a vendor-format package. Flashing remains blocked.**
 
-Known from the reverse-engineering notes in this repo
-(`reverse-engineering/notes/`): the JLFS head + app layout, chip key
-0x980F, OTA staging at 0xB8000, and that stock/Onyx/Pendel installers
-deal with an encrypted app area (SFC). Unknown: the exact cipher,
-key derivation, nonce/IV placement, and whether the loader verifies
-a signature beyond CRCs.
+## What is documented
 
-What would unblock it, in order:
-1. Capture a stock `.fwsc` and a known-plaintext app, diff structure.
-2. Confirm cipher/mode from loader behavior or BSP sources (study
-   only; original implementation).
-3. Implement encrypt+decrypt in the packager with round-trip tests
-   against captured vectors.
-4. Verify on a sacrificial unit with full backup + rehearsed recovery
-   before any user-facing install path exists.
+From `reverse-engineering/notes/03-onyx-platform.md` and
+`reverse-engineering/firmware-analysis/REVERSE_ENGINEERING_ANALYSIS.md`:
+SFC is a self-inverse XOR stream over the app area in 32-byte blocks.
+A block at flash address `A` starts with key
+`k0 = 0x980F ^ (((A - 0x4000) >> 2) & 0xFFFF)`; each byte is XORed with
+`k & 0xFF`, then `k = ((k << 1) ^ (0x1021 if k & 0x8000 else 0)) & 0xFFFF`
+(same 0x1021 LFSR family as the JLFS/UFW ENC headers). No nonce/IV; the
+address seeds each block. Chip key `0x980F` is both the XOR seed base
+and the chip identity (from `isd_config.ini`); how the `isd_config`
+blob derives `0x980F` is not specified in the notes. The RE analysis
+reports decoding a real Onyx package with all app-area CRCs matching —
+strong evidence for decoding, but no plaintext/ciphertext vector is
+committed in this repo, so it is not reproducible from the repo alone.
 
-Until then the packager's job is container correctness only: layout,
-manifest, CRC/SHA, NOR install simulation, parser fuzzing.
+`tools/make_fwsc.py` implements this as original code (`sfc_crypt`,
+opt-in `--encrypt`, manifest `encrypted=true`, parser decrypts and
+validates CRC/SHA/padding). Tests pin the documented formula
+(hand-computed keystream) and round-trips only.
+
+## What still blocks flashing
+
+1. **Container is not the vendor format.** A real `.fwsc` is a product
+   marker wrapper over a JieLi UFW container (`flash.bin` + `ota.bin`
+   loader, SPL `uboot.boot`, `isd_config.ini`, `app_area_head`,
+   `cfg_tool.bin`). Our package is head+app with a FLIPSIDE manifest;
+   no real loader is known to accept it.
+2. **No captured vector** proving SFC encode matches a stock/Onyx
+   package byte-for-byte.
+3. Unknowns: chip-key derivation from `isd_config`, signature checks
+   beyond CRCs, product-marker acceptance, and divergent app-area
+   limits (0xA5000 FLIPSIDE/Pendel, 0xB5000 stock, 0x86000 Onyx pkg).
+4. Safety: full 1 MiB backup twice byte-compared, protected regions
+   (BTIF/OTP/USR/key_mac) untouched, rehearsed recovery
+   (jl-uboot-tool / RP2040 transporter) — see `flash-safety.md`.
+
+Until all of that closes, the packager's job is container correctness
+plus a documented-algorithm SFC codec. Do not flash its output.

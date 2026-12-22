@@ -30,6 +30,8 @@
 #include <stdbool.h>
 #include <stdarg.h>
 #include <string.h>
+#include <stdio.h>
+#include "flip_app.h"
 
 /* ========================================================================
  *  JieLi pi32v2 register definitions (from pendel-bsp fm1_cc.h, fm1_gpio.h, etc.)
@@ -40,17 +42,20 @@
 #define REG8(a)         (*(volatile uint8_t *)(a))
 
 /* GPIO port base addresses (FM1) */
+/* GPIO: one 0x40 block per port at 0x50000 + p*0x40 (PA-MOD:
+ * pendel-bsp fm1_gpio.h, MPL-2.0). An earlier 0x20-stride map here
+ * addressed the wrong registers for every port except PA. */
 #define FM1_PA          0x50000u
-#define FM1_PB          0x50020u
-#define FM1_PC          0x50040u
-#define FM1_PH          0x500E0u
+#define FM1_PB          0x50040u
+#define FM1_PC          0x50080u
+#define FM1_PH          0x501C0u
 
 #define FM1_OUT         0x00u
-#define FM1_DIR         0x04u
-#define FM1_DIE         0x08u
-#define FM1_PU          0x0Cu
-#define FM1_PD          0x10u
-#define FM1_IN          0x14u
+#define FM1_IN          0x04u
+#define FM1_DIR         0x08u
+#define FM1_DIE         0x0Cu
+#define FM1_PU          0x10u
+#define FM1_PD          0x14u
 
 #define FM1_PR(port, reg)   REG32((port) + (reg))
 
@@ -81,9 +86,13 @@
 #define SPI1_CON_R      REG32(SPI1_BASE + 0x00u)
 #define SPI1_BUF_R      REG32(SPI1_BASE + 0x08u)
 
-/* SARADC */
-#define SARADC_CON      REG32(0x13E00u)
-#define SARADC_DAT      REG32(0x13E04u)
+/* SARADC: CON 0x13100 / RES 0x13104 (pendel-bsp fm1_adc.h).
+ * NOTE: 0x13E00/0x13E04 are the P33 mailbox, not the ADC. */
+#define SARADC_CON      REG32(0x13100u)
+#define SARADC_RES      REG32(0x13104u)
+#define FM1_WLA_CON0    REG32(0x11900u)
+#define SARADC_CH_VOLUME 2u   /* PA10 */
+#define SARADC_CH_BATTERY 9u  /* PC10 */
 
 /* Interrupts (from fm1_irq.h) */
 #define FM1_VEC         ((volatile uint32_t *)0x01C7FE00u)
@@ -119,6 +128,10 @@ static inline void irq_restore(uint32_t v) { __asm__ volatile("icfg = %0" :: "r"
 #define FM1_P33_DAT     REG32(0x13E0Cu)
 #define FM1_P3_WDT_CON  0x80u
 
+static void fm1_wdt_arm(uint8_t t);
+static void saradc_poll(void);
+static void fm1_wdt_stop(void);
+
 /* ========================================================================
  *  Audio double-buffer (32-frame half, 2 halves = 64 frames, stereo int32)
  * ======================================================================== */
@@ -138,23 +151,36 @@ static bool audio_running = false;
  *  LCD / SPI1 helpers
  * ======================================================================== */
 
+/* PA-MOD: SPI1 register protocol adapted from pendel-bsp
+ * pa_lcd_hw.h (MPL-2.0), verified on a Pocket AMP unit there
+ * (2026-11-01): SPI1 CON 0x11D00, BAUD 0x11D04, BUF 0x11D08,
+ * ADR 0x11D0C, CNT 0x11D10; CS PB1, D/C PB5, PB6 out, PB7 in,
+ * PA9 backlight on = low, IOMAP left at reset. Command = BUF write,
+ * data = DMA from RAM (ADR/CNT), done = CON bit15, clear bit14.
+ * Define FLIP_LCD_BITBANG for the old GPIO bit-bang fallback
+ * (PB3=SCK, PB2=MOSI, pins UNVERIFIED). */
+#define SPI1_BAUD_R     REG32(SPI1_BASE + 0x04u)
+#define SPI1_ADR_R      REG32(SPI1_BASE + 0x0Cu)
+#define SPI1_CNT_R      REG32(SPI1_BASE + 0x10u)
+
+static uint32_t lcd_timeouts __attribute__((unused));
+
 static void spi1_init(void)
 {
-    /* Configure SPI1 pins: PB1=CS, PB5=DC, PA9=BL (backlight) */
-    /* PB1 output (CS), PB5 output (DC) */
-    FM1_PR(FM1_PB, FM1_DIR) &= ~((1u << 1) | (1u << 5));
-    FM1_PR(FM1_PB, FM1_DIE) |= ((1u << 1) | (1u << 5));
-    FM1_PR(FM1_PB, FM1_OUT) |= (1u << 1);   /* CS high (inactive) */
+    /* CS PB1, D/C PB5, PB6 outputs; PB7 input (bus side) */
+    FM1_PR(FM1_PB, FM1_OUT) |= (1u << 1);
+    FM1_PR(FM1_PB, FM1_OUT) &= ~((1u << 5) | (1u << 6));
+    FM1_PR(FM1_PB, FM1_DIR) &= ~((1u << 1) | (1u << 5) | (1u << 6));
+    FM1_PR(FM1_PB, FM1_DIR) |= (1u << 7);
 
-    /* PA9 output (backlight, active-low) */
+    /* PA9 backlight, on = low */
+    FM1_PR(FM1_PA, FM1_OUT) &= ~(1u << 9);
     FM1_PR(FM1_PA, FM1_DIR) &= ~(1u << 9);
-    FM1_PR(FM1_PA, FM1_DIE) |= (1u << 9);
-    FM1_PR(FM1_PA, FM1_OUT) |= (1u << 9);   /* backlight off initially */
 
-    /* Configure SPI1 hardware registers */
-    /* SPI1 on JieLi: need to check exact register map.
-     * For LCD init, we'll use bit-banged SPI on PB1/PB5/PB3/PB2.
-     * Framebuffer can use DMA later. */
+#ifndef FLIP_LCD_BITBANG
+    SPI1_CON_R = 0x4021u;   /* SPI1 master (bsp value) */
+    SPI1_BAUD_R = 1u;       /* clock = lsb / (BAUD + 1) */
+#endif
 }
 
 static inline void spi1_cs_low(void)  { FM1_PR(FM1_PB, FM1_OUT) &= ~(1u << 1); }
@@ -162,31 +188,81 @@ static inline void spi1_cs_high(void) { FM1_PR(FM1_PB, FM1_OUT) |=  (1u << 1); }
 static inline void spi1_dc_cmd(void)  { FM1_PR(FM1_PB, FM1_OUT) &= ~(1u << 5); }
 static inline void spi1_dc_data(void) { FM1_PR(FM1_PB, FM1_OUT) |=  (1u << 5); }
 
+#ifdef FLIP_LCD_BITBANG
 static void spi1_write_byte(uint8_t b)
 {
-    /* Bit-bang SPI on PB3=SCK, PB2=MOSI (need to verify pins from SDK) */
     for (int i = 7; i >= 0; i--) {
-        FM1_PR(FM1_PB, FM1_OUT) &= ~(1u << 3); /* SCK low */
-        if (b & (1u << i)) FM1_PR(FM1_PB, FM1_OUT) |= (1u << 2);  /* MOSI */
+        FM1_PR(FM1_PB, FM1_OUT) &= ~(1u << 3);
+        if (b & (1u << i)) FM1_PR(FM1_PB, FM1_OUT) |= (1u << 2);
         else FM1_PR(FM1_PB, FM1_OUT) &= ~(1u << 2);
-        FM1_PR(FM1_PB, FM1_OUT) |= (1u << 3);  /* SCK high */
+        FM1_PR(FM1_PB, FM1_OUT) |= (1u << 3);
     }
 }
+#else
+static void spi1_wait(void)
+{
+    uint32_t n;
+    for (n = 0; n < 4000000u && !(SPI1_CON_R & 0x8000u); n++) { }
+    if (n == 4000000u) lcd_timeouts++;
+    SPI1_CON_R |= 0x4000u;
+}
+#endif
 
 static void lcd_write_cmd(uint8_t cmd)
 {
-    spi1_cs_low();
     spi1_dc_cmd();
+    spi1_cs_low();
+#ifdef FLIP_LCD_BITBANG
     spi1_write_byte(cmd);
+#else
+    SPI1_CON_R |= 0x4000u;
+    SPI1_BUF_R = cmd;
+    spi1_wait();
+#endif
     spi1_cs_high();
 }
 
 static void lcd_write_data(const uint8_t *data, uint32_t len)
 {
-    spi1_cs_low();
+    if (len == 0) return;
+#ifndef FLIP_LCD_BITBANG
+    /* DMA source must be RAM, not XIP .rodata: stage small args. */
+    static uint8_t lcd_arg_ram[32];
+    if (len <= sizeof(lcd_arg_ram)) {
+        for (uint32_t i = 0; i < len; i++) lcd_arg_ram[i] = data[i];
+        data = lcd_arg_ram;
+    }
+#endif
     spi1_dc_data();
+    spi1_cs_low();
+#ifdef FLIP_LCD_BITBANG
     for (uint32_t i = 0; i < len; i++) spi1_write_byte(data[i]);
+#else
+    SPI1_CON_R |= 0x4000u;
+    SPI1_ADR_R = (uint32_t)(uintptr_t)data;
+    SPI1_CNT_R = len;
+    spi1_wait();
+#endif
     spi1_cs_high();
+}
+
+/* Row staging for DMA: RGB565 must go out high byte first, so pixels
+ * are byte-swapped into RAM one row at a time (max 240 px). */
+static uint8_t lcd_row[240 * 2];
+
+static void lcd_write_pixels(const flip_color_t *pixels, uint32_t count,
+                             uint16_t row_width)
+{
+    while (count > 0) {
+        uint32_t chunk = count > row_width ? row_width : count;
+        for (uint32_t i = 0; i < chunk; i++) {
+            lcd_row[2u * i] = (uint8_t)(pixels[i] >> 8);
+            lcd_row[2u * i + 1u] = (uint8_t)(pixels[i] & 0xFFu);
+        }
+        lcd_write_data(lcd_row, chunk * 2u);
+        pixels += chunk;
+        count -= chunk;
+    }
 }
 
 /* LCD init sequence from pa_lcd_init.h (PA-MOD: adapted for flipside HAL) */
@@ -219,12 +295,23 @@ static const struct {
     { 0x21, 0, { 0 } },                                     /* inversion on */
 };
 
+static void lcd_delay_ms(uint32_t ms)
+{
+    uint32_t t0 = FM1_T4_CNT;
+    while (FM1_T4_CNT - t0 < ms * 24000u) { }
+}
+
 static void lcd_init_sequence(void)
 {
+    /* Wrapper per pendel-bsp pa caller: 50 ms, SWRESET, 150 ms, table.
+     * Table itself UNVERIFIED (see docs/hal-status.md). */
+    lcd_delay_ms(50);
+    lcd_write_cmd(0x01);
+    lcd_delay_ms(150);
     for (size_t i = 0; i < sizeof(lcd_init_seq) / sizeof(lcd_init_seq[0]); i++) {
         if (lcd_init_seq[i].cmd == 0xFF) {
             /* Delay special command */
-            for (volatile uint32_t d = 0; d < (uint32_t)lcd_init_seq[i].len * 24000; d++);
+            lcd_delay_ms(lcd_init_seq[i].len);
         } else {
             lcd_write_cmd(lcd_init_seq[i].cmd);
             if (lcd_init_seq[i].len > 0) {
@@ -343,6 +430,7 @@ static inline int fl_wait_ready(uint32_t max_us, uint32_t *took_us)
     }
 }
 
+static inline void fl_reset_busy(void) __attribute__((unused));
 static inline void fl_reset_busy(void)
 {
     uint32_t t0;
@@ -379,11 +467,10 @@ static int fl_erase4k_ram(uint32_t off, uint32_t *took_us)
     if ((off & 0xFFFu))
         return -2;
     if (!took_us) return -3;
-    { int rc = fl_enter(&s); if (rc) return rc; }
+    { int erc = fl_enter(&s); if (erc) return erc; }
     fl_wren();
     if (!(fl_rdsr(0x05) & 2u)) rc = -3;           /* WEL did not set */
     else {
-        uint32_t issued = FM1_T4_CNT;
         fl_cs(0); fl_tx(0x20); fl_addr(off); fl_cs(1);
         fl_inval(off, 4096u);
         rc = fl_wait_ready(500000u, took_us);
@@ -397,11 +484,10 @@ static int fl_prog_ram(uint32_t off, const uint8_t *src, uint32_t n, uint32_t *t
     fl_saved_t s; int rc; uint32_t i;
     if (n == 0 || n > 256u || ((off & 0xFFu) + n) > 256u) return -2;    /* one page, no wrap */
     if (!src || !took_us) return -3;
-    { int rc = fl_enter(&s); if (rc) return rc; }
+    { int erc = fl_enter(&s); if (erc) return erc; }
     fl_wren();
     if (!(fl_rdsr(0x05) & 2u)) rc = -3;
     else {
-        uint32_t issued = FM1_T4_CNT;
         fl_cs(0); fl_tx(0x02); fl_addr(off);
         for (i = 0; i < n; i++) fl_tx(src[i]);
         fl_cs(1);
@@ -416,7 +502,7 @@ static int fl_read_ram(uint32_t off, uint8_t *dst, uint32_t n)
 {
     fl_saved_t s; uint32_t i;
     if (!dst) return -3;
-    { int rc = fl_enter(&s); if (rc) return rc; }
+    { int erc = fl_enter(&s); if (erc) return erc; }
     fl_cs(0); fl_tx(0x0B); fl_addr(off); fl_tx(0xFF);
     for (i = 0; i < n; i++) dst[i] = fl_rx();
     fl_cs(1);
@@ -546,11 +632,15 @@ int flip_hal_init(void)
     FM1_PR(FM1_PC, FM1_DIE) |= (1u << 0) | (1u << 1);
     FM1_PR(FM1_PC, FM1_PU)  |= (1u << 0) | (1u << 1);
 
-    /* ADC pins */
+    /* ADC pins: analog inputs, digital input and pulls OFF */
     FM1_PR(FM1_PA, FM1_DIR) |= (1u << 10);
-    FM1_PR(FM1_PA, FM1_DIE) |= (1u << 10);
+    FM1_PR(FM1_PA, FM1_DIE) &= ~(1u << 10);
+    FM1_PR(FM1_PA, FM1_PU)  &= ~(1u << 10);
+    FM1_PR(FM1_PA, FM1_PD)  &= ~(1u << 10);
     FM1_PR(FM1_PC, FM1_DIR) |= (1u << 10);
-    FM1_PR(FM1_PC, FM1_DIE) |= (1u << 10);
+    FM1_PR(FM1_PC, FM1_DIE) &= ~(1u << 10);
+    FM1_PR(FM1_PC, FM1_PU)  &= ~(1u << 10);
+    FM1_PR(FM1_PC, FM1_PD)  &= ~(1u << 10);
 
     /* Initialize SPI1 for LCD */
     spi1_init();
@@ -640,8 +730,10 @@ void flip_hal_deinit(void)
 
 int flip_hal_run(void)
 {
+    uint32_t iter = 0;
     while (1) {
         flip_hal_wdt_feed();
+        if ((iter++ & 0x3FFu) == 0) saradc_poll();
 
         uint32_t a = ~FM1_PR(FM1_PA, FM1_IN);
         uint32_t h = ~FM1_PR(FM1_PH, FM1_IN);
@@ -725,22 +817,15 @@ int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const fli
     if (w == 0 || h == 0) return 0;
 
     lcd_write_cmd(0x2A);
-    uint8_t caset[4] = {0x00, x, 0x00, x + w - 1};
+    uint8_t caset[4] = {0x00, (uint8_t)x, 0x00, (uint8_t)(x + w - 1)};
     lcd_write_data(caset, 4);
 
     lcd_write_cmd(0x2B);
-    uint8_t raset[4] = {0x00, y + 40, 0x00, y + h - 1 + 40};
+    uint8_t raset[4] = {0x00, (uint8_t)(y + 40), 0x00, (uint8_t)(y + h - 1 + 40)};
     lcd_write_data(raset, 4);
 
     lcd_write_cmd(0x2C);
-    spi1_cs_low();
-    spi1_dc_data();
-    for (uint32_t i = 0; i < (uint32_t)w * h; i++) {
-        uint16_t px = pixels[i];
-        spi1_write_byte(px >> 8);
-        spi1_write_byte(px & 0xFF);
-    }
-    spi1_cs_high();
+    lcd_write_pixels(pixels, (uint32_t)w * h, w);
     return 0;
 }
 
@@ -753,15 +838,336 @@ int flip_lcd_clear(flip_color_t color)
     uint8_t raset[4] = {0x00, 40, 0x01, 0x17};
     lcd_write_data(raset, 4);
     lcd_write_cmd(0x2C);
-    spi1_cs_low();
-    spi1_dc_data();
-    uint8_t hi = color >> 8;
-    uint8_t lo = color & 0xFF;
-    for (uint32_t i = 0; i < 240 * 240; i++) {
-        spi1_write_byte(hi);
-        spi1_write_byte(lo);
+    for (uint32_t i = 0; i < 240; i++) {
+        lcd_row[2u * i] = (uint8_t)(color >> 8);
+        lcd_row[2u * i + 1u] = (uint8_t)(color & 0xFFu);
     }
-    spi1_cs_high();
+    for (uint32_t row = 0; row < 240; row++)
+        lcd_write_data(lcd_row, 240u * 2u);
     return 0;
 }
 
+
+/* ---- Logging ----
+ * No UART/USB-CDC console is brought up on chip yet, so logging is a
+ * deliberate no-op (not fake output). Wire this to CDC once the USB
+ * device stack exists; see docs/hal-status.md. */
+void flip_log(const char *fmt, ...)
+{
+    (void)fmt;
+}
+
+void flip_log_hex(const uint8_t *data, uint32_t len)
+{
+    (void)data;
+    (void)len;
+}
+
+/* ---- Entry point ----
+ * UNVERIFIED on hardware: assumes the mask-ROM/loader hands over with
+ * a valid stack and .data/.bss already set up (crt0 duties). A real
+ * crt0 (stack setup, .data copy, .bss clear) is still TODO before any
+ * flashing attempt; this only makes the cross link complete. */
+void _start(void); /* entry, defined below */
+void _start(void)
+{
+    if (flip_hal_init() != 0) {
+        for (;;) { }
+    }
+    flip_app_init();
+    (void)flip_hal_run();
+    for (;;) { }
+}
+
+/* ---- Minimal snprintf ----
+ * The vendor pi32v2 libc has no snprintf/vsnprintf (verified with nm
+ * on lib/r3/libc.a, 2026-12-22). flip_app uses "%02u/%02u" and
+ * "%s %d"; this original implementation covers %s %c %d %i %u %x %X
+ * %% with optional 0-padding width. Returns chars that would be
+ * written, always NUL-terminates when size > 0. */
+static int flip_fmt_uint(char *out, size_t size, size_t pos,
+                         uint32_t v, unsigned base, int upper,
+                         int width, int zero_pad)
+{
+    char digits[10];
+    int n = 0;
+    if (v == 0) digits[n++] = '0';
+    while (v != 0) {
+        uint32_t d = v % base;
+        digits[n++] = (char)(d < 10 ? '0' + (int)d
+                                    : (upper ? 'A' : 'a') + (int)d - 10);
+        v /= base;
+    }
+    for (int pad = width - n; pad > 0; pad--) {
+        if (pos + 1 < size) out[pos] = zero_pad ? '0' : ' ';
+        pos++;
+    }
+    while (n > 0) {
+        if (pos + 1 < size) out[pos] = digits[--n];
+        else n--;
+        pos++;
+    }
+    return (int)pos;
+}
+
+int vsnprintf(char *out, size_t size, const char *fmt, va_list ap)
+{
+    size_t pos = 0;
+    if (!fmt || (size > 0 && !out)) return -1;
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') {
+            if (pos + 1 < size) out[pos] = *p;
+            pos++;
+            continue;
+        }
+        p++;
+        if (*p == '%') {
+            if (pos + 1 < size) out[pos] = '%';
+            pos++;
+            continue;
+        }
+        int zero_pad = 0;
+        int width = 0;
+        if (*p == '0') { zero_pad = 1; p++; }
+        while (*p >= '0' && *p <= '9') {
+            width = width * 10 + (*p - '0');
+            p++;
+        }
+        switch (*p) {
+        case 's': {
+            const char *s = va_arg(ap, const char *);
+            if (!s) s = "(null)";
+            int len = 0;
+            while (s[len]) len++;
+            for (int pad = width - len; pad > 0; pad--) {
+                if (pos + 1 < size) out[pos] = ' ';
+                pos++;
+            }
+            while (*s) {
+                if (pos + 1 < size) out[pos] = *s;
+                pos++;
+                s++;
+            }
+            break;
+        }
+        case 'c': {
+            int c = va_arg(ap, int);
+            if (pos + 1 < size) out[pos] = (char)c;
+            pos++;
+            break;
+        }
+        case 'd':
+        case 'i': {
+            int32_t v = va_arg(ap, int);
+            uint32_t uv;
+            if (v < 0) {
+                if (pos + 1 < size) out[pos] = '-';
+                pos++;
+                if (width > 0) width--;
+                uv = (uint32_t)(-(v + 1)) + 1u;
+            } else {
+                uv = (uint32_t)v;
+            }
+            pos = (size_t)flip_fmt_uint(out, size, pos, uv, 10, 0,
+                                        width, zero_pad);
+            break;
+        }
+        case 'u':
+            pos = (size_t)flip_fmt_uint(out, size, pos,
+                                        va_arg(ap, unsigned), 10, 0,
+                                        width, zero_pad);
+            break;
+        case 'x':
+        case 'X':
+            pos = (size_t)flip_fmt_uint(out, size, pos,
+                                        va_arg(ap, unsigned), 16,
+                                        *p == 'X', width, zero_pad);
+            break;
+        default:
+            if (pos + 1 < size) out[pos] = '%';
+            pos++;
+            if (*p) {
+                if (pos + 1 < size) out[pos] = *p;
+                pos++;
+            }
+            break;
+        }
+        if (!*p) break;
+    }
+    if (size > 0) out[pos < size ? pos : size - 1] = '\0';
+    return (int)pos;
+}
+
+int snprintf(char *out, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(out, size, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+/* ---- P33 mailbox + watchdog ----
+ * PA-MOD: adapted from pendel-bsp fm1_sys.h (MPL-2.0, Leo Kuroshita /
+ * Hügelton Instruments) for the flipside HAL. Register protocol:
+ * CS via P33_CON bits 0/8, byte transfer via P33_DAT + CON bit4,
+ * busy = CON bit1. UNVERIFIED on flipside hardware. */
+static uint8_t p33_xfer(uint8_t b)
+{
+    uint32_t n = 100000u;
+    FM1_P33_DAT = b;
+    FM1_P33_CON |= 1u << 4;
+    (void)FM1_P33_CON;
+    while ((FM1_P33_CON & (1u << 1)) && --n) { }
+    return (uint8_t)FM1_P33_DAT;
+}
+
+static void p33_cs(uint32_t a)
+{
+    if (a & 0x8000u) {
+        FM1_P33_CON |= (1u << 0) | (1u << 8);
+    } else {
+        FM1_P33_CON &= ~(1u << 8);
+        FM1_P33_CON |= 1u << 0;
+    }
+}
+
+static void p33_op(uint32_t op, uint32_t a, uint8_t d)
+{
+    p33_cs(a);
+    (void)p33_xfer((uint8_t)((op << 5) | ((a >> 8) & 3u)));
+    (void)p33_xfer((uint8_t)a);
+    (void)p33_xfer(d);
+    FM1_P33_CON &= ~((1u << 0) | (1u << 8));
+}
+
+static void p33_write(uint32_t a, uint8_t d) { p33_op(0, a, d); }
+static void p33_or(uint32_t a, uint8_t d)    { p33_op(1, a, d); }
+static void p33_and(uint32_t a, uint8_t d)   { p33_op(2, a, d); }
+
+#define P3_VLD_KEEP 0x17u
+
+static void fm1_wdt_arm(uint8_t t)
+{
+    p33_write(FM1_P3_WDT_CON, 0);
+    p33_and(P3_VLD_KEEP, (uint8_t)~0x40u);
+    p33_write(FM1_P3_WDT_CON, (uint8_t)((t & 0x0Fu) | 0x40u));
+    p33_or(FM1_P3_WDT_CON, 0x10u);
+}
+
+static void fm1_wdt_stop(void)
+{
+    p33_write(FM1_P3_WDT_CON, 0);
+}
+
+void flip_hal_wdt_feed(void)
+{
+    p33_or(FM1_P3_WDT_CON, 0x40u);
+}
+
+/* ---- Flash HAL entry points (bounds-checked wrappers) ---- */
+
+int flip_flash_read(uint32_t addr, uint8_t *buf, uint32_t len)
+{
+    if (len == 0) return 0;
+    if (!buf) return -1;
+    if (addr >= FM1_FLASH_XIP_SIZE || len > FM1_FLASH_XIP_SIZE - addr)
+        return -1;
+    return fl_read(addr, buf, len);
+}
+
+int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
+{
+    if (len == 0) return 0;
+    if (!buf) return -1;
+    if (addr >= FM1_FLASH_XIP_SIZE || len > FM1_FLASH_XIP_SIZE - addr)
+        return -1;
+    /* NOR page rule: a single HAL write must not cross a 256 B page
+     * (same contract as the emulator HAL, cycle 12). */
+    if ((addr & 0xFFu) + len > 256u) return -1;
+    return fl_write(addr, buf, len);
+}
+
+int flip_flash_erase_sector(uint32_t addr)
+{
+    uint32_t took = 0;
+    if (addr >= FM1_FLASH_XIP_SIZE || (addr & 0xFFFu)) return -1;
+    return fl_erase4k(addr, &took);
+}
+
+uint32_t flip_hal_ms(void)
+{
+    /* TIMER4 free-runs at 24 MHz; wraps every ~179 s. Callers must
+     * use unsigned deltas. UNVERIFIED clock source on hardware. */
+    return FM1_T4_CNT / 24000u;
+}
+
+/* ---- SARADC ----
+ * PA-MOD: conversion sequence adapted from pendel-bsp fm1_adc.h
+ * (MPL-2.0). CON bits: [2:0] clock divider (SDK: 6), bit3 set,
+ * bit4 enable, bit6 start/clear, bit7 pending, [11:8] channel,
+ * [15:12] start delay (SDK: 15). 10-bit result in RES[9:0].
+ * Channels: volume pot PA10 = ch2, battery PC10 = ch9 (RE notes).
+ * UNVERIFIED on flipside hardware; battery scaling provisional. */
+static int32_t saradc_read(uint32_t ch)
+{
+    uint32_t con = 6u | 8u | (15u << 12);   /* SDK divider/delay */
+    SARADC_CON = 0;
+    if (FM1_WLA_CON0 & (1u << 14))
+        FM1_WLA_CON0 &= ~(1u << 14);
+    SARADC_CON = (con & 0xF00Fu) | 0x40u | ((ch & 0xFu) << 8);
+    SARADC_CON |= 0x10u;
+    SARADC_CON |= 0x40u;
+    for (uint32_t t = 0; t < 20000u; t++) {
+        if (SARADC_CON & 0x80u) {
+            uint32_t v = SARADC_RES & 0x3FFu;
+            SARADC_CON = 0x40u;
+            SARADC_CON = 0;
+            return (int32_t)v;
+        }
+    }
+    SARADC_CON = 0x40u;
+    SARADC_CON = 0;
+    return -1;
+}
+
+/* Poll volume + battery into adc_values (scaled 10-bit -> 12-bit to
+ * match flip_hal_read_volume_pct's /4095). adc_values[2] = volume,
+ * adc_values[3] = battery. Called from flip_hal_run's loop; a failed
+ * conversion keeps the previous value. */
+static void saradc_poll(void)
+{
+    int32_t v = saradc_read(SARADC_CH_VOLUME);
+    if (v >= 0) adc_values[2] = (uint32_t)v << 2;
+    v = saradc_read(SARADC_CH_BATTERY);
+    if (v >= 0) adc_values[3] = (uint32_t)v << 2;
+}
+
+/* ---- Clock verification (read-only) ----
+ * Stock clock per RE notes (fm1_clock.h): 24 MHz crystal, PLL1
+ * 540 MHz, system 360 MHz (x2/3). Register values below are the
+ * stock bootloader's. This only READS and reports mismatches; it
+ * does not reprogram PLL/clock (that must run from RAM with IRQs
+ * off and is UNVERIFIED here). Returns a bitmask of mismatches:
+ * bit0 CLK_SYS_CON, bit1 PLL1_CON0, bit2 PLL1_CON1, bit3 HSB_CON,
+ * bit4 CLK_MUX_CON bit8 clear. 0 = stock 360 MHz setup present. */
+uint32_t flip_hal_clock_check(void)
+{
+    uint32_t bad = 0;
+    if (REG32(0x10014u) != 6u) bad |= 1u << 0;
+    if (REG32(0x119A8u) != 0x0940022Bu) bad |= 1u << 1;
+    if (REG32(0x119ACu) != 0x0750310Cu) bad |= 1u << 2;
+    if (REG32(0x10008u) != 0x00010200u) bad |= 1u << 3;
+    if (!(REG32(0x1000Cu) & (1u << 8))) bad |= 1u << 4;
+    return bad;
+}
+
+uint32_t flip_hal_us(void)
+{
+    return FM1_T4_CNT / 24u;
+}
+
+void flip_hal_wdt_stop(void)
+{
+    fm1_wdt_stop();
+}

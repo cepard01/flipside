@@ -9,7 +9,8 @@
  * License: GPL-3.0-only (see LICENSE)
  */
 
-OUTPUT_ARCH(riscv)
+/* No OUTPUT_ARCH: pi32v2-ld rejects 'riscv' (verified 2026-12-22
+ * with the vendor toolchain); the object format selects the arch. */
 ENTRY(_start)
 
 MEMORY

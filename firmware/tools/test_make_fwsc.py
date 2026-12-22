@@ -229,7 +229,7 @@ class CliTest(unittest.TestCase):
             built = self.run_cli(str(app_path), str(pkg_path),
                                  "--version", "3.0.0", "--product", "Pocket AMP_900")
             self.assertEqual(built.returncode, 0, built.stderr)
-            self.assertIn("NOT implemented", built.stdout)
+            self.assertIn("Do not flash", built.stdout)
             self.assertIn("Do not flash", built.stdout)
 
             verified = self.run_cli("--verify", str(pkg_path))
@@ -294,6 +294,48 @@ class ParserFuzzTest(unittest.TestCase):
             mutated[off:off + 8] = (2**63 - 1).to_bytes(8, "little")
             with self.assertRaises(ValueError):
                 fw.parse_fwsc(bytes(mutated))
+
+
+class SfcTest(unittest.TestCase):
+    """SFC encoding: documented algorithm, no captured vector in repo.
+    These tests pin the documented formula and round-trip only."""
+
+    def test_first_block_keystream_vector(self):
+        # Hand-computed from the documented formula: block at 0x4000,
+        # k0 = 0x980F; byte0 ^= 0x0F, k -> ((0x980F<<1) ^ 0x1021)
+        # & 0xFFFF = 0x203F; byte1 ^= 0x3F, k -> 0x407E;
+        # byte2 ^= 0x7E, k -> 0x80FC; byte3 ^= 0xFC.
+        enc = fw.sfc_crypt(bytes(4))
+        self.assertEqual(enc, bytes([0x0F, 0x3F, 0x7E, 0xFC]))
+
+    def test_second_block_key_depends_on_address(self):
+        # Block at 0x4020: k0 = 0x980F ^ ((0x20 >> 2) & 0xFFFF) = 0x9807.
+        data = bytes(64)
+        enc = fw.sfc_crypt(data)
+        self.assertEqual(enc[32], 0x07)
+        self.assertNotEqual(enc[:32], enc[32:])
+
+    def test_self_inverse_round_trip(self):
+        for size in (1, 31, 32, 33, 4096, 100_000):
+            with self.subTest(size=size):
+                data = fake_app(size)
+                self.assertEqual(fw.sfc_crypt(fw.sfc_crypt(data)), data)
+
+    def test_encrypted_package_round_trip(self):
+        app = fake_app(5000)
+        package = fw.build_fwsc(app, encrypt=True)
+        self.assertNotEqual(package[fw.APP_BASE:fw.APP_BASE + 64], app[:64])
+        info = fw.parse_fwsc(package)
+        self.assertTrue(info.encrypted)
+        self.assertEqual(info.app, app)
+        flash = fw.simulate_install(package)
+        self.assertEqual(flash.read(0, len(package)), package)
+
+    def test_encrypted_package_tamper_rejected(self):
+        package = bytearray(fw.build_fwsc(fake_app(3000), encrypt=True))
+        package[fw.APP_BASE + 10] ^= 0x01
+        with self.assertRaises(ValueError):
+            fw.parse_fwsc(bytes(package))
 
 
 if __name__ == "__main__":

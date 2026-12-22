@@ -27,7 +27,6 @@ BUILDDIR := build
 # Flags common to host and cross
 COMMON_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
                  -Wno-sign-conversion -Wstrict-prototypes -Wmissing-prototypes \
-                 -ffile-prefix-map=$(CURDIR)=. \
                  -I$(INCDIR) -I$(APPDIR) -I$(DSPDIR)
 # make WERROR=1 turns every warning into a build failure (CI gate).
 ifeq ($(WERROR),1)
@@ -39,7 +38,8 @@ GIT_HASH := $(shell git -C .. rev-parse --short HEAD 2>/dev/null || echo unknown
 COMMON_CFLAGS += -DFLIP_GIT_HASH=\"$(GIT_HASH)\"
 
 # ---------- Host (emulator) build ----------
-HOST_CFLAGS  := $(COMMON_CFLAGS) -O2 -g -DFLIP_HOST_SIM -D_POSIX_C_SOURCE=199309L
+HOST_CFLAGS  := $(COMMON_CFLAGS) -O2 -g -ffile-prefix-map=$(CURDIR)=. \
+                -DFLIP_HOST_SIM -D_POSIX_C_SOURCE=199309L
 # ALSA is optional: detected at build time, graceful no-audio fallback.
 HAVE_ALSA := $(shell test -f /usr/include/alsa/asoundlib.h && echo 1)
 ifeq ($(HAVE_ALSA),1)
@@ -65,23 +65,34 @@ HOST_OBJS := $(patsubst %.c,$(BUILDDIR)/host/%.o,$(HOST_SRCS))
 HOST_BIN  := $(BUILDDIR)/flipside_emu
 
 # ---------- Cross (pi32v2) build ----------
-# JieLi toolchain path — adjust or set JIELI_ROOT env var
+# JieLi toolchain root: the vendor tarball extracts to a directory
+# containing common/ + pi32v2/ (+ pi32/, q32s/). Set JIELI_ROOT to
+# that directory (e.g. /opt/jieli). For compatibility, pointing it at
+# the common/ subdirectory also works.
 JIELI_ROOT ?= $(shell echo $$JIELI_ROOT)
 ifeq ($(JIELI_ROOT),)
-  JIELI_ROOT := /opt/jieli/common
+  JIELI_ROOT := /opt/jieli
+endif
+ifeq ($(wildcard $(JIELI_ROOT)/pi32v2/bin/clang),)
+  JIELI_TC := $(dir $(JIELI_ROOT:/=))
+else
+  JIELI_TC := $(JIELI_ROOT)
 endif
 
-PI32_CC   := $(JIELI_ROOT)/bin/clang
-PI32_LD   := $(JIELI_ROOT)/bin/pi32v2-ld
-PI32_OC   := $(JIELI_ROOT)/bin/llvm-objcopy
+# pi32v2/bin/clang is a symlink to common/bin/clang, but invoking it
+# through pi32v2/bin makes the driver find the sibling pi32v2 ld.
+PI32_CC   := $(JIELI_TC)/pi32v2/bin/clang
+PI32_OC   := $(JIELI_TC)/pi32v2/bin/objcopy
 
 PI32_CFLAGS := $(COMMON_CFLAGS) -Os -ffreestanding -fno-builtin \
                -target pi32v2 -mcpu=r3 \
-               -isystem $(JIELI_ROOT)/include \
+               -isystem $(JIELI_TC)/pi32v2/include \
                -I$(INCDIR) -I$(APPDIR) -I$(DSPDIR) \
                -DFLIP_CHIP_JIELI
 
-PI32_LDFLAGS := -T app.ld -nostdlib -lc -lm -lcompiler_rt
+PI32_LDFLAGS := -Wl,-T,app.ld \
+                -L$(JIELI_TC)/pi32v2/lib/r3 \
+                -lc -lm -lcompiler_rt
 
 CROSS_SRCS := \
 	$(APPDIR)/flip_app.c \
@@ -92,7 +103,8 @@ CROSS_SRCS := \
 	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
-	$(DSPDIR)/flip_param.c
+	$(DSPDIR)/flip_param.c \
+	hal/hal_jieli.c
 
 CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS))
 CROSS_ELF  := $(BUILDDIR)/flipside.elf
@@ -121,7 +133,10 @@ $(BUILDDIR)/host/%.o: %.c
 cross: $(CROSS_BIN)
 
 $(CROSS_BIN): $(CROSS_ELF)
-	$(PI32_OC) -O binary $< $@
+	$(PI32_OC) -O binary -j .text $< $@.text
+	$(PI32_OC) -O binary -j .data $< $@.data
+	cat $@.text $@.data > $@
+	rm -f $@.text $@.data
 	@echo "=== cross binary built: $@ ==="
 
 $(CROSS_ELF): $(CROSS_OBJS) app.ld

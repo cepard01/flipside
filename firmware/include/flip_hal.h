@@ -168,6 +168,11 @@ void flip_hal_wdt_feed(void);
 /* Disable the watchdog (boot/recovery only). */
 void flip_hal_wdt_stop(void);
 
+/* Chip only: read-only check of the stock 360 MHz clock setup.
+ * Returns a mismatch bitmask (0 = stock setup present); never
+ * reprograms clocks. Emulator HAL does not implement this. */
+uint32_t flip_hal_clock_check(void);
+
 /* ========================================================================
  *  Log / console (CDC-ACM or stdout on emulator)
  * ======================================================================== */

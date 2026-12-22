@@ -3,13 +3,16 @@
 """
 make_fwsc.py -- Build, verify, and simulate installing a FLIPSIDE .fwsc package.
 
-WARNING: SFC encryption is NOT implemented. The app area in packages built
-by this tool is stored in plaintext (the manifest records encrypted=false),
-the package format has not been verified installable on real hardware, and
-the result must NOT be flashed to a real unit. The verify and simulate modes
-only check this tool's own container format and a software model of NOR
-flash; passing them says nothing about whether a real loader would accept
-the package.
+WARNING: packages are plaintext by default (encrypted=false). With
+--encrypt the app area is SFC-encoded with the algorithm documented in
+reverse-engineering/notes/03-onyx-platform.md (32-byte blocks, per-block
+key 0x980F ^ (((addr-0x4000)>>2) & 0xFFFF), LFSR poly 0x1021; the RE
+notes report decoding a real package with all CRCs matching, but no
+captured plaintext/ciphertext vector is committed in this repo, so the
+encoding is NOT verified against hardware). Either way this container is
+not the vendor UFW format, has not been verified installable on real
+hardware, and must NOT be flashed to a real unit. Verify/simulate only
+check this tool's own format and a NOR model.
 
 Package layout (all integers little-endian):
 
@@ -34,7 +37,7 @@ entries at the start of the head or overflow the head area:
     offset  size  field
     0       8     magic, b"FLIPFWSC"
     8       2     format version (1)
-    10      2     flags; bit 0 = encrypted (always 0: not implemented)
+    10      2     flags; bit 0 = SFC-encrypted app area
     12      2     chip key (0x980F)
     14      2     reserved (0)
     16      4     app base address (0x4000)
@@ -96,10 +99,8 @@ FLAG_ENCRYPTED = 0x0001
 assert MANIFEST_OFFSET + MANIFEST_SIZE <= HEAD_SIZE
 
 WARNING = (
-    "WARNING: SFC encryption is NOT implemented (app stored in plaintext, "
-    "encrypted=false);\n"
-    "         this package is not verified installable on real hardware. "
-    "Do not flash it."
+    "WARNING: this container is not the vendor UFW format and is not "
+    "verified installable on real hardware. Do not flash it."
 )
 
 
@@ -113,6 +114,27 @@ def crc16_ccitt(data: bytes, crc: int = 0) -> int:
             else:
                 crc = (crc << 1) & 0xFFFF
     return crc
+
+
+def sfc_crypt(data: bytes, base_addr: int = APP_BASE,
+              chip_key: int = CHIP_KEY) -> bytes:
+    """SFC app-area encoding (self-inverse XOR stream, original code).
+
+    Documented in reverse-engineering/notes/03-onyx-platform.md: the app
+    area is processed in 32-byte blocks; a block at flash address A starts
+    with key k0 = chip_key ^ (((A - APP_BASE) >> 2) & 0xFFFF); each byte
+    is XORed with k & 0xFF, then k advances as an LFSR:
+    k = ((k << 1) ^ (0x1021 if k & 0x8000 else 0)) & 0xFFFF.
+    Encrypt and decrypt are the same operation. NOT verified against a
+    captured vector in this repo (see module WARNING)."""
+    out = bytearray(len(data))
+    for block_start in range(0, len(data), 32):
+        addr = base_addr + block_start
+        k = chip_key ^ (((addr - APP_BASE) >> 2) & 0xFFFF)
+        for i in range(block_start, min(block_start + 32, len(data))):
+            out[i] = data[i] ^ (k & 0xFF)
+            k = ((k << 1) ^ (0x1021 if k & 0x8000 else 0)) & 0xFFFF
+    return bytes(out)
 
 
 def jlfs_entry(offset: int, length: int, flags: int, index: int, name: str) -> bytes:
@@ -146,11 +168,12 @@ def _padded_size(size: int) -> int:
 
 
 def _build_manifest(app_bin: bytes, app_padded_size: int, package_size: int,
-                    version: str, product: str) -> bytes:
+                    version: str, product: str,
+                    encrypted: bool = False) -> bytes:
     fields = MANIFEST_STRUCT.pack(
         MANIFEST_MAGIC,
         MANIFEST_FORMAT_VERSION,
-        0,                                  # flags: encrypted = false
+        FLAG_ENCRYPTED if encrypted else 0,
         CHIP_KEY,
         0,                                  # reserved
         APP_BASE,
@@ -169,8 +192,9 @@ def _build_manifest(app_bin: bytes, app_padded_size: int, package_size: int,
 
 
 def build_fwsc(app_bin: bytes, version: str = "1.0.0",
-               product: str = "Pocket AMP_900") -> bytes:
-    """Wrap a raw app binary in a .fwsc package (plaintext; see WARNING)."""
+               product: str = "Pocket AMP_900",
+               encrypt: bool = False) -> bytes:
+    """Wrap a raw app binary in a .fwsc package (see WARNING)."""
     if not app_bin:
         raise ValueError("app binary is empty")
     if len(app_bin) > APP_MAX_SIZE:
@@ -209,12 +233,14 @@ def build_fwsc(app_bin: bytes, version: str = "1.0.0",
         raise ValueError("JLFS entries would collide with the manifest")
     head[FLASH_HEADER_SIZE:entries_end] = entries
     manifest = _build_manifest(app_bin, app_padded_size, package_size,
-                               version, product)
+                               version, product, encrypted=encrypt)
     head[MANIFEST_OFFSET:MANIFEST_OFFSET + MANIFEST_SIZE] = manifest
 
-    package = bytes(head) + app_padded
+    stored_app = sfc_crypt(app_padded) if encrypt else app_padded
+    package = bytes(head) + stored_app
     assert len(package) == package_size
-    assert package[APP_BASE:APP_BASE + len(app_bin)] == app_bin
+    if not encrypt:
+        assert package[APP_BASE:APP_BASE + len(app_bin)] == app_bin
     return package
 
 
@@ -284,11 +310,6 @@ def parse_fwsc(package: bytes) -> PackageInfo:
     if flags & ~FLAG_ENCRYPTED:
         raise ValueError(f"unknown manifest flags: 0x{flags:04X}")
     encrypted = bool(flags & FLAG_ENCRYPTED)
-    if encrypted:
-        raise ValueError(
-            "package claims to be SFC-encrypted, but SFC encryption is not "
-            "implemented in this tool; refusing to treat it as plaintext"
-        )
     if app_base != APP_BASE:
         raise ValueError(
             f"wrong app base: 0x{app_base:X}, expected 0x{APP_BASE:X}"
@@ -350,8 +371,10 @@ def parse_fwsc(package: bytes) -> PackageInfo:
     if pad1 != b"\xFF" * len(pad1) or pad2 != b"\xFF" * len(pad2):
         raise ValueError("head padding is not all 0xFF")
 
-    app = package[APP_BASE:APP_BASE + app_size]
-    padding = package[APP_BASE + app_size:APP_BASE + app_padded_size]
+    stored = package[APP_BASE:APP_BASE + app_padded_size]
+    plain = sfc_crypt(stored) if encrypted else stored
+    app = plain[:app_size]
+    padding = plain[app_size:]
     if padding != b"\xFF" * len(padding):
         raise ValueError("app padding after the app binary is not all 0xFF")
 
@@ -483,7 +506,10 @@ def simulate_install(package: bytes, flash: NorFlash | None = None) -> NorFlash:
 
     if flash.read(0, len(package)) != package:
         raise RuntimeError("installed head+app does not match the package")
-    if flash.read(APP_BASE, info.app_size) != info.app:
+    installed = flash.read(APP_BASE, info.app_padded_size)
+    if info.encrypted:
+        installed = sfc_crypt(installed)
+    if installed[:info.app_size] != info.app:
         raise RuntimeError("installed app does not match the packaged app")
     return flash
 
@@ -499,7 +525,7 @@ def _print_info(info: PackageInfo) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Build, verify, or simulate installing a FLIPSIDE .fwsc "
-                    "package (SFC encryption NOT implemented; do not flash)."
+                    "package (not vendor format; do not flash)."
     )
     ap.add_argument("app_bin", nargs="?",
                     help="Raw app binary (build mode)")
@@ -507,6 +533,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="Output .fwsc path (build mode)")
     ap.add_argument("--version", default=None,
                     help="Firmware version string (build mode, default 1.0.0)")
+    ap.add_argument("--encrypt", action="store_true",
+                    help="SFC-encode the app area (documented algorithm, "
+                         "not verified against hardware; build mode)")
     ap.add_argument("--product", default=None,
                     help="Product identity string (build mode, "
                          "default 'Pocket AMP_900')")
@@ -523,8 +552,9 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("give exactly one mode: APP_BIN OUTPUT, --verify PACKAGE, "
                  "or --simulate-install PACKAGE")
     if (args.verify or args.simulate_install) and (
-            args.version is not None or args.product is not None):
-        ap.error("--version/--product only apply to build mode")
+            args.version is not None or args.product is not None
+            or args.encrypt):
+        ap.error("--version/--product/--encrypt only apply to build mode")
     if not (args.verify or args.simulate_install) and not (
             args.app_bin and args.output):
         ap.error("build mode needs both APP_BIN and OUTPUT")
@@ -557,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
             app_bin,
             version=args.version if args.version is not None else "1.0.0",
             product=args.product if args.product is not None else "Pocket AMP_900",
+            encrypt=args.encrypt,
         )
         with open(args.output, "wb") as f:
             f.write(package)
