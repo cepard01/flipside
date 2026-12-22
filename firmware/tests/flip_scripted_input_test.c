@@ -67,6 +67,55 @@ static snapshot_t run_script(void)
     return snap;
 }
 
+
+/* Deterministic soak: 20000 pseudo-random control steps (fixed LCG
+ * seed) through the real app, audio block every 10 steps. Invariants
+ * checked throughout; final state must match across two runs. */
+static snapshot_t run_soak(bool *invariants_ok)
+{
+    flip_emu_set_headless(true);
+    (void)flip_hal_init();
+    flip_app_init();
+    uint32_t rng = 0x12345678u;
+    *invariants_ok = true;
+    static int16_t in_l[FLIP_BLOCK_SIZE], in_r[FLIP_BLOCK_SIZE];
+    static int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
+    for (int i = 0; i < 20000; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        uint32_t buttons = (rng >> 16) & 0x3Fu; /* all six buttons */
+        int32_t encoder = (int32_t)((rng >> 24) & 0x1Fu) - 16;
+        if ((rng & 0xF0u) == 0) encoder *= 1000; /* occasional slam */
+        step(buttons, encoder);
+        if (i % 10 == 0) {
+            for (uint32_t k = 0; k < FLIP_BLOCK_SIZE; k++) {
+                in_l[k] = (int16_t)((i * 37 + k * 101) & 0x3FFF) - 8192;
+                in_r[k] = in_l[k];
+            }
+            flip_app_process_block(in_l, in_r, out_l, out_r,
+                                   FLIP_BLOCK_SIZE);
+            /* Saturation rails are legal; stuck-at-rail is not. */
+            int rails = 0;
+            for (uint32_t k = 0; k < FLIP_BLOCK_SIZE; k++)
+                if (out_l[k] == 32767 || out_l[k] == -32768) rails++;
+            if (rails == FLIP_BLOCK_SIZE) *invariants_ok = false;
+        }
+        if (flip_preset_slot >= FLIP_FACTORY_PRESET_COUNT ||
+            flip_app_selected_param() >= FLIP_PARAM_COUNT ||
+            flip_master_volume > 1000)
+            *invariants_ok = false;
+    }
+    step(0, 0);
+    snapshot_t snap;
+    snap.slot = flip_preset_slot;
+    snap.param = flip_app_selected_param();
+    for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++)
+        snap.values[i] = flip_app_param_value(i);
+    snap.master = flip_master_volume;
+    snap.frame_hash = flip_emu_frame_hash();
+    flip_hal_deinit();
+    return snap;
+}
+
 int main(void)
 {
     printf("scripted-input determinism\n");
@@ -108,6 +157,15 @@ int main(void)
     tap(FLIP_BTN_PARA);
     CHECK(flip_emu_frame_hash() != h1, "frame changes on preset change");
     flip_hal_deinit();
+    bool inv_a = false, inv_b = false;
+    snapshot_t soak_a = run_soak(&inv_a);
+    snapshot_t soak_b = run_soak(&inv_b);
+    CHECK(inv_a && inv_b,
+          "soak invariants: slot/param/master in range, audio bounded");
+    CHECK(memcmp(&soak_a, &soak_b, sizeof(soak_a)) == 0,
+          "20000-step random soak is deterministic");
+    printf("  soak frame hash %08x slot %u master %u\n",
+           soak_a.frame_hash, soak_a.slot, soak_a.master);
     printf(failures ? "RESULT: %d FAILURES\n"
                     : "RESULT: ALL SCRIPTED-INPUT TESTS PASS\n", failures);
     return failures ? 1 : 0;
