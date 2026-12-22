@@ -17,6 +17,7 @@
 #include "flip_hal.h"
 #include "flip_dsp.h"
 #include "flip_fx.h"
+#include "flip_morph.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,7 +28,8 @@ extern "C" {
 
 typedef struct {
     char name[FLIP_PRESET_NAME_LEN];
-    flip_fx_params_t fx;
+    flip_fx_params_t fx;    /* morph side A */
+    flip_fx_params_t fx_b;  /* morph side B */
 } flip_preset_t;
 
 /* Editable parameters (encoder target). */
@@ -48,6 +50,7 @@ enum {
 extern uint8_t flip_preset_slot;       /* current preset index */
 extern uint32_t flip_master_volume;    /* 0..1000 mirror of master param */
 extern flip_fx_chain_t flip_fx;        /* live effects chain */
+extern flip_morph_t flip_morph;         /* A<->B morph state */
 
 void flip_app_init(void);
 
@@ -74,6 +77,12 @@ const char *flip_app_param_name(uint8_t param);
 int flip_app_param_value(uint8_t param);
 void flip_app_edit_param(int32_t delta);
 void flip_app_tap_tempo(uint32_t now_ms);
+/* Morph controls (PARA knob, hold-switch, auto, MIDI CC). */
+void flip_app_morph_knob(uint32_t permille);
+void flip_app_morph_hold(bool held);
+void flip_app_morph_auto(bool enabled, uint16_t bpm);
+bool flip_app_morph_midi_cc(uint8_t cc, uint8_t value);
+uint32_t flip_app_morph_permille(void);
 
 #ifdef __cplusplus
 }

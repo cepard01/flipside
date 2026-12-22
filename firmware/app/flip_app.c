@@ -12,6 +12,7 @@
 uint8_t flip_preset_slot = 0;
 uint32_t flip_master_volume = 800;
 flip_fx_chain_t flip_fx;
+flip_morph_t flip_morph;
 
 static flip_preset_t presets[FLIP_FACTORY_PRESET_COUNT];
 static uint8_t selected_param = FLIP_PARAM_DRIVE;
@@ -73,6 +74,27 @@ static void make_factory_presets(void)
     p.reverb_mix = 40; p.reverb_decay = 65;
     strcpy(presets[3].name, "LEAD");
     presets[3].fx = p;
+
+    /* Morph side B for each preset: the "other side" of the tone. */
+    p = presets[0].fx; /* CLEAN -> warm crunch, dry */
+    p.drive_model = FLIP_DRIVE_CRUNCH; p.drive = 60; p.comp = 15;
+    p.bass = 60; p.mid = 65; p.treble = 48;
+    p.delay_mix = 4; p.reverb_mix = 10; p.master = 84;
+    presets[0].fx_b = p;
+    p = presets[1].fx; /* CRUNCH -> glassy clean with ambience */
+    p.drive_model = FLIP_DRIVE_CLEAN; p.drive = 18; p.comp = 55;
+    p.bass = 52; p.mid = 42; p.treble = 66;
+    p.delay_mix = 26; p.reverb_mix = 42; p.master = 76;
+    presets[1].fx_b = p;
+    p = presets[2].fx; /* HIGH GAIN -> scooped rhythm wall */
+    p.drive = 88; p.gate = 70; p.bass = 70; p.mid = 28; p.treble = 66;
+    p.delay_mix = 0; p.reverb_mix = 6; p.master = 82;
+    presets[2].fx_b = p;
+    p = presets[3].fx; /* LEAD -> ambient clean swell */
+    p.drive_model = FLIP_DRIVE_CLEAN; p.drive = 22; p.comp = 60;
+    p.mid = 48; p.treble = 62; p.delay_ms = 620; p.delay_mix = 45;
+    p.reverb_mix = 60; p.reverb_decay = 80; p.master = 72;
+    presets[3].fx_b = p;
 }
 
 uint8_t flip_app_preset_count(void) { return FLIP_FACTORY_PRESET_COUNT; }
@@ -85,7 +107,11 @@ const flip_preset_t *flip_app_current_preset(void)
 void flip_app_load_preset(uint8_t slot)
 {
     flip_preset_slot = (uint8_t)(slot % FLIP_FACTORY_PRESET_COUNT);
-    flip_fx_set_params(&flip_fx, &presets[flip_preset_slot].fx);
+    flip_morph_set_sides(&flip_morph, &presets[flip_preset_slot].fx,
+                         &presets[flip_preset_slot].fx_b);
+    flip_fx_params_t eff;
+    flip_morph_current_params(&flip_morph, &eff);
+    flip_fx_set_params(&flip_fx, &eff);
     flip_master_volume = (uint32_t)presets[flip_preset_slot].fx.master * 10u;
     flip_log("flip_app: preset %u %s\n", flip_preset_slot + 1,
              presets[flip_preset_slot].name);
@@ -94,6 +120,7 @@ void flip_app_load_preset(uint8_t slot)
 void flip_app_init(void)
 {
     make_factory_presets();
+    flip_morph_init(&flip_morph, &presets[0].fx, &presets[0].fx_b);
     flip_fx_init(&flip_fx, &presets[0].fx);
     flip_preset_slot = 0;
     selected_param = FLIP_PARAM_DRIVE;
@@ -111,8 +138,20 @@ void flip_app_process_block(const int16_t *in_l, const int16_t *in_r,
                             int16_t *out_l, int16_t *out_r,
                             uint32_t nframes)
 {
+    if (flip_morph_advance(&flip_morph, nframes)) {
+        flip_fx_params_t eff;
+        flip_morph_current_params(&flip_morph, &eff);
+        flip_fx_set_params(&flip_fx, &eff);
+        flip_master_volume = (uint32_t)eff.master * 10u;
+    }
     flip_fx_process(&flip_fx, in_l, in_r, out_l, out_r, nframes);
 }
+
+void flip_app_morph_knob(uint32_t permille) { flip_morph_set_knob(&flip_morph, permille); }
+void flip_app_morph_hold(bool held) { flip_morph_hold(&flip_morph, held); }
+void flip_app_morph_auto(bool enabled, uint16_t bpm) { flip_morph_set_auto(&flip_morph, enabled, bpm); }
+bool flip_app_morph_midi_cc(uint8_t cc, uint8_t value) { return flip_morph_midi_cc(&flip_morph, cc, value); }
+uint32_t flip_app_morph_permille(void) { return flip_morph_permille(&flip_morph); }
 
 /* ------------------------------------------------------------------ */
 /* Parameter editing                                                  */
@@ -156,7 +195,9 @@ int flip_app_param_value(uint8_t param)
 
 void flip_app_edit_param(int32_t delta)
 {
-    flip_fx_params_t *p = &presets[flip_preset_slot].fx;
+    /* Edit the side the morph is currently closest to. */
+    flip_fx_params_t *p = (flip_morph_permille(&flip_morph) >= 500)
+        ? &presets[flip_preset_slot].fx_b : &presets[flip_preset_slot].fx;
     if (selected_param == FLIP_PARAM_DELAY_MS) {
         int v = (int)p->delay_ms + (int)delta * 10;
         if (v < 30) v = 30;
@@ -170,8 +211,12 @@ void flip_app_edit_param(int32_t delta)
         if (nv > 100) nv = 100;
         *v = (uint8_t)nv;
     }
-    flip_fx_set_params(&flip_fx, p);
-    flip_master_volume = (uint32_t)p->master * 10u;
+    flip_morph_set_sides(&flip_morph, &presets[flip_preset_slot].fx,
+                         &presets[flip_preset_slot].fx_b);
+    flip_fx_params_t eff;
+    flip_morph_current_params(&flip_morph, &eff);
+    flip_fx_set_params(&flip_fx, &eff);
+    flip_master_volume = (uint32_t)eff.master * 10u;
 }
 
 void flip_app_tap_tempo(uint32_t now_ms)
@@ -400,6 +445,13 @@ void flip_app_render_ui(void)
     flip_fx.peak_in = (flip_fx.peak_in * 7) / 8;
     flip_fx.peak_out = (flip_fx.peak_out * 7) / 8;
 
+    /* Morph A<->B indicator: cyan (A) to orange (B). */
+    uint32_t mp = flip_morph_permille(&flip_morph);
+    fb_puts(8, 206, "A", cyan, bg, 1);
+    fb_puts(FB_W - 14, 206, "B", orange, bg, 1);
+    uint16_t mw = (uint16_t)((mp * 196) / 1000);
+    fb_rect(20, 204, mw, 10, cyan);
+    fb_rect((uint16_t)(20 + mw), 204, (uint16_t)(196 - mw), 10, orange);
     fb_puts(8, FB_H - 18, "H/P PRESET  ARROWS PARAM  ENC EDIT", fg, bg, 1);
 
     flip_lcd_draw_rect(0, 0, FB_W, FB_H, fb);

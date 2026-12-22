@@ -43,6 +43,7 @@ HOST_SRCS := \
 	$(APPDIR)/flip_app.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
+	$(DSPDIR)/flip_morph.c \
 	$(EMUDIR)/flip_emu.c
 
 HOST_OBJS := $(patsubst %.c,$(BUILDDIR)/host/%.o,$(HOST_SRCS))
@@ -70,7 +71,8 @@ PI32_LDFLAGS := -T app.ld -nostdlib -lc -lm -lcompiler_rt
 CROSS_SRCS := \
 	$(APPDIR)/flip_app.c \
 	$(DSPDIR)/flip_dsp.c \
-	$(DSPDIR)/flip_fx.c
+	$(DSPDIR)/flip_fx.c \
+	$(DSPDIR)/flip_morph.c
 
 CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS))
 CROSS_ELF  := $(BUILDDIR)/flipside.elf
@@ -114,6 +116,7 @@ $(BUILDDIR)/cross/%.o: %.c
 # ---------- Offline test (no X11/ALSA needed) ----------
 TEST_BIN := $(BUILDDIR)/flip_test
 TEST_SRCS := $(APPDIR)/flip_app.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
+             $(DSPDIR)/flip_morph.c \
              tests/flip_test.c
 
 $(TEST_BIN): $(TEST_SRCS)
