@@ -157,7 +157,7 @@ int flip_hal_init(void)
             if (x < 6 || x > FLIP_LCD_WIDTH - 7 ||
                 y < 6 || y > FLIP_LCD_HEIGHT - 7)
                 c = 0x07E0; /* green RGB565 */
-            emu_xpix[y * FLIP_LCD_WIDTH + x] = rgb565_to_xpixel(c);
+            emu_xpix[y * FLIP_LCD_WIDTH + x] = (uint32_t)rgb565_to_xpixel((uint16_t)c);
         }
     }
     XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
@@ -375,7 +375,8 @@ int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     for (uint16_t row = 0; row < h; row++) {
         for (uint16_t col = 0; col < w; col++) {
             uint16_t c565 = pixels[(uint32_t)row * src_w + col];
-            emu_xpix[(y + row) * FLIP_LCD_WIDTH + (x + col)] = rgb565_to_xpixel(c565);
+            emu_xpix[(y + row) * FLIP_LCD_WIDTH + (x + col)] =
+                (uint32_t)rgb565_to_xpixel(c565);
         }
     }
     return 0;
@@ -386,7 +387,7 @@ int flip_lcd_clear(flip_color_t color)
     uint32_t total = FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT;
     unsigned long xp = rgb565_to_xpixel(color);
     for (uint32_t i = 0; i < total; i++) {
-        emu_xpix[i] = xp;
+        emu_xpix[i] = (uint32_t)xp;
     }
     return 0;
 }

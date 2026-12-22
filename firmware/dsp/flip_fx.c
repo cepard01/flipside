@@ -13,6 +13,7 @@
 
 #include "flip_fx.h"
 #include <string.h>
+#include <stddef.h>
 #include <math.h>
 
 #define FS 44118.0
@@ -44,6 +45,16 @@ static int32_t add_wide(int32_t a, int32_t b)
 static int32_t abs32(int32_t v)
 {
     return v == INT32_MIN ? INT32_MAX : (v < 0 ? -v : v);
+}
+
+/* Flush-to-zero for feedback buffers: below ~8 Q15 LSBs the signal is
+ * quantization noise; storing it creates a fixed-point limit cycle that
+ * never decays (measured: permanent peak-8 floor). Zeroing it guarantees
+ * silence in -> silence out in finite time. */
+static int16_t tail_store(int32_t q21)
+{
+    if (q21 < (8 << 6) && q21 > -(8 << 6)) return 0;
+    return flip_q21_to_q15(q21);
 }
 
 static int32_t q21_of(double v)
@@ -236,6 +247,9 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     p->reverb_mix = clamp_u8(p->reverb_mix, 0, 100);
     p->reverb_decay = clamp_u8(p->reverb_decay, 0, 100);
     p->master = clamp_u8(p->master, 0, 100);
+    /* Normalize bool via byte read: a corrupt/storage-loaded struct may
+     * hold a non-0/1 byte, and loading it as _Bool is UB. */
+    p->dither = ((const uint8_t *)params)[offsetof(flip_fx_params_t, dither)] != 0;
     uint32_t ms = params->delay_ms;
     if (ms < 30) ms = 30;
     if (ms > FLIP_FX_DELAY_MAX_MS) ms = FLIP_FX_DELAY_MAX_MS;
@@ -325,7 +339,7 @@ static int32_t comp_process(flip_fx_chain_t *fx, int c, int32_t x)
     int32_t target = FLIP_Q21_ONE;
     if (fx->ch[c].comp_env > thr && fx->ch[c].comp_env > 0) {
         /* Blend toward thr/env by amount: simple soft-knee reduction. */
-        int64_t ratio = ((int64_t)thr << 21) / fx->ch[c].comp_env;
+        int64_t ratio = ((int64_t)thr * FLIP_Q21_ONE) / fx->ch[c].comp_env;
         if (ratio > FLIP_Q21_ONE) ratio = FLIP_Q21_ONE;
         target = FLIP_Q21_ONE -
                  (int32_t)(((int64_t)(FLIP_Q21_ONE - ratio) *
@@ -346,7 +360,7 @@ static int32_t soft_shape(int32_t x)
     int32_t num = mul_wide(x, (27 << 21) + x2);
     int32_t den = (27 << 21) + mul_wide(x2, 9 << 21);
     /* num/den in Q21 */
-    return clamp_wide(((int64_t)num << 21) / den);
+    return clamp_wide(((int64_t)num * FLIP_Q21_ONE) / den);
 }
 
 static int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
@@ -395,7 +409,7 @@ static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
         if (channel == 0) {
             int32_t write = add_wide(mul_wide(in, q21_of(0.25)),
                                      mul_wide(fx->comb_lp[i], fb));
-            fx->comb_buf[i][pos] = flip_q21_to_q15(
+            fx->comb_buf[i][pos] = tail_store(
                 flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
         }
         if (channel == 0) {
@@ -412,7 +426,7 @@ static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
         int32_t out = add_wide(-y, buf);
         int32_t write = add_wide(y, mul_wide(buf, q21_of(0.5)));
         if (channel == 0) {
-            fx->ap_buf[i][pos] = flip_q21_to_q15(
+            fx->ap_buf[i][pos] = tail_store(
                 flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
             fx->ap_pos[i] = (pos + 1) % ap_len[i];
         }
@@ -492,7 +506,7 @@ void flip_fx_process(flip_fx_chain_t *fx,
             int32_t d_half = flip_q15_to_q21(fx->delay_buf[read_half]);
             int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) / 2);
             int32_t write = add_wide(mono, mul_wide(d, dly_fb));
-            fx->delay_buf[fx->delay_pos] = flip_q21_to_q15(
+            fx->delay_buf[fx->delay_pos] = tail_store(
                 flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
             fx->delay_pos = (fx->delay_pos + 1) % FLIP_FX_DELAY_SAMPLES;
             wet[0] = add_wide(wet[0], mul_wide(d, dly_mix));

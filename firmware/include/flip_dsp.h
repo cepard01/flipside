@@ -26,7 +26,8 @@
 /* Convert int16 Q15 sample to Q21 */
 static inline int32_t flip_q15_to_q21(int16_t s)
 {
-    return ((int32_t)s << 6); /* 15 + 6 = 21 */
+    return (int32_t)s * 64; /* 15 + 6 = 21; multiply: left-shifting a
+                               negative value is UB */
 }
 
 /* Convert Q21 to int16 Q15 with saturation */

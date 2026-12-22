@@ -25,8 +25,18 @@ TOOLDIR  := tools
 BUILDDIR := build
 
 # Flags common to host and cross
-COMMON_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow \
+COMMON_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
+                 -Wno-sign-conversion -Wstrict-prototypes -Wmissing-prototypes \
+                 -ffile-prefix-map=$(CURDIR)=. \
                  -I$(INCDIR) -I$(APPDIR) -I$(DSPDIR)
+# make WERROR=1 turns every warning into a build failure (CI gate).
+ifeq ($(WERROR),1)
+  COMMON_CFLAGS += -Werror
+endif
+# Version stamp: git hash when available, never a build timestamp
+# (reproducible builds: same source -> same binary).
+GIT_HASH := $(shell git -C .. rev-parse --short HEAD 2>/dev/null || echo unknown)
+COMMON_CFLAGS += -DFLIP_GIT_HASH=\"$(GIT_HASH)\"
 
 # ---------- Host (emulator) build ----------
 HOST_CFLAGS  := $(COMMON_CFLAGS) -O2 -g -DFLIP_HOST_SIM -D_POSIX_C_SOURCE=199309L
@@ -76,7 +86,7 @@ CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS))
 CROSS_ELF  := $(BUILDDIR)/flipside.elf
 CROSS_BIN  := $(BUILDDIR)/flipside.bin
 
-.PHONY: all emu cross clean run help test
+.PHONY: all emu cross clean run help test check test-sanitize coverage analyze
 
 all: emu
 
@@ -123,6 +133,43 @@ $(TEST_BIN): $(TEST_SRCS)
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 	python3 tools/test_make_fwsc.py
+
+# Sanitizers: ASan+UBSan host test (memory safety / UB gate).
+SAN_BIN := $(BUILDDIR)/flip_test_san
+$(SAN_BIN): $(TEST_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(TEST_SRCS) -lm
+test-sanitize: $(SAN_BIN)
+	./$(SAN_BIN)
+
+# Coverage (gcov): builds instrumented test, prints line coverage.
+coverage: $(TEST_SRCS)
+	@$(MKDIR) $(BUILDDIR)/cov
+	$(CC) $(HOST_CFLAGS) -O0 --coverage -o $(BUILDDIR)/cov/flip_test \
+	    $(TEST_SRCS) -lm
+	cd $(BUILDDIR)/cov && ./flip_test > /dev/null && \
+	    gcov -b flip_test-*.gcno 2>/dev/null | grep -A1 "File '" | head -40
+
+# Static analysis when tools exist; skipped cleanly otherwise.
+analyze:
+	@if command -v cppcheck >/dev/null 2>&1; then \
+	    cppcheck --enable=warning,performance,portability --error-exitcode=1 \
+	        --suppress=missingIncludeSystem -I$(INCDIR) -I$(APPDIR) \
+	        $(APPDIR) $(DSPDIR) $(EMUDIR) tests; \
+	elif command -v clang-tidy >/dev/null 2>&1; then \
+	    clang-tidy $(APPDIR)/*.c $(DSPDIR)/*.c -- $(COMMON_CFLAGS); \
+	else echo "analyze: no cppcheck/clang-tidy installed, skipped"; fi
+
+# One-command base gate: warnings-as-errors build + tests + sanitizers.
+check:
+	$(MAKE) clean
+	$(MAKE) WERROR=1 emu
+	$(MAKE) WERROR=1 test
+	$(MAKE) WERROR=1 test-sanitize
+	$(MAKE) analyze
+	@echo "=== make check: BASE GATE PASSED ===" 
 
 # ---------- Clean ----------
 clean:

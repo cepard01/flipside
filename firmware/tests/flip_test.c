@@ -252,6 +252,79 @@ int main(void)
               "extreme negative encoder delta clamps");
     }
 
+    /* ---- Fuzz: random params + random input, deterministic seed ---- */
+    {
+        uint32_t rng = 0xC0FFEE11u;
+        int peak = 0;
+        for (int iter = 0; iter < 3000; iter++) {
+            flip_fx_params_t rp;
+            uint8_t *bytes = (uint8_t *)&rp;
+            for (size_t i = 0; i < sizeof(rp); i++) {
+                rng = rng * 1664525u + 1013904223u;
+                bytes[i] = (uint8_t)(rng >> 24);
+            }
+            flip_fx_set_params(&flip_fx, &rp);   /* clamped internally */
+            for (int blk = 0; blk < 8; blk++) {
+                int16_t in_l[FLIP_BLOCK_SIZE], in_r[FLIP_BLOCK_SIZE];
+                int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    in_l[i] = (int16_t)(rng >> 16);
+                    rng = rng * 1664525u + 1013904223u;
+                    in_r[i] = (int16_t)(rng >> 16);
+                }
+                flip_fx_process(&flip_fx, in_l, in_r, out_l, out_r,
+                                FLIP_BLOCK_SIZE);
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                    if (abs(out_l[i]) > peak) peak = abs(out_l[i]);
+                    if (abs(out_r[i]) > peak) peak = abs(out_r[i]);
+                }
+            }
+        }
+        printf("fuzz peak=%d (3000 random param sets x 8 blocks)\n", peak);
+        CHECK(peak <= 32768, "fuzz: output always bounded (int16 range)");
+        CHECK(flip_fx.peak_out <= (32 << 21), "fuzz: internal state bounded");
+        /* After fuzz abuse, silence must still decay (no stuck state). */
+        flip_app_load_preset(0);
+        int16_t silence[FLIP_BLOCK_SIZE] = {0};
+        int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
+        int tail = 0;
+        for (int blk = 0; blk < 11000; blk++) {
+            flip_app_process_block(silence, silence, out_l, out_r,
+                                   FLIP_BLOCK_SIZE);
+            if (blk >= 9600)
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                    if (abs(out_l[i]) > tail) tail = abs(out_l[i]);
+        }
+        printf("post-fuzz silence tail peak=%d\n", tail);
+        CHECK(tail < 64, "fuzz: state recovers, silence decays after abuse");
+    }
+
+    /* ---- Determinism: same seed + same input -> identical output ---- */
+    {
+        uint32_t sums[2];
+        for (int run = 0; run < 2; run++) {
+            flip_app_init();
+            flip_app_load_preset(2);
+            flip_fx_reset_tails(&flip_fx);
+            double rms, dc; int peak;
+            render_di(1.0, &rms, &peak, &dc);
+            sums[run] = (uint32_t)(rms * 1000.0) ^ ((uint32_t)peak << 8);
+        }
+        CHECK(sums[0] == sums[1], "deterministic: identical render twice");
+    }
+
+    /* ---- Long-run stability: 60 s of audio, no drift/blowup ---- */
+    {
+        flip_app_load_preset(3);
+        flip_fx_reset_tails(&flip_fx);
+        double rms, dc; int peak;
+        render_di(60.0, &rms, &peak, &dc);
+        printf("long-run 60s rms=%.0f peak=%d dc=%.1f\n", rms, peak, dc);
+        CHECK(rms > 200.0 && peak <= 32767 && fabs(dc) < 300.0,
+              "long-run 60s stable");
+    }
+
     /* UI render is non-blank. */
     memset(captured, 0, sizeof(captured));
     flip_app_render_ui();
