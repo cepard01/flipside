@@ -7,7 +7,7 @@
  *   Flash: 1 MiB SPI NOR (Puya P25Q80, JEDEC 0x856014), 3-byte addressing
  *   Audio: ALNK0 I2S-like on Port A
  *     PA4 MCLK, PA5 SCLK, PA6 LRCK, PA7 DAT0 (out), PA8 DAT1 (in)
- *     24-bit samples, 44118 Hz, 32-frame half-buffers (64 frames double-buffered)
+ *     24-bit samples, 44118 Hz, 64-frame half-buffers (128 words, double-buffered)
  *     IRQ 11 (FM1_IRQ_ALNK0)
  *   Display: ST7789 240x240 RGB565, SPI1
  *     CS PB1, DC PB5, Backlight PA9 (active-low)
@@ -32,6 +32,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "flip_app.h"
+#include "flip_hal.h"
 
 /* ========================================================================
  *  JieLi pi32v2 register definitions (from pendel-bsp fm1_cc.h, fm1_gpio.h, etc.)
@@ -135,11 +136,11 @@ static void fm1_wdt_stop(void);
 /* ========================================================================
  *  Audio double-buffer (32-frame half, 2 halves = 64 frames, stereo int32)
  * ======================================================================== */
-#define AUDIO_HALF_FRAMES  32u
-#define AUDIO_BUF_WORDS    (AUDIO_HALF_FRAMES * 2u * 2u)  /* stereo int32 per half */
+#define AUDIO_HALF_FRAMES  64u   /* stock: 128 words/half = 64 stereo frames */
+#define AUDIO_BUF_WORDS    (AUDIO_HALF_FRAMES * 2u)      /* stereo int32 per half */
 
-static int32_t audio_out_buf[2][AUDIO_BUF_WORDS / 2];
-static int32_t audio_in_buf[2][AUDIO_BUF_WORDS / 2];
+static int32_t audio_out_buf[2][AUDIO_BUF_WORDS];
+static int32_t audio_in_buf[2][AUDIO_BUF_WORDS];
 
 static flip_audio_cb_t audio_cb = NULL;
 static void *audio_user_data = NULL;
@@ -628,23 +629,33 @@ static void audio_isr(void)
         PA_ALNK_CON2 |= 1u << 0;
         half = ((PA_ALNK_CON0 >> 12) & 1u) ^ 1u;
         if (audio_cb && audio_user_data) {
-            int16_t in_l[AUDIO_HALF_FRAMES];
-            int16_t in_r[AUDIO_HALF_FRAMES];
-            int16_t out_l[AUDIO_HALF_FRAMES];
-            int16_t out_r[AUDIO_HALF_FRAMES];
+            /* Stock half = 128 words = 64 stereo frames; the portable
+             * contract processes FLIP_BLOCK_SIZE (32) frames at a time,
+             * so split the half into 32-frame chunks. */
+            const uint32_t chunks = AUDIO_HALF_FRAMES / FLIP_BLOCK_SIZE;
+            for (uint32_t c = 0; c < chunks; c++) {
+                int16_t in_l[FLIP_BLOCK_SIZE];
+                int16_t in_r[FLIP_BLOCK_SIZE];
+                int16_t out_l[FLIP_BLOCK_SIZE];
+                int16_t out_r[FLIP_BLOCK_SIZE];
 
-            for (uint32_t i = 0; i < AUDIO_HALF_FRAMES; i++) {
-                int32_t sample = audio_in_buf[half][i * 2];
-                in_l[i] = (int16_t)((sample >> 9) & 0xFFFF);
-                sample = audio_in_buf[half][i * 2 + 1];
-                in_r[i] = (int16_t)((sample >> 9) & 0xFFFF);
-            }
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                    uint32_t idx = c * FLIP_BLOCK_SIZE + i;
+                    int32_t sample = audio_in_buf[half][idx * 2];
+                    if (sample & 0x00800000) sample |= (int32_t)0xFF000000;
+                    in_l[i] = (int16_t)((sample >> 9) & 0xFFFF);
+                    sample = audio_in_buf[half][idx * 2 + 1];
+                    if (sample & 0x00800000) sample |= (int32_t)0xFF000000;
+                    in_r[i] = (int16_t)((sample >> 9) & 0xFFFF);
+                }
 
-            audio_cb(in_l, in_r, out_l, out_r, AUDIO_HALF_FRAMES, audio_user_data);
+                audio_cb(in_l, in_r, out_l, out_r, FLIP_BLOCK_SIZE, audio_user_data);
 
-            for (uint32_t i = 0; i < AUDIO_HALF_FRAMES; i++) {
-                audio_out_buf[half][i * 2] = ((int32_t)out_l[i]) << 7;
-                audio_out_buf[half][i * 2 + 1] = ((int32_t)out_r[i]) << 7;
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                    uint32_t idx = c * FLIP_BLOCK_SIZE + i;
+                    audio_out_buf[half][idx * 2] = ((int32_t)out_l[i]) << 7;
+                    audio_out_buf[half][idx * 2 + 1] = ((int32_t)out_r[i]) << 7;
+                }
             }
         }
     }
@@ -685,14 +696,15 @@ int flip_hal_init(void)
 
     /* Zero audio buffers */
     for (int h = 0; h < 2; h++) {
-        for (uint32_t i = 0; i < AUDIO_BUF_WORDS / 2; i++) {
+        for (uint32_t i = 0; i < AUDIO_BUF_WORDS; i++) {
             audio_out_buf[h][i] = 0;
             audio_in_buf[h][i] = 0;
         }
     }
 
-    /* Power enables (PC5..PC9 high) */
-    for (int b = 5; b <= 9; b++) {
+    /* Power enables: stock PC OUT = 0x1C0 (PC6/PC7/PC8 high only;
+     * PC5 and PC9 are left low). */
+    for (int b = 6; b <= 8; b++) {
         FM1_PR(FM1_PC, FM1_DIE) |= (1u << b);
         FM1_PR(FM1_PC, FM1_OUT) |= (1u << b);
         FM1_PR(FM1_PC, FM1_DIR) &= ~(1u << b);
@@ -722,7 +734,7 @@ int flip_hal_init(void)
     PA_ALNK_CON0 |= 0x100u;
     PA_ALNK_CON0 |= 0x80u;
     PA_ALNK_CON0 &= ~0x40u;
-    PA_ALNK_LEN = AUDIO_HALF_FRAMES;
+    PA_ALNK_LEN = AUDIO_BUF_WORDS;  /* 128 words/half (stock) */
     PA_ALNK_CON0 &= ~0x400u;
     PA_ALNK_CON0 &= ~0x200u;
     FM1_CLK_CON2 &= 0xFFFFF0FFu;
