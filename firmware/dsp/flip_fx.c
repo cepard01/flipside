@@ -41,7 +41,10 @@ static int32_t add_wide(int32_t a, int32_t b)
     return clamp_wide((int64_t)a + (int64_t)b);
 }
 
-static int32_t abs32(int32_t v) { return v < 0 ? -v : v; }
+static int32_t abs32(int32_t v)
+{
+    return v == INT32_MIN ? INT32_MAX : (v < 0 ? -v : v);
+}
 
 static int32_t q21_of(double v)
 {
@@ -176,12 +179,63 @@ static void design_cab(flip_fx_chain_t *fx)
         fx->cab_taps[i] = q21_of(taps[i] / sum);
 }
 
+static void precompute_coefs(flip_fx_chain_t *fx)
+{
+    const flip_fx_params_t *p = &fx->params;
+    fx->coef_in_gain = q21_of(pow(2.0, ((double)p->input_gain - 50.0) / 25.0));
+    double mv = p->master / 100.0;
+    fx->coef_master = q21_of(mv * mv * 1.4);
+    fx->coef_dly_mix = q21_of(p->delay_mix / 100.0 * 0.8);
+    fx->coef_dly_fb = q21_of(p->delay_fb / 100.0);
+    fx->coef_rev_mix = q21_of(p->reverb_mix / 100.0 * 0.9);
+    fx->coef_gate_thr = q21_of(pow(10.0, (-70.0 + 0.45 * p->gate) / 20.0));
+    double amt = p->comp / 100.0;
+    fx->coef_comp_thr = q21_of(pow(10.0, (-30.0 + 24.0 * amt) / 20.0));
+    fx->coef_comp_makeup = q21_of(1.0 + amt * 0.5);
+    double t = p->drive / 100.0;
+    double gain, bias, post_lp, level;
+    switch (p->drive_model) {
+    case FLIP_DRIVE_CRUNCH:
+        gain = 2.0 * pow(9.0, t); bias = 0.08; post_lp = 0.45; level = 0.58;
+        break;
+    case FLIP_DRIVE_HIGH_GAIN:
+        gain = 6.0 * pow(10.0, t); bias = 0.12; post_lp = 0.32; level = 0.52;
+        break;
+    default:
+        gain = 0.8 * pow(3.75, t); bias = 0.0; post_lp = 0.8; level = 1.0;
+        break;
+    }
+    fx->coef_drive_gain = q21_of(gain);
+    fx->coef_drive_bias = q21_of(bias);
+    fx->coef_drive_lp = q21_of(post_lp);
+    fx->coef_drive_level = q21_of(level);
+    fx->coef_rev_fb = q21_of(0.70 + 0.22 * (p->reverb_decay / 100.0));
+}
+
 void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
 {
+    if (!fx || !params) return;
     fx->params = *params;
-    fx->params.drive_model = clamp_u8(params->drive_model, 0,
-                                      FLIP_DRIVE_MODEL_COUNT - 1);
-    fx->params.delay_fb = clamp_u8(params->delay_fb, 0, 95);
+    /* Clamp every field: callers (UI, editor, fuzz, corrupt storage)
+     * can never push the chain outside its designed ranges. */
+    flip_fx_params_t *p = &fx->params;
+    p->enabled &= FLIP_FX_ALL;
+    p->drive_model = clamp_u8(p->drive_model, 0, FLIP_DRIVE_MODEL_COUNT - 1);
+    p->input_gain = clamp_u8(p->input_gain, 0, 100);
+    p->gate = clamp_u8(p->gate, 0, 100);
+    p->comp = clamp_u8(p->comp, 0, 100);
+    p->drive = clamp_u8(p->drive, 0, 100);
+    p->bass = clamp_u8(p->bass, 0, 100);
+    p->mid = clamp_u8(p->mid, 0, 100);
+    p->treble = clamp_u8(p->treble, 0, 100);
+    p->eq_low = clamp_u8(p->eq_low, 0, 100);
+    p->eq_mid = clamp_u8(p->eq_mid, 0, 100);
+    p->eq_high = clamp_u8(p->eq_high, 0, 100);
+    p->delay_fb = clamp_u8(p->delay_fb, 0, 95);
+    p->delay_mix = clamp_u8(p->delay_mix, 0, 100);
+    p->reverb_mix = clamp_u8(p->reverb_mix, 0, 100);
+    p->reverb_decay = clamp_u8(p->reverb_decay, 0, 100);
+    p->master = clamp_u8(p->master, 0, 100);
     uint32_t ms = params->delay_ms;
     if (ms < 30) ms = 30;
     if (ms > FLIP_FX_DELAY_MAX_MS) ms = FLIP_FX_DELAY_MAX_MS;
@@ -190,11 +244,21 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     if (fx->delay_len >= FLIP_FX_DELAY_SAMPLES)
         fx->delay_len = FLIP_FX_DELAY_SAMPLES - 1;
     design_filters(fx);
+    precompute_coefs(fx);
 }
 
 void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params)
 {
+    if (!fx) return;
     memset(fx, 0, sizeof(*fx));
+    if (!params) {
+        static const flip_fx_params_t safe_default = {
+            .enabled = FLIP_FX_ALL, .input_gain = 50, .bass = 50, .mid = 50,
+            .treble = 50, .eq_low = 50, .eq_mid = 50, .eq_high = 50,
+            .delay_ms = 380, .master = 80
+        };
+        params = &safe_default;
+    }
     fx->rng = 0x12345678u;
     for (int c = 0; c < 2; c++) {
         fx->ch[c].gate_gain = FLIP_Q21_ONE;
@@ -206,6 +270,7 @@ void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params)
 
 void flip_fx_reset_tails(flip_fx_chain_t *fx)
 {
+    if (!fx) return;
     memset(fx->delay_buf, 0, sizeof(fx->delay_buf));
     memset(fx->comb_buf, 0, sizeof(fx->comb_buf));
     memset(fx->ap_buf, 0, sizeof(fx->ap_buf));
@@ -214,6 +279,7 @@ void flip_fx_reset_tails(flip_fx_chain_t *fx)
 
 uint16_t flip_fx_tap_tempo(flip_fx_chain_t *fx, uint32_t now_ms)
 {
+    if (!fx) return 0;
     if (fx->last_tap_ms != 0) {
         uint32_t interval = now_ms - fx->last_tap_ms;
         if (interval >= 30 && interval <= 2000) {
@@ -236,12 +302,16 @@ static int32_t envelope(int32_t env, int32_t x, int attack_shift,
 {
     int32_t target = abs32(x);
     int shift = (target > env) ? attack_shift : release_shift;
-    return env + ((target - env) >> shift);
+    int64_t diff = (int64_t)target - (int64_t)env;
+    int64_t next = (int64_t)env + (diff >> shift);
+    if (next < 0) next = 0;
+    if (next > INT32_MAX) next = INT32_MAX;
+    return (int32_t)next;
 }
 
 static int32_t gate_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
-    int32_t thr = q21_of(pow(10.0, (-70.0 + 0.45 * fx->params.gate) / 20.0));
+    int32_t thr = fx->coef_gate_thr;
     fx->ch[c].gate_env = envelope(fx->ch[c].gate_env, x, 4, 11);
     int32_t target = (fx->ch[c].gate_env > thr) ? FLIP_Q21_ONE : 0;
     fx->ch[c].gate_gain += (target - fx->ch[c].gate_gain) >> 8;
@@ -250,8 +320,7 @@ static int32_t gate_process(flip_fx_chain_t *fx, int c, int32_t x)
 
 static int32_t comp_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
-    double amt = fx->params.comp / 100.0;
-    int32_t thr = q21_of(pow(10.0, (-30.0 + 24.0 * amt) / 20.0));
+    int32_t thr = fx->coef_comp_thr;
     fx->ch[c].comp_env = envelope(fx->ch[c].comp_env, x, 5, 10);
     int32_t target = FLIP_Q21_ONE;
     if (fx->ch[c].comp_env > thr && fx->ch[c].comp_env > 0) {
@@ -263,7 +332,7 @@ static int32_t comp_process(flip_fx_chain_t *fx, int c, int32_t x)
                             fx->params.comp * 4) / 500);
     }
     fx->ch[c].comp_gain += (target - fx->ch[c].comp_gain) >> 7;
-    int32_t makeup = q21_of(1.0 + amt * 0.5);
+    int32_t makeup = fx->coef_comp_makeup;
     return mul_wide(mul_wide(x, fx->ch[c].comp_gain), makeup);
 }
 
@@ -282,32 +351,14 @@ static int32_t soft_shape(int32_t x)
 
 static int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
-    const flip_fx_params_t *p = &fx->params;
-    double t = p->drive / 100.0;
-    double gain, bias, post_lp, level;
-    switch (p->drive_model) {
-    case FLIP_DRIVE_CRUNCH:
-        gain = 2.0 * pow(9.0, t);      /* 2x .. 18x */
-        bias = 0.08; post_lp = 0.45; level = 0.58;
-        break;
-    case FLIP_DRIVE_HIGH_GAIN:
-        gain = 6.0 * pow(10.0, t);     /* 6x .. 60x */
-        bias = 0.12; post_lp = 0.32; level = 0.52;
-        break;
-    default:                            /* clean: gentle saturation */
-        gain = 0.8 * pow(3.75, t);     /* 0.8x .. 3x */
-        bias = 0.0; post_lp = 0.8; level = 1.0;
-        break;
-    }
-    int32_t y = mul_wide(x, q21_of(gain));
-    y = add_wide(y, q21_of(bias));
+    int32_t y = mul_wide(x, fx->coef_drive_gain);
+    y = add_wide(y, fx->coef_drive_bias);
     y = soft_shape(y);
-    y = add_wide(y, -q21_of(bias * 0.6));
+    y = add_wide(y, -mul_wide(fx->coef_drive_bias, q21_of(0.6)));
     /* Post-drive one-pole low-pass (fizz control). */
-    int32_t a = q21_of(post_lp);
     fx->ch[c].drive_lp = add_wide(fx->ch[c].drive_lp,
-                                  mul_wide(y - fx->ch[c].drive_lp, a));
-    return mul_wide(fx->ch[c].drive_lp, q21_of(level));
+        mul_wide(add_wide(y, -fx->ch[c].drive_lp), fx->coef_drive_lp));
+    return mul_wide(fx->ch[c].drive_lp, fx->coef_drive_level);
 }
 
 /* ------------------------------------------------------------------ */
@@ -332,8 +383,7 @@ static const uint16_t ap_len[2] = { 556, 441 };
 
 static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
 {
-    double decay = 0.70 + 0.22 * (fx->params.reverb_decay / 100.0);
-    int32_t fb = q21_of(decay);
+    int32_t fb = fx->coef_rev_fb;
     int64_t sum = 0;
     for (int i = 0; i < 4; i++) {
         uint32_t pos = fx->comb_pos[i];
@@ -377,7 +427,7 @@ static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
 
 static int32_t dc_block(int32_t *x_prev, int32_t *y_prev, int32_t x)
 {
-    int32_t y = add_wide(add_wide(x, -*x_prev),
+    int32_t y = add_wide(add_wide(x, flip_q21_neg_sat(*x_prev)),
                          mul_wide(*y_prev, 2092558)); /* r = 0.9978 */
     *x_prev = x;
     *y_prev = y;
@@ -398,13 +448,13 @@ void flip_fx_process(flip_fx_chain_t *fx,
                      int16_t *out_l, int16_t *out_r,
                      uint32_t nframes)
 {
+    if (!fx || !out_l || !out_r) return;
     const flip_fx_params_t *p = &fx->params;
-    int32_t in_gain = q21_of(pow(2.0, ((double)p->input_gain - 50.0) / 25.0));
-    double mv = p->master / 100.0;
-    int32_t master = q21_of(mv * mv * 1.4);
-    int32_t dly_mix = q21_of(p->delay_mix / 100.0 * 0.8);
-    int32_t dly_fb = q21_of(p->delay_fb / 100.0);
-    int32_t rev_mix = q21_of(p->reverb_mix / 100.0 * 0.9);
+    int32_t in_gain = fx->coef_in_gain;
+    int32_t master = fx->coef_master;
+    int32_t dly_mix = fx->coef_dly_mix;
+    int32_t dly_fb = fx->coef_dly_fb;
+    int32_t rev_mix = fx->coef_rev_mix;
 
     for (uint32_t i = 0; i < nframes; i++) {
         int32_t wet[2];

@@ -12,6 +12,7 @@ void flip_biquad_init(flip_biquad_t *bq,
                       int32_t b0, int32_t b1, int32_t b2,
                       int32_t a1, int32_t a2)
 {
+    if (!bq) return;
     bq->b0 = b0;
     bq->b1 = b1;
     bq->b2 = b2;
@@ -23,6 +24,7 @@ void flip_biquad_init(flip_biquad_t *bq,
 
 void flip_dc_blocker_init(flip_dc_blocker_t *dc, int32_t r)
 {
+    if (!dc) return;
     dc->x_prev = 0;
     dc->y_prev = 0;
     dc->r = r;
@@ -43,7 +45,7 @@ int32_t flip_q21_sub(int32_t a, int32_t b)
  */
 int32_t flip_soft_ceiling(int32_t x, int32_t knee, int32_t ceil)
 {
-    int32_t ax = x < 0 ? -x : x;
+    int32_t ax = x == INT32_MIN ? INT32_MAX : (x < 0 ? -x : x);
 
     if (ax <= knee) {
         return x;

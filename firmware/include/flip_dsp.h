@@ -32,8 +32,8 @@ static inline int32_t flip_q15_to_q21(int16_t s)
 /* Convert Q21 to int16 Q15 with saturation */
 static inline int16_t flip_q21_to_q15(int32_t q21)
 {
-    /* Round and shift right by 6 */
-    int32_t v = (q21 + (1 << 5)) >> 6;
+    /* Round and shift right by 6 (int64: no overflow at INT32_MAX) */
+    int64_t v = ((int64_t)q21 + (1 << 5)) >> 6;
     if (v > 32767) v = 32767;
     if (v < -32768) v = -32768;
     return (int16_t)v;
@@ -78,15 +78,22 @@ void flip_biquad_init(flip_biquad_t *bq,
                       int32_t a1, int32_t a2);
 
 /* Process one sample (Q21 in/out). */
+static inline int32_t flip_q21_neg_sat(int32_t v)
+{
+    /* Saturating negation: -INT32_MIN is UB in two's complement C. */
+    return v == INT32_MIN ? INT32_MAX : -v;
+}
+
 static inline int32_t flip_biquad_process(flip_biquad_t *bq, int32_t x)
 {
+    if (!bq) return 0;
     /* Direct Form II transposed */
     int32_t y = flip_q21_add(flip_q21_mul(bq->b0, x), bq->s1);
     bq->s1 = flip_q21_add(flip_q21_mul(bq->b1, x),
                           flip_q21_add(bq->s2,
-                                       flip_q21_mul(-bq->a1, y)));
+                                       flip_q21_mul(flip_q21_neg_sat(bq->a1), y)));
     bq->s2 = flip_q21_add(flip_q21_mul(bq->b2, x),
-                          flip_q21_mul(-bq->a2, y));
+                          flip_q21_mul(flip_q21_neg_sat(bq->a2), y));
     return y;
 }
 
@@ -103,7 +110,8 @@ typedef struct {
 void flip_dc_blocker_init(flip_dc_blocker_t *dc, int32_t r);
 static inline int32_t flip_dc_blocker_process(flip_dc_blocker_t *dc, int32_t x)
 {
-    int32_t y = flip_q21_add(x, -dc->x_prev);
+    if (!dc) return 0;
+    int32_t y = flip_q21_add(x, flip_q21_neg_sat(dc->x_prev));
     y = flip_q21_add(y, flip_q21_mul(dc->y_prev, dc->r));
     dc->x_prev = x;
     dc->y_prev = y;

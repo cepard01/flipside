@@ -108,6 +108,12 @@ struct flip_fx_chain {
     int16_t ap_buf[2][640];
     uint32_t ap_pos[2];
 
+    /* Coefficients precomputed in flip_fx_set_params (Q21): the audio
+     * path must never call pow()/exp()/log() per sample. */
+    int32_t coef_in_gain, coef_master, coef_dly_mix, coef_dly_fb;
+    int32_t coef_rev_mix, coef_gate_thr, coef_comp_thr, coef_comp_makeup;
+    int32_t coef_drive_gain, coef_drive_bias, coef_drive_lp, coef_drive_level;
+    int32_t coef_rev_fb;
     uint32_t rng;                      /* dither LCG state */
     int32_t peak_in;                   /* Q21 peak meters, decayed by app */
     int32_t peak_out;

@@ -45,7 +45,7 @@ static void make_factory_presets(void)
     p.gate = 15; p.comp = 45;
     p.bass = 55; p.mid = 45; p.treble = 60;
     p.delay_mix = 18; p.reverb_mix = 35; p.reverb_decay = 55;
-    strcpy(presets[0].name, "CLEAN");
+    memcpy(presets[0].name, "CLEAN", sizeof("CLEAN"));
     presets[0].fx = p;
 
     p = base_params();
@@ -53,7 +53,7 @@ static void make_factory_presets(void)
     p.gate = 25; p.comp = 20;
     p.bass = 58; p.mid = 62; p.treble = 55;
     p.delay_mix = 12; p.reverb_mix = 22; p.reverb_decay = 45;
-    strcpy(presets[1].name, "CRUNCH");
+    memcpy(presets[1].name, "CRUNCH", sizeof("CRUNCH"));
     presets[1].fx = p;
 
     p = base_params();
@@ -62,7 +62,7 @@ static void make_factory_presets(void)
     p.bass = 62; p.mid = 38; p.treble = 60;
     p.eq_low = 55; p.eq_mid = 45; p.eq_high = 55;
     p.delay_mix = 8; p.reverb_mix = 15; p.reverb_decay = 40;
-    strcpy(presets[2].name, "HIGH GAIN");
+    memcpy(presets[2].name, "HIGH GAIN", sizeof("HIGH GAIN"));
     presets[2].fx = p;
 
     p = base_params();
@@ -71,7 +71,7 @@ static void make_factory_presets(void)
     p.bass = 50; p.mid = 70; p.treble = 58;
     p.delay_ms = 460; p.delay_fb = 45; p.delay_mix = 32;
     p.reverb_mix = 40; p.reverb_decay = 65;
-    strcpy(presets[3].name, "LEAD");
+    memcpy(presets[3].name, "LEAD", sizeof("LEAD"));
     presets[3].fx = p;
 }
 
@@ -156,6 +156,9 @@ int flip_app_param_value(uint8_t param)
 
 void flip_app_edit_param(int32_t delta)
 {
+    /* Clamp delta first: extreme encoder values must not overflow int. */
+    if (delta > 1000) delta = 1000;
+    if (delta < -1000) delta = -1000;
     flip_fx_params_t *p = &presets[flip_preset_slot].fx;
     if (selected_param == FLIP_PARAM_DELAY_MS) {
         int v = (int)p->delay_ms + (int)delta * 10;
@@ -238,8 +241,8 @@ static void fb_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                     flip_color_t c)
 {
     if (x >= FB_W || y >= FB_H) return;
-    if (x + w > FB_W) w = (uint16_t)(FB_W - x);
-    if (y + h > FB_H) h = (uint16_t)(FB_H - y);
+    if ((uint32_t)x + w > FB_W) w = (uint16_t)(FB_W - x);
+    if ((uint32_t)y + h > FB_H) h = (uint16_t)(FB_H - y);
     for (uint16_t row = 0; row < h; row++)
         for (uint16_t col = 0; col < w; col++)
             fb[(y + row) * FB_W + (x + col)] = c;

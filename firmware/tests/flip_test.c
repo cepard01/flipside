@@ -200,6 +200,58 @@ int main(void)
     CHECK(flip_app_param_value(FLIP_PARAM_DELAY_MS) == 500,
           "tap tempo sets delay time");
 
+    /* ---- Base hardening: extremes must saturate, never UB ---- */
+    {
+        CHECK(flip_q21_to_q15(INT32_MAX) == 32767, "q21->q15 saturates high");
+        CHECK(flip_q21_to_q15(INT32_MIN) == -32768, "q21->q15 saturates low");
+        CHECK(flip_q21_neg_sat(INT32_MIN) == INT32_MAX, "neg_sat(INT32_MIN)");
+        CHECK(flip_q21_mul(INT32_MAX, INT32_MAX) == FLIP_Q21_ONE,
+              "q21_mul saturates");
+        CHECK(flip_soft_ceiling(INT32_MIN, 1000, FLIP_Q21_ONE - 1) < 0,
+              "soft_ceiling(INT32_MIN) bounded negative");
+        flip_biquad_t bq;
+        flip_biquad_init(NULL, 0, 0, 0, 0, 0);          /* must not crash */
+        CHECK(flip_biquad_process(NULL, 12345) == 0, "biquad NULL guard");
+        flip_biquad_init(&bq, INT32_MAX, INT32_MIN, INT32_MAX,
+                         INT32_MIN, INT32_MIN);
+        int32_t y = flip_biquad_process(&bq, INT32_MAX);
+        CHECK(y >= -FLIP_Q21_ONE && y <= FLIP_Q21_ONE,
+              "biquad extreme coefficients stay saturated");
+        /* Corrupt/out-of-range params are clamped by set_params. */
+        flip_fx_params_t wild;
+        memset(&wild, 0xFF, sizeof(wild));
+        wild.delay_ms = 0xFFFF;
+        flip_fx_set_params(&flip_fx, &wild);
+        CHECK(flip_fx.params.drive <= 100 && flip_fx.params.master <= 100 &&
+              flip_fx.params.delay_ms <= 900 &&
+              flip_fx.params.drive_model < FLIP_DRIVE_MODEL_COUNT,
+              "set_params clamps corrupt parameter struct");
+        int16_t in[FLIP_BLOCK_SIZE], out_l[FLIP_BLOCK_SIZE],
+                out_r[FLIP_BLOCK_SIZE];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+            in[i] = (i & 1) ? 32767 : -32768;
+        int peak = 0;
+        for (int blk = 0; blk < 200; blk++) {
+            flip_fx_process(&flip_fx, in, in, out_l, out_r, FLIP_BLOCK_SIZE);
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                if (abs(out_l[i]) > peak) peak = abs(out_l[i]);
+        }
+        CHECK(peak <= 32767, "full-scale square wave stays bounded");
+        flip_fx_process(NULL, in, in, out_l, out_r, FLIP_BLOCK_SIZE);
+        flip_fx_process(&flip_fx, NULL, NULL, out_l, out_r, FLIP_BLOCK_SIZE);
+        flip_fx_set_params(NULL, &wild);
+        flip_fx_set_params(&flip_fx, NULL);
+        flip_fx_init(NULL, NULL);
+        CHECK(1, "NULL guards in fx entry points do not crash");
+        flip_app_load_preset(0);
+        flip_app_handle_input(0, INT32_MAX);
+        CHECK(flip_app_param_value(flip_app_selected_param()) <= 100,
+              "extreme encoder delta clamps, no overflow");
+        flip_app_handle_input(0, INT32_MIN);
+        CHECK(flip_app_param_value(flip_app_selected_param()) >= 0,
+              "extreme negative encoder delta clamps");
+    }
+
     /* UI render is non-blank. */
     memset(captured, 0, sizeof(captured));
     flip_app_render_ui();

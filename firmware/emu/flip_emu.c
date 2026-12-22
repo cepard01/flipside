@@ -109,7 +109,7 @@ static uint32_t emu_adc[4] = {2048, 2048, 2048, 2048};
 int flip_hal_init(void)
 {
     memset(emu_flash, 0xFF, sizeof(emu_flash));
-
+    free(emu_sram);            /* double-init must not leak */
     emu_sram = calloc(1, emu_sram_size);
     if (!emu_sram) {
         return -1;
@@ -142,10 +142,12 @@ int flip_hal_init(void)
                  ExposureMask | KeyPressMask | KeyReleaseMask);
 
     emu_gc = XCreateGC(emu_dpy, emu_win, 0, NULL);
+    if (!emu_gc) { XCloseDisplay(emu_dpy); emu_dpy = NULL; return -1; }
 
     emu_ximg = XCreateImage(emu_dpy, CopyFromParent, 24, ZPixmap, 0,
                             (char *)emu_xpix,
                             FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT, 8, 0);
+    if (!emu_ximg) { XCloseDisplay(emu_dpy); emu_dpy = NULL; return -1; }
 
     /* Confirmation pattern: green border + grey centre, proving the
      * X11 pipeline works before the app takes over. */
@@ -177,8 +179,11 @@ void flip_hal_deinit(void)
     emu_running = false;
     if (emu_dpy) {
         XCloseDisplay(emu_dpy);
+        emu_dpy = NULL;
+        emu_ximg = NULL;   /* owned by display connection */
     }
     free(emu_sram);
+    emu_sram = NULL;
 }
 
 static flip_audio_cb_t emu_audio_cb = NULL;
@@ -228,7 +233,8 @@ fail:
 int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
                      uint32_t sample_rate, uint32_t block_size)
 {
-    (void)sample_rate; (void)block_size;
+    if (!cb || sample_rate == 0 || block_size == 0 ||
+        block_size > FLIP_BLOCK_SIZE) return -1;
     emu_audio_cb = cb;
     emu_audio_user = user_data;
     return 0;
@@ -360,13 +366,15 @@ uint32_t flip_hal_read_adc(uint32_t channel)
 int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                        const flip_color_t *pixels)
 {
+    if (!pixels) return -1;
     if (x >= FLIP_LCD_WIDTH || y >= FLIP_LCD_HEIGHT) return -1;
-    if (x + w > FLIP_LCD_WIDTH)  w = FLIP_LCD_WIDTH - x;
-    if (y + h > FLIP_LCD_HEIGHT) h = FLIP_LCD_HEIGHT - y;
+    uint16_t src_w = w;        /* source stride survives clipping */
+    if ((uint32_t)x + w > FLIP_LCD_WIDTH)  w = FLIP_LCD_WIDTH - x;
+    if ((uint32_t)y + h > FLIP_LCD_HEIGHT) h = FLIP_LCD_HEIGHT - y;
 
     for (uint16_t row = 0; row < h; row++) {
         for (uint16_t col = 0; col < w; col++) {
-            uint16_t c565 = pixels[row * w + col];
+            uint16_t c565 = pixels[(uint32_t)row * src_w + col];
             emu_xpix[(y + row) * FLIP_LCD_WIDTH + (x + col)] = rgb565_to_xpixel(c565);
         }
     }
@@ -385,21 +393,23 @@ int flip_lcd_clear(flip_color_t color)
 
 int flip_lcd_backlight(uint32_t pct)
 {
-    (void)pct;
+    if (pct > 100) return -1;
     return 0;
 }
 
 /* Flash */
 int flip_flash_read(uint32_t addr, uint8_t *buf, uint32_t len)
 {
-    if (addr + len > FLIP_FLASH_SIZE) return -1;
+    if (!buf && len > 0) return -1;
+    if (addr > FLIP_FLASH_SIZE || len > FLIP_FLASH_SIZE - addr) return -1;
     memcpy(buf, emu_flash + addr, len);
     return 0;
 }
 
 int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
 {
-    if (addr + len > FLIP_FLASH_SIZE) return -1;
+    if (!buf && len > 0) return -1;
+    if (addr > FLIP_FLASH_SIZE || len > FLIP_FLASH_SIZE - addr) return -1;
     for (uint32_t i = 0; i < len; i++) {
         emu_flash[addr + i] &= buf[i];
     }
@@ -408,7 +418,8 @@ int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
 
 int flip_flash_erase_sector(uint32_t addr)
 {
-    if (addr % FLIP_FLASH_SECTOR != 0 || addr + FLIP_FLASH_SECTOR > FLIP_FLASH_SIZE) {
+    if (addr % FLIP_FLASH_SECTOR != 0 ||
+        addr > FLIP_FLASH_SIZE - FLIP_FLASH_SECTOR) {
         return -1;
     }
     memset(emu_flash + addr, 0xFF, FLIP_FLASH_SECTOR);
@@ -439,6 +450,7 @@ void flip_hal_wdt_stop(void)
 /* Log */
 void flip_log(const char *fmt, ...)
 {
+    if (!fmt) return;
     va_list ap;
     va_start(ap, fmt);
     vfprintf(stdout, fmt, ap);
@@ -448,6 +460,7 @@ void flip_log(const char *fmt, ...)
 
 void flip_log_hex(const uint8_t *data, uint32_t len)
 {
+    if (!data) return;
     for (uint32_t i = 0; i < len; i++) {
         printf("%02x ", data[i]);
         if ((i + 1) % 16 == 0) printf("\n");
@@ -529,9 +542,9 @@ static int emu_dump_ppm(const char *path)
         uint32_t px = emu_xpix[i];
         uint8_t rgb[3] = { (uint8_t)(px >> 16), (uint8_t)(px >> 8),
                            (uint8_t)px };
-        fwrite(rgb, 1, 3, f);
+        if (fwrite(rgb, 1, 3, f) != 3) { fclose(f); return -1; }
     }
-    fclose(f);
+    if (fclose(f) != 0) return -1;
     return 0;
 }
 
