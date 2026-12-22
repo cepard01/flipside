@@ -4,6 +4,7 @@
 
 import hashlib
 import struct
+import random
 import subprocess
 import sys
 import tempfile
@@ -246,6 +247,53 @@ class CliTest(unittest.TestCase):
             rejected = self.run_cli("--verify", str(pkg_path))
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("error:", rejected.stderr)
+
+
+
+class ParserFuzzTest(unittest.TestCase):
+    """Deterministic fuzz: parser must reject cleanly, never crash/hang."""
+
+    def test_random_mutations_never_crash(self):
+        pkg = fw.build_fwsc(fake_app(5000), version="1.0.0")
+        rng = random.Random(0xF1151DE)
+        accepted = 0
+        for _ in range(2000):
+            mutated = bytearray(pkg)
+            for _ in range(rng.randint(1, 16)):
+                mutated[rng.randrange(len(mutated))] = rng.randrange(256)
+            try:
+                fw.parse_fwsc(bytes(mutated))
+                accepted += 1
+            except ValueError:
+                pass
+            # Any other exception type fails the test: clean rejection only.
+        # Mutations in padding/app payload may rarely still parse only if
+        # checksums were untouched; bound it tightly.
+        self.assertLess(accepted, 50)
+
+    def test_all_truncations_rejected(self):
+        pkg = fw.build_fwsc(fake_app(3000))
+        for cut in list(range(0, 512)) + [1000, 4096, fw.APP_BASE,
+                                          len(pkg) - 1]:
+            with self.assertRaises(ValueError, msg=f"cut={cut}"):
+                fw.parse_fwsc(pkg[:cut])
+
+    def test_random_garbage_rejected(self):
+        rng = random.Random(1234)
+        for size in (0, 1, 16, 256, 4096, 65536):
+            garbage = bytes(rng.randrange(256) for _ in range(size))
+            with self.assertRaises(ValueError):
+                fw.parse_fwsc(garbage)
+
+    def test_oversize_and_huge_length_fields_rejected(self):
+        pkg = bytearray(fw.build_fwsc(fake_app(3000)))
+        # Stamp absurd sizes into manifest region; parser must not try to
+        # allocate/read gigabytes.
+        for off in range(fw.APP_BASE - 256, fw.APP_BASE - 8, 8):
+            mutated = bytearray(pkg)
+            mutated[off:off + 8] = (2**63 - 1).to_bytes(8, "little")
+            with self.assertRaises(ValueError):
+                fw.parse_fwsc(bytes(mutated))
 
 
 if __name__ == "__main__":

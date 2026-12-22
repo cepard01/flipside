@@ -326,6 +326,30 @@ def parse_fwsc(package: bytes) -> PackageInfo:
             f"beyond the recorded size {package_size}"
         )
 
+    # --- Head validation: flash header, JLFS entries, 0xFF padding ---
+    # (Fuzzing showed mutations in the head were previously accepted:
+    # the parser must validate every byte it claims to verify.)
+    header = package[:FLASH_HEADER_SIZE]
+    stored_hcrc = struct.unpack_from("<H", header, 0)[0]
+    # Builder CRCs the header before replacing its first two bytes.
+    expected_header = struct.pack(
+        "<IIIIIIII", 0x10, 0x0101, FLASH_SIZE, 0, 0, 0, 0, 0)
+    if header[2:] != expected_header[2:]:
+        raise ValueError("flash header fields do not match this target")
+    if stored_hcrc != crc16_ccitt(expected_header):
+        raise ValueError("flash header CRC16 mismatch")
+    entries = (
+        jlfs_entry(APP_BASE, app_padded_size, 0x92, 0, "APP")
+        + jlfs_entry(0xFF000, 32, 0x02, 0xFF, "key_mac")
+    )
+    entries_end = FLASH_HEADER_SIZE + len(entries)
+    if package[FLASH_HEADER_SIZE:entries_end] != entries:
+        raise ValueError("JLFS entries do not match manifest/app layout")
+    pad1 = package[entries_end:MANIFEST_OFFSET]
+    pad2 = package[MANIFEST_OFFSET + MANIFEST_SIZE:HEAD_SIZE]
+    if pad1 != b"\xFF" * len(pad1) or pad2 != b"\xFF" * len(pad2):
+        raise ValueError("head padding is not all 0xFF")
+
     app = package[APP_BASE:APP_BASE + app_size]
     padding = package[APP_BASE + app_size:APP_BASE + app_padded_size]
     if padding != b"\xFF" * len(padding):

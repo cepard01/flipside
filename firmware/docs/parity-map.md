@@ -1,0 +1,53 @@
+# Stock parity map — what the base must support
+
+Goal (Pedro, 2026-12-22): a base solid enough for FLIPSIDE to become as
+complete as the stock Pocket Amp firmware and a robust pedalboard
+(Valeton / Quad Cortex class experience), within honest AC791N/WL82
+limits. Base first: this map defines interfaces and budgets; features
+land later through the gate in `architecture.md`.
+
+Status key: **base-ready** (works in emulator today), **interface**
+(data model/protocol defined + tested, feature not built),
+**research** (blocked on hardware facts), **hardware** (needs chip
+bring-up to prove).
+
+| Stock capability | FLIPSIDE base status | Notes / budget |
+|---|---|---|
+| 80 presets (40 factory + 40 user), banks | interface | Preset schema v1 + versioning/migration rules; storage regions sized for 128 presets (see storage layout). Factory 4 today. |
+| 6 module slots (FX/AMP/CAB/MOD/DLY/REV), reorderable | interface | Slot graph base: reorderable module IDs, tails bus outside slots, crossfade points defined. Current chain is fixed-order; graph execution is the next base step. |
+| 20 amp models | base-ready (3) | Drive models clean/crunch/high-gain in Q21; model = parameter set, adding models is data + voicing, not architecture. |
+| 20 cab sims + user IR loading | interface | FIR cab today (48 taps). IR region in flash layout; IR length budget: 512 taps @44.1kHz max by CPU (measure on chip), stored int16. |
+| FX (gate/comp/drive), MOD, DLY, REV | base-ready (no MOD yet) | Gate/comp/drive/tone/EQ/cab/delay/reverb running; MOD slot reserved in graph + parameter system. |
+| Tuner | interface | Input tap point defined (pre-gate dry); algorithm lands as feature through gate. |
+| Bluetooth audio (backing track) | research | Radio/BLE stack on AC791N via pendel-bsp study; CPU budget must reserve mixing + resampling. Not promised until measured. |
+| BLE app control / editor | interface | Versioned protocol spec (framing, CRC, bounds-checked parser, fuzzed). Transport (BLE vs USB) is below the protocol. |
+| USB audio / OTG recording | interface | Dry+wet path defined in graph; HAL audio contract covers block IO. Chip USB device bring-up is hardware work. |
+| Chocolate Plus footswitch | interface | Control-plane event model: footswitch events, long-press, debounce, bounded queue. BLE-MIDI/USB-MIDI are transports into the same events. |
+| Expression pedal | interface | Continuous control event with calibration curve in parameter metadata (range/curve/smoothing/morphable). |
+| A<->B morph (FLIPSIDE differentiator) | interface | Morphability flag per parameter; morph engine parked until base gate is green (Pedro's order). |
+| Scenes/snapshots | interface | Scene = parameter snapshot set inside preset schema; tails preserved by graph design. |
+| Backup/restore | interface | Storage base: CRC + version + atomic update + rollback on simulated NOR, corruption-tested. |
+| Battery / power states | research | HAL hooks reserved; real fuel-gauge/sleep behavior needs hardware facts. |
+| Firmware update (.fwsc) | research | Packager + verifier + NOR simulation base-ready; SFC encryption unknown — flashing blocked, see flash-safety.md. |
+
+## Budgets (measured or explicitly estimated)
+
+- Audio block: 32 frames @ 44118 Hz = 0.725 ms. Host emulator runs the
+  full chain + 60 s long-run test in ~1 s wall (host CPU, not chip).
+  Chip CPU per block is **unmeasured** until pi32v2 cross-build +
+  hardware; no feature may assume it.
+- RAM: `flip_fx_chain_t` a few tens of KiB static (delay 900 ms int16
+  = ~79 KiB is the largest single buffer). Preset bank in RAM: schema
+  v1 preset <= 256 B, 128 presets = 32 KiB if fully resident (or
+  load-on-demand from flash).
+- Flash 1 MiB: head 16 KiB, app <= 0xA1000, user data region for
+  presets/IRs defined in storage layout, OTA staging 0xB8000.
+- Latency: ~1.45 ms block in/out + codec; graph crossfades <= 5 ms.
+
+## Honest limits
+
+Quad Cortex-class *experience* (scenes, morph, editor, instant preset
+changes with tails) is an architecture target. Quad Cortex-class
+*modeling depth* (long NAM captures, 2048+ tap IRs, many simultaneous
+blocks) does not fit this SoC and will not be promised. The base wins
+on playability, safety and openness within the silicon.
