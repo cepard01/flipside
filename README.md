@@ -16,6 +16,9 @@ This repository contains:
    scratch on top of the RE findings, with a **1:1 hardware emulator** so you can develop
    on PC before flashing the real device.
 
+   Product design (end-to-end, no code yet): `firmware/docs/firmware-design.md` — screens,
+   menus, navigation, stage/study modes, color system, roadmap.
+
 ## Reverse Engineering Status
 
 ### Status Legend

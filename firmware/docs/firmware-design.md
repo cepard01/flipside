@@ -215,6 +215,283 @@ Embedded LCD is not web, but principles apply:
 6. **Phase 5**: chip HAL completion, USB/BLE, flashing.
 7. **Phase 6**: hardware validation, release.
 
+## 16. Screen wireframes (240×240, scale 1 = 5×7 px font)
+
+Legend: `[ ]` button hint, `>` selected row, `*` dirty, `#` bar fill.
+
+### 16.1 HOME — preset view
+```
++--------------------------------------+
+| FLIP  SIDE        01/04       [BAT]  |  <- top bar 40px, panel
+| POCKET AMP                           |
++--------------------------------------+
+|                                      |
+|   CLEAN   *                          |  <- preset name scale3
+|                                      |
+|  +--------+ +--------+ +--------+ +--+ |
+|  | GATE   | | COMP   | | DRV    | |TN| |  <- 2x4 FX grid
+|  +--------+ +--------+ +--------+ +--+ |
+|  | EQ     | | CAB    | | DLY    | |RV| |
+|  +--------+ +--------+ +--------+ +--+ |
+|                                      |
+|  BASS  42  [====================]    |  <- param + bar
+|  IN  [========          ]            |
+|  OUT [==========        ]            |
+| H/P PRESET  L+R SAVE  ENC EDIT       |
++--------------------------------------+
+```
+
+### 16.2 CHAIN — slot list
+```
++--------------------------------------+
+| CHAIN                      01 CLEAN  |
++--------------------------------------+
+| > FX   Noise Gate        [ON]        |
+|   AMP  Clean             [ON]        |
+|   CAB  1x12 Open         [ON]        |
+|   MOD  (empty)           [OFF]       |
+|   DLY  Analog            [ON]        |
+|   REV  Room              [ON]        |
++--------------------------------------+
+| ENC scroll  PUSH edit  HOLD reorder  |
++--------------------------------------+
+```
+
+### 16.3 PARAM EDIT (overlay)
+```
++--------------------------------------+
+| PARAM EDIT: DRIVE GAIN               |
++--------------------------------------+
+|                                      |
+|            62                        |  <- value scale3
+|   [==========================]       |
+|                                      |
+|  related: DRIVE TONE, DRV LEVEL      |
+|  curve: log   range 0..100           |
+|                                      |
+| ENC change   HOME exit   L+R save     |
++--------------------------------------+
+```
+
+### 16.4 TUNER
+```
++--------------------------------------+
+| TUNER                  ref 440 Hz    |
++--------------------------------------+
+|                                      |
+|            E2                        |  <- note scale4
+|   -50  [====|====]  +50             |  <- cents bar
+|            ^ needle                  |
+|                                      |
+|  input: DI (pre-gate)   mute: ON     |
+|  ENC push: tap ref   HOME exit       |
++--------------------------------------+
+```
+
+### 16.5 METRONOME
+```
++--------------------------------------+
+| METRONOME        4/4   accent ON     |
++--------------------------------------+
+|                                      |
+|            120                       |  <- BPM scale4
+|            BPM                       |
+|   (O) ( ) ( ) ( )   beat 1          |  <- beat LEDs
+|                                      |
+|  tap: ENC push   +/- : BPM           |
+|  HOME exit                           |
++--------------------------------------+
+```
+
+### 16.6 LOOPER
+```
++--------------------------------------+
+| LOOPER            len 0:08.2  sync   |
++--------------------------------------+
+|  [====waveform progress====]         |
+|                                      |
+|  state: RECORDING (red)              |
+|  REC  PLAY  OVERDUB  STOP  UNDO CLR  |
+|                                      |
+|  1/2 speed: OFF   reverse: OFF       |
+|  HOME exit                           |
++--------------------------------------+
+```
+
+### 16.7 SCENE SELECT
+```
++--------------------------------------+
+| SCENES — preset 01 CLEAN             |
++--------------------------------------+
+| > A  Clean (default)                 |
+|   B  Lead burst                      |
+|   C  Ambient                         |
+|   D  (empty)                         |
++--------------------------------------+
+| ENC scroll  PUSH load  HOLD save     |
+| L+R morph A<->B                      |
++--------------------------------------+
+```
+
+### 16.8 SETTINGS (scrollable list)
+```
++--------------------------------------+
+| SETTINGS                             |
++--------------------------------------+
+| > Audio: input gain  +6 dB           |
+|   Audio: output level  80%           |
+|   Audio: noise gate  -40 dB          |
+|   Audio: load IR...                  |
+|   Control: footswitch mode           |
+|   Control: expression calib          |
+|   Control: MIDI channel  1           |
+|   System: brightness  80%            |
+|   System: auto-off  10 min           |
+|   System: battery  78%               |
+|   System: factory reset              |
+|   System: firmware  63c1730          |
+|   System: backup / restore           |
++--------------------------------------+
+| ENC scroll  PUSH edit  HOME back      |
++--------------------------------------+
+```
+
+### 16.9 STAGE view (full screen, high contrast)
+```
++--------------------------------------+
+|                                      |
+|                                      |
+|            LEAD                      |  <- preset name scale4
+|            SCENE B                   |
+|                                      |
+|   [IN ======]   [OUT ========]       |
+|                                      |
+|   BPM 120   TUNER: E2 +3c            |
+|                                      |
+|   battery 78%   (no hints)           |
++--------------------------------------+
+```
+
+## 17. Menu tree (navigation)
+
+```
+HOME
+ ├─ LEFT/RIGHT → preset +/-
+ ├─ HOME (long) → TUNER
+ ├─ ENC push → CHAIN
+ │   └─ PUSH → PARAM EDIT
+ │       └─ HOME → CHAIN
+ │   └─ HOLD+ENC → reorder slot
+ ├─ HOME (short) → next top mode: CHAIN → TUNER → METRONOME → LOOPER → HOME
+ ├─ ENC (long) → SCENE SELECT
+ │   └─ PUSH → load scene
+ │   └─ HOLD → save scene
+ │   └─ L+R → MORPH toggle
+ ├─ LEFT+RIGHT → PRESET SAVE (confirm)
+ └─ (from any) SETTINGS via HOME long? (or dedicated combo)
+```
+
+Top-mode cycle: HOME → CHAIN → TUNER → METRONOME → LOOPER → HOME.
+SETTINGS reachable from HOME via HOLD HOME (2 s) or from CHAIN footer.
+
+## 18. Interaction flows
+
+### Save preset
+1. Edit param → dirty flag `*`.
+2. LEFT+RIGHT → confirm dialog "SAVE PRESET 01?".
+3. Confirm → atomic journal append + GC if needed; clear dirty.
+4. Cancel (HOME) → keep dirty.
+
+### Preset change with tails
+1. LEFT/RIGHT → crossfade 5 ms, tails bus preserved, param state loaded.
+2. If dirty, warn (optional setting).
+
+### Scene load
+1. ENC long → SCENE SELECT.
+2. Select A-D → PUSH → apply snapshot, keep tails.
+
+### Morph
+1. In scene A, L+R → morph to B over encoder-controlled duration.
+2. Encoder sets morph time (0.1–4 s).
+
+## 19. Button / control map (physical)
+
+| Control | Short | Long |
+|---|---|---|
+| HOME | cycle top mode | tuner toggle / settings |
+| LEFT | preset - | (hold) reorder in chain |
+| RIGHT | preset + | (hold) reorder in chain |
+| VOL+ | master vol + | — |
+| VOL- | master vol - | — |
+| ENC push | confirm / edit | scene select |
+| ENC rotate | scroll / value | (with hold) reorder |
+| VOL pot | master (alt) | — |
+
+## 20. Color & state tokens (embedded)
+
+| Token | Hex | Use |
+|---|---|---|
+| bg | #0F0F23 | background |
+| panel | #1B1B30 | top bar, cards |
+| fg | #F8FAFC | primary text |
+| muted | #94A3B8 | secondary text |
+| primary | #1E1B4B | headers |
+| secondary | #4338CA | section accents |
+| accent | #22C55E | active/on/confirmed |
+| warn | #F59E0B | dirty/unsaved |
+| destructive | #EF4444 | errors/clipping |
+| cyan | #07FF | FLIP brand / input meter |
+| orange | #FC60 | SIDE brand / output meter |
+
+State rules: active = accent + inverted bar; disabled = muted + no action;
+dirty = warn asterisk; clipping = destructive flash.
+
+## 21. Typography scale
+
+- Scale 1: 5×7 px (labels, hints, meters).
+- Scale 2: 10×14 px (param names, values).
+- Scale 3: 15×21 px (preset names).
+- Scale 4: 20×28 px (tuner note, BPM, stage name) — custom bold bitmap to be authored.
+
+## 22. Storage map (flash)
+
+| Region | Range | Content |
+|---|---|---|
+| Head | 0x00000–0x04000 | SPL, isd_config, JLFS |
+| App | 0x04000–0x65000 | firmware image |
+| Preset bank | 0x65000–0xA5000 | 128 slots × 256 B (journal) |
+| VM/OTA | 0xB5000–0xBD000 | staging |
+| BTIF | 0xBD000–0xBE000 | Bluetooth info |
+| OTP | 0xBE000–0xBF000 | one-time |
+| USR | 0xBF000–0xFF000 | user data (IRs, recordings) |
+| key_mac | 0xFF000–0x100000 | keys |
+
+## 23. Audio routing diagram
+
+```
+Guitar/Bass → Codec ADC → ALNK RX (ch1, 24-bit)
+   → [input gain] → Gate → Comp → Drive → Tone → EQ → Cab → (MOD)
+   → Delay (tails) → Reverb (tails) → Limiter → ALNK TX (ch0) → Codec DAC → Out
+Dry tap (pre-gate) → Tuner / USB record / DI monitor
+Backing track (BT/USB) → mix post-cab (research)
+```
+
+## 24. Safety & recovery
+
+- Atomic preset save (journal append + CRC).
+- Dual-slot NOR for settings.
+- Flashing blocked until SFC vector verified + 1 MiB backup + rehearsed recovery.
+- Watchdog 5 s, self-rescue after 2 boots.
+- Power-loss during save: journal rollback, keep previous.
+
+## 25. Open questions
+
+- Battery on SARADC ch9: unconfirmed (leave provisional).
+- PC5/PC9 enables: stock keeps low; we follow stock.
+- IR max taps: measure on chip (512 target).
+- CPU budget per block: unmeasured.
+- Bluetooth audio feasibility: research.
+
 ## 15. Out of scope / honest limits
 
 - Quad-Cortex-class modeling depth (long NAM, 2048+ tap IRs) will not fit.
