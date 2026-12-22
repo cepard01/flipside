@@ -856,6 +856,90 @@ static void render_param(void)
     render_footer("ENC EDIT L/R PARAM PUSH CHAIN");
 }
 
+/* TUNER shell: no pitch detector yet -- renders NO SIGNAL and a
+ * centred needle, never a fake note. Mute is stub state. */
+static void render_tuner(void)
+{
+    fb_puts(84, 64, "--", COL_FG, COL_BG, 3);
+    fb_puts(72, 104, "NO SIGNAL", COL_WARN, COL_BG, 1);
+    fb_bar(20, 140, 200, 10, 50, COL_PRIMARY);
+    fb_rect(118, 132, 4, 26, COL_ACCENT); /* needle at 0 cents */
+    fb_puts(20, 156, "-50", COL_FG, COL_BG, 1);
+    fb_puts(104, 156, "0", COL_FG, COL_BG, 1);
+    fb_puts(196, 156, "+50", COL_FG, COL_BG, 1);
+    fb_puts(8, 186, ui_stub.tuner_mute ? "MUTED (SHELL)"
+                                       : "MUTE OFF (SHELL)",
+            ui_stub.tuner_mute ? COL_DESTRUCTIVE : COL_FG, COL_BG, 1);
+    render_footer("PUSH MUTE HOME MENU");
+}
+
+/* METRONOME shell: BPM/tap are real UI state, no click audio
+ * yet. Beat LEDs derive from the HAL clock (deterministic
+ * under the emulator virtual clock). */
+static void render_metro(void)
+{
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%u", ui_stub.metro_bpm);
+    fb_puts(64, 64, buf, COL_FG, COL_BG, 3);
+    fb_puts(150, 84, "BPM", COL_CYAN, COL_BG, 2);
+    snprintf(buf, sizeof(buf), "%u/4 SHELL", ui_stub.metro_sig);
+    fb_puts(88, 116, buf, COL_FG, COL_BG, 1);
+    uint32_t beat_ms = 60000u / ui_stub.metro_bpm;
+    uint32_t beat = (flip_hal_ms() / beat_ms) % ui_stub.metro_sig;
+    for (uint8_t i = 0; i < ui_stub.metro_sig; i++) {
+        uint16_t x = (uint16_t)(72 + i * 28);
+        bool on = i == beat;
+        fb_rect(x, 150, 18, 18, on ? COL_ACCENT : COL_MUTED);
+        snprintf(buf, sizeof(buf), "%u", i + 1);
+        fb_puts((uint16_t)(x + 6), 156, buf,
+                on ? COL_BLACK : COL_FG, on ? COL_ACCENT : COL_MUTED, 1);
+    }
+    render_footer("PUSH TAP ENC BPM HOME MENU");
+}
+
+/* LOOPER shell: transport/speed/reverse are stub state, no loop
+ * buffer yet; progress is a clock placeholder, labelled SHELL. */
+static void render_looper(void)
+{
+    static const char *states[] = { "STOP", "REC", "PLAY" };
+    char buf[40];
+    fb_puts(8, 56, states[ui_stub.looper_state], COL_FG, COL_BG, 3);
+    fb_puts(150, 76, "SHELL", COL_WARN, COL_BG, 1);
+    uint32_t pct = ui_stub.looper_state == 0
+                       ? 0 : (flip_hal_ms() / 100u) % 100u;
+    fb_bar(8, 110, 224, 16, pct,
+           ui_stub.looper_state == 1 ? COL_DESTRUCTIVE : COL_ACCENT);
+    snprintf(buf, sizeof(buf), "SPEED %u%% %s", ui_stub.looper_speed,
+             ui_stub.looper_reverse ? "REVERSE" : "FORWARD");
+    fb_puts(8, 146, buf, COL_FG, COL_BG, 1);
+    fb_puts(8, 170, ui_stub.looper_state == 0 ? "NO LOOP"
+                                              : "NO AUDIO YET",
+            COL_MUTED, COL_BG, 1);
+    render_footer("PUSH TRANSPORT L/R SPEED");
+}
+
+/* SCENE shell: A/B/C/D selection + morph percent are stub
+ * state; scene snapshots exist in the preset schema but scene
+ * switching/morph DSP does not, and is not faked here. */
+static void render_scene(void)
+{
+    char buf[40];
+    for (uint8_t i = 0; i < 4; i++) {
+        uint16_t x = (uint16_t)(8 + i * 58);
+        bool sel = i == ui_stub.scene;
+        fb_rect(x, 64, 52, 52, sel ? COL_ACCENT : COL_MUTED);
+        snprintf(buf, sizeof(buf), "%c", 'A' + i);
+        fb_puts((uint16_t)(x + 17), 82, buf,
+                sel ? COL_BLACK : COL_FG, sel ? COL_ACCENT : COL_MUTED,
+                3);
+    }
+    snprintf(buf, sizeof(buf), "MORPH %u%% (SHELL)",
+             ui_stub.morph_pct);
+    fb_puts(8, 140, buf, COL_FG, COL_BG, 1);
+    fb_bar(8, 160, 224, 14, ui_stub.morph_pct, COL_PRIMARY);
+    render_footer("L/R SCENE ENC MORPH HOME MENU");
+}
+
 static void render_shell_placeholder(void)
 {
     fb_puts(8, 84, ui_mode_label(ui_mode), COL_FG, COL_BG, 3);
@@ -871,6 +955,10 @@ void flip_app_render_ui(void)
     case UI_HOME: render_home(); break;
     case UI_CHAIN: render_chain(); break;
     case UI_PARAM: render_param(); break;
+    case UI_TUNER: render_tuner(); break;
+    case UI_METRO: render_metro(); break;
+    case UI_LOOPER: render_looper(); break;
+    case UI_SCENE: render_scene(); break;
     default: render_shell_placeholder(); break;
     }
     /* VOL overlay over every screen (pot move or VOL-/+). */

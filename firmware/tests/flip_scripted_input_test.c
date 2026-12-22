@@ -332,6 +332,35 @@ int main(void)
     check_golden("param-edit-bass", 0xd10652ceu);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
     check_golden("chain-after-param", 0x17296867u);
+    /* Shell screens: HOME cycles CHAIN -> TUNER -> METRO ->
+     * LOOPER -> SCENE; stub state changes, no fake DSP. */
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_TUNER, "HOME cycles to TUNER");
+    check_golden("tuner-shell", 0x69e980f2u);
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_stub()->tuner_mute, "tuner mute stub toggles");
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_METRO, "HOME cycles to METRO");
+    step(0, 10);
+    CHECK(flip_app_ui_stub()->metro_bpm == 130,
+          "encoder sets metronome BPM stub");
+    check_golden("metro-shell", 0xeef44a63u);
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_LOOPER, "HOME cycles to LOOPER");
+    tap(FLIP_BTN_PUSH);
+    tap(FLIP_BTN_RIGHT);
+    CHECK(flip_app_ui_stub()->looper_state == 1 &&
+          flip_app_ui_stub()->looper_speed == 105,
+          "looper transport/speed stubs");
+    check_golden("looper-shell", 0xea1cc5ddu);
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_SCENE, "HOME cycles to SCENE");
+    tap(FLIP_BTN_RIGHT);
+    step(0, 25);
+    CHECK(flip_app_ui_stub()->scene == 1 &&
+          flip_app_ui_stub()->morph_pct == 25,
+          "scene/morph stubs");
+    check_golden("scene-shell", 0xa5a83347u);
     flip_hal_deinit();
 
     bool inv_a = false, inv_b = false;
