@@ -664,6 +664,26 @@ uint32_t flip_emu_lcd_pixel(uint16_t x, uint16_t y)
     return emu_xpix[y * FLIP_LCD_WIDTH + x];
 }
 
+void flip_emu_inject_buttons(uint32_t mask)
+{
+    emu_buttons = mask;
+}
+
+void flip_emu_inject_encoder(int32_t delta)
+{
+    emu_encoder_delta += delta;
+}
+
+uint32_t flip_emu_frame_hash(void)
+{
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT; i++) {
+        hash ^= emu_xpix[i] & 0xFFFFFFu;
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
 #ifndef FLIP_EMU_NO_MAIN
 int main(int argc, char **argv)
 {

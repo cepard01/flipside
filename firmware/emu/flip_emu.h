@@ -22,6 +22,16 @@ void flip_emu_set_headless(bool headless);
 /* Framebuffer probe: converted pixel at (x, y), 0 outside the panel. */
 uint32_t flip_emu_lcd_pixel(uint16_t x, uint16_t y);
 
+/* Scripted input: set the button mask the HAL reports and queue an
+ * encoder delta (accumulates until read), exactly as X11 keys do.
+ * Lets headless tests drive the real app input path deterministically. */
+void flip_emu_inject_buttons(uint32_t mask);
+void flip_emu_inject_encoder(int32_t delta);
+
+/* FNV-1a hash of the whole framebuffer: frame identity for
+ * determinism assertions without dumping pixels. */
+uint32_t flip_emu_frame_hash(void);
+
 #ifdef __cplusplus
 }
 #endif

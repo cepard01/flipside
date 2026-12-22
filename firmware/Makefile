@@ -165,10 +165,20 @@ $(STORE_HAL_BIN): $(STORE_HAL_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(STORE_HAL_SRCS) \
 	    $(HOST_LDFLAGS)
 
-test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN)
+# Scripted-input determinism: real app + emulator HAL, injected
+# buttons/encoder, frame-hash identity across identical runs.
+SCRIPT_BIN := $(BUILDDIR)/flip_scripted_input_test
+SCRIPT_SRCS := $(HOST_SRCS) tests/flip_scripted_input_test.c
+$(SCRIPT_BIN): $(SCRIPT_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(SCRIPT_SRCS) \
+	    $(HOST_LDFLAGS)
+
+test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN)
 	./$(TEST_BIN)
 	./$(HAL_TEST_BIN)
 	./$(STORE_HAL_BIN)
+	./$(SCRIPT_BIN)
 	python3 tools/test_make_fwsc.py
 
 # Sanitizers: ASan+UBSan host test (memory safety / UB gate).
@@ -190,10 +200,17 @@ $(STORE_HAL_SAN_BIN): $(STORE_HAL_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(STORE_HAL_SRCS) $(HOST_LDFLAGS)
-test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN)
+SCRIPT_SAN_BIN := $(BUILDDIR)/flip_scripted_input_test_san
+$(SCRIPT_SAN_BIN): $(SCRIPT_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(SCRIPT_SRCS) $(HOST_LDFLAGS)
+test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN)
 	./$(SAN_BIN)
 	./$(HAL_SAN_BIN)
 	./$(STORE_HAL_SAN_BIN)
+	./$(SCRIPT_SAN_BIN)
 
 # Coverage (gcov): builds instrumented test, prints line coverage.
 coverage: $(TEST_SRCS)
@@ -218,7 +235,7 @@ analyze:
 	if echo 'int main(void){return 0;}' | \
 	    $(CC) -fanalyzer -x c - -c -o /dev/null >/dev/null 2>&1; then \
 	    echo "analyze: gcc -fanalyzer over portable + emu + tests"; \
-	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c; do \
+	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c; do \
 	        $(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -fanalyzer -Werror \
 	            -c $$f -o /dev/null || exit 1; \
 	    done; \
