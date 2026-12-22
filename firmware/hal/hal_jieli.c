@@ -863,14 +863,74 @@ void flip_log_hex(const uint8_t *data, uint32_t len)
     (void)len;
 }
 
-/* ---- Entry point ----
- * UNVERIFIED on hardware: assumes the mask-ROM/loader hands over with
- * a valid stack and .data/.bss already set up (crt0 duties). A real
- * crt0 (stack setup, .data copy, .bss clear) is still TODO before any
- * flashing attempt; this only makes the cross link complete. */
-void _start(void); /* entry, defined below */
-void _start(void)
+/* ---- Startup (crt0 duties, called from hal/crt0.S) ----
+ * PA-MOD: sequence adapted from pendel-bsp (MPL-2.0) fm1_irq_init +
+ * hwtest fm1_cstart, with attribution. UNVERIFIED on FLIPSIDE
+ * hardware: SPL handover, vector table ownership and the debug
+ * STATUS area are taken from pendel-bsp documentation, not measured.
+ * Clock/cache are deliberately NOT reprogrammed here: the SPL/stock
+ * clock setup is inherited (flip_hal_clock_check only reads it back).
+ * The watchdog is armed later by flip_hal_init, as before. */
+extern uint32_t _sdata[], _edata[], _data_load[];
+extern uint32_t _sbss[], _ebss[];
+extern uint32_t _spool[], _epool[];
+extern uint32_t _rt_start[], _rt_end[], _rt_load[];
+extern const char flip_fatal_stubs[];
+
+/* Crash record in .noinit: survives resets so the next boot (or a
+ * debugger) can see which vector fired. Layout is ours. */
+struct flip_crash {
+    uint32_t magic;      /* 0x464C4950 'FLIP' once written */
+    uint32_t count;
+    uint32_t vec;
+    uint32_t rets;       /* interrupted return address */
+    uint32_t psr;
+};
+static struct flip_crash flip_crash
+    __attribute__((section(".noinit"), used));
+
+void flip_fault_c(const uint32_t *frame);
+void flip_cstart(void);
+
+void flip_fault_c(const uint32_t *frame)
 {
+    /* Frame (hal/crt0.S): r0..r15, reti, rete, retx, rets(stub+6),
+     * psr, icfg, usp, ssp, sp, rets(orig). Vector = stub index. */
+    flip_crash.magic = 0x464C4950u;
+    flip_crash.count++;
+    flip_crash.vec = (frame[19] - (uint32_t)(uintptr_t)flip_fatal_stubs) / 6u - 1u;
+    flip_crash.rets = frame[25];
+    flip_crash.psr = frame[20];
+}
+
+static void flip_irq_init(void)
+{
+    for (uint32_t i = 0; i < 32u; i++)
+        REG32(0x1EEF100u + 4u * i) = 0;   /* every source off (CPU0) */
+    FM1_ILAT_CLR = 0xFFu;
+    REG32(0x1EEF0D4u) = 0xFFFFFFFFu;      /* EMU_MSG: clear causes */
+    if (!(REG32(0x1EEE240u) & 1u))
+        REG32(0x1EEE240u) = 0xE7u;        /* DBG_WR_EN unlock */
+    REG32(0x1EEE248u) = 0xFFFFFFFFu;      /* DBG_MSG_CLR */
+    for (uint32_t i = 0; i < 128u; i++)
+        FM1_VEC[i] = (uint32_t)(uintptr_t)(flip_fatal_stubs + 6u * i);
+    /* CPU exception (vector 1): enable, priority 7. */
+    FM1_ICFG(1) = (FM1_ICFG(1) & ~0xF0u) | 0xF0u;
+    /* Divide-by-zero trap off: the compiler may speculate a guarded
+     * divide, and a trap would reset the device (pendel-bsp note). */
+    REG32(0x1EEF0D0u) &= ~(1u << 2);      /* EMU_CON */
+}
+
+void flip_cstart(void)
+{
+    flip_irq_init();
+    for (uint32_t *d = _sbss; d < _ebss; d++) *d = 0;
+    for (uint32_t *d = _spool; d < _epool; d++) *d = 0;
+    const uint32_t *s = _data_load;
+    for (uint32_t *d = _sdata; d < _edata; d++) *d = *s++;
+    s = _rt_load;
+    for (uint32_t *d = _rt_start; d < _rt_end; d++) *d = *s++;
+
     if (flip_hal_init() != 0) {
         for (;;) { }
     }

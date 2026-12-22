@@ -33,14 +33,18 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORTABLE_DIRS = ["app", "dsp", "include"]
 STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
-# Portable size budgets (host -O2 proxy, docs/architecture.md).
-# Measured 2026-12-22: text 26273 B, data 932 B,
-# BSS 212248 B (framebuffer 115200 + flip_fx_chain_t 96824 + misc).
-# Headroom is deliberately small: growing past a budget requires a
-# conscious budget bump with the new state documented, not silence.
+# Portable size budgets (host -O2 proxy, docs/memory-map.md).
+# Real SRAM: RAM 72 KiB + POOL 368 KiB = 440 KiB for .data/.bss/.pool,
+# stacks and the reserved boot area excluded; app.ld ASSERTs enforce
+# the hard per-region limits at cross-link time. This gate is the
+# early warning: portable BSS (framebuffer 115200 + flip_fx_chain_t
+# ~94.8 KiB + misc, measured 2026-12-22) may grow to 320 KiB, leaving
+# >= 120 KiB of POOL/RAM for HAL state, IR/looper buffers and morph
+# state. Growing past it requires a conscious budget bump with the
+# new state documented, not silence.
 TEXT_BUDGET_BYTES = 32 * 1024
 DATA_BUDGET_BYTES = 1536
-BSS_BUDGET_BYTES = 216 * 1024
+BSS_BUDGET_BYTES = 320 * 1024
 
 BANNED_EVERYWHERE = [
     "malloc", "calloc", "realloc", "free", "alloca",

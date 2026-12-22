@@ -11,7 +11,14 @@
 
 uint8_t flip_preset_slot = 0;
 uint32_t flip_master_volume = 800;
-flip_fx_chain_t flip_fx;
+/* Big zeroed buffers live in the chip POOL region (docs/memory-map.md);
+ * on host the section attribute is a no-op. */
+#ifdef FLIP_CHIP_JIELI
+#define FLIP_POOL __attribute__((section(".pool"), aligned(32)))
+#else
+#define FLIP_POOL
+#endif
+FLIP_POOL flip_fx_chain_t flip_fx;
 
 static flip_preset_t presets[FLIP_FACTORY_PRESET_COUNT];
 static uint8_t selected_param = FLIP_PARAM_DRIVE;
@@ -230,7 +237,7 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
 #define FB_W FLIP_LCD_WIDTH
 #define FB_H FLIP_LCD_HEIGHT
 
-static flip_color_t fb[FB_W * FB_H];
+static FLIP_POOL flip_color_t fb[FB_W * FB_H];
 
 static void fb_clear(flip_color_t c)
 {

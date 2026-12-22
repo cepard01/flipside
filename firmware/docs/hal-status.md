@@ -39,20 +39,21 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   reprograms clocks (reprogramming must run from RAM, IRQs off).
 - Minimal original `snprintf/vsnprintf` (vendor libc lacks them;
   verified with `nm`), `flip_log` deliberate no-op until a console
-  exists, `_start` entry that assumes loader-provided stack and
-  .data/.bss setup.
+  exists. Real crt0 (`hal/crt0.S` + `flip_cstart`, PA-MOD from
+  pendel-bsp MPL-2.0): SPL handover probe, own stacks, IRQ/vector
+  init with 128 fatal stubs + .noinit crash record, .bss/.pool
+  zero, .data/.ram_text copy. UNVERIFIED on hardware.
 
 ## Not implemented / blocked
 
-- **crt0**: real stack setup, .data copy, .bss clear, vector table,
-  RAM-text flash driver placement. `_start` is a link-complete
-  placeholder, UNVERIFIED. This blocks any boot attempt.
-- **RAM layout**: `app.ld` grants 512 KiB RAM at 0x01C00000, but
-  pendel-bsp maps RAMTEXT 24 KiB + RAM 96 KiB + NOINIT, with
-  0x01C7FD50+ reserved (boot info/mailbox/vectors). Our .bss alone
-  is ~209 KiB (framebuffer 115,200 B + DSP chain ~97 KiB), which
-  likely exceeds the real SRAM budget — needs a measured memory
-  map and probably framebuffer/chain diet before hardware.
+- **RAM-text flash driver**: `.ram_text` region exists and crt0
+  copies it, but flash program/erase still runs from XIP; moving
+  the SFC driver into RAMTEXT is pending (flash-busy safety).
+- **Boot**: crt0 + real memory map landed (see `memory-map.md`:
+  SRAM 512 KiB partitioned, framebuffer + DSP chain in the 368 KiB
+  POOL, linker ASSERTs on every region), but nothing has booted on
+  hardware. SPL handover, LCD init and clock inheritance remain
+  UNVERIFIED; flashing stays blocked below.
 - **USB device** (MIDI EP1, CDC EP2/3, UAC EP4): a full stack
   exists in pendel-bsp `chip/usb.c` (MPL-2.0, poll-driven at 2 kHz,
   composite descriptors). Integrating it is a deliberate

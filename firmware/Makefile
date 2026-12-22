@@ -106,7 +106,8 @@ CROSS_SRCS := \
 	$(DSPDIR)/flip_param.c \
 	hal/hal_jieli.c
 
-CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS))
+CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS)) \
+              $(BUILDDIR)/cross/hal/crt0.o
 CROSS_ELF  := $(BUILDDIR)/flipside.elf
 CROSS_BIN  := $(BUILDDIR)/flipside.bin
 
@@ -132,11 +133,14 @@ $(BUILDDIR)/host/%.o: %.c
 # ---------- Cross target ----------
 cross: $(CROSS_BIN)
 
+# Load image: .text (XIP) followed by .ram_text/.data load images at
+# their LMAs; objcopy pads any alignment gap with zeros.
 $(CROSS_BIN): $(CROSS_ELF)
 	$(PI32_OC) -O binary -j .text $< $@.text
+	$(PI32_OC) -O binary -j .ram_text $< $@.ram_text
 	$(PI32_OC) -O binary -j .data $< $@.data
-	cat $@.text $@.data > $@
-	rm -f $@.text $@.data
+	cat $@.text $@.ram_text $@.data > $@
+	rm -f $@.text $@.ram_text $@.data
 	@echo "=== cross binary built: $@ ==="
 
 $(CROSS_ELF): $(CROSS_OBJS) app.ld
@@ -145,6 +149,10 @@ $(CROSS_ELF): $(CROSS_OBJS) app.ld
 	@echo "=== cross elf built: $@ ==="
 
 $(BUILDDIR)/cross/%.o: %.c
+	@$(MKDIR) $(dir $@)
+	$(PI32_CC) $(PI32_CFLAGS) -c $< -o $@
+
+$(BUILDDIR)/cross/hal/crt0.o: hal/crt0.S
 	@$(MKDIR) $(dir $@)
 	$(PI32_CC) $(PI32_CFLAGS) -c $< -o $@
 

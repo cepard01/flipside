@@ -40,7 +40,7 @@ never leak into `app/` or `dsp/`.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
   pi32v2 cross-build can measure the real thing): text <= 32 KiB
-  (measured 26,273 B), data <= 1,536 B (measured 932 B), BSS <= 216 KiB
+  (measured 26,273 B), data <= 1,536 B (measured 932 B), BSS <= 320 KiB (real SRAM budget: docs/memory-map.md)
   (measured 212,248 B = framebuffer + chain + misc). Headroom is small
   on purpose: exceeding a budget means documenting the new state here
   and bumping the budget in the same commit, never silent growth.

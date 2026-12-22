@@ -107,10 +107,13 @@ struct flip_fx_chain {
 
     /* Schroeder reverb: 4 feedback combs + 2 series allpasses, per channel
      * via offset reads into shared buffers. */
-    int16_t comb_buf[4][1700];
+    /* Exact-length flat buffers (comb 1557+1617+1491+1422, allpass
+     * 556+441): the old [4][1700]/[2][640] rectangles wasted ~2 KiB
+     * of SRAM. Offsets live in dsp/flip_fx.c beside the lengths. */
+    int16_t comb_buf[1557 + 1617 + 1491 + 1422];
     uint32_t comb_pos[4];
     int32_t comb_lp[4];
-    int16_t ap_buf[2][640];
+    int16_t ap_buf[556 + 441];
     uint32_t ap_pos[2];
 
     /* Coefficients precomputed in flip_fx_set_params (Q21): the audio

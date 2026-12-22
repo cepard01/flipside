@@ -410,7 +410,9 @@ static int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
 }
 
 static const uint16_t comb_len[4] = { 1557, 1617, 1491, 1422 };
+static const uint16_t comb_off[4] = { 0, 1557, 1557 + 1617, 1557 + 1617 + 1491 };
 static const uint16_t ap_len[2] = { 556, 441 };
+static const uint16_t ap_off[2] = { 0, 556 };
 
 static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
 {
@@ -418,7 +420,7 @@ static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
     int64_t sum = 0;
     for (int i = 0; i < 4; i++) {
         uint32_t pos = fx->comb_pos[i];
-        int32_t out = flip_q15_to_q21(fx->comb_buf[i][pos]);
+        int32_t out = flip_q15_to_q21(fx->comb_buf[comb_off[i] + pos]);
         /* Damped feedback (one-pole in the loop). */
         fx->comb_lp[i] = add_wide(fx->comb_lp[i],
                                   mul_wide(out - fx->comb_lp[i],
@@ -426,7 +428,7 @@ static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
         if (channel == 0) {
             int32_t write = add_wide(mul_wide(in, q21_of(0.25)),
                                      mul_wide(fx->comb_lp[i], fb));
-            fx->comb_buf[i][pos] = tail_store(
+            fx->comb_buf[comb_off[i] + pos] = tail_store(
                 flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
         }
         if (channel == 0) {
@@ -439,11 +441,11 @@ static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
     int32_t y = clamp_wide(sum / 2);
     for (int i = 0; i < 2; i++) {
         uint32_t pos = fx->ap_pos[i];
-        int32_t buf = flip_q15_to_q21(fx->ap_buf[i][pos]);
+        int32_t buf = flip_q15_to_q21(fx->ap_buf[ap_off[i] + pos]);
         int32_t out = add_wide(-y, buf);
         int32_t write = add_wide(y, mul_wide(buf, q21_of(0.5)));
         if (channel == 0) {
-            fx->ap_buf[i][pos] = tail_store(
+            fx->ap_buf[ap_off[i] + pos] = tail_store(
                 flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
             fx->ap_pos[i] = (pos + 1) % ap_len[i];
         }
