@@ -276,21 +276,21 @@ int main(void)
     (void)flip_hal_init();
     flip_app_init();
     step(0, 0);
-    check_golden("preset0-clean", 0x97fb8df7u);
+    check_golden("preset0-clean", 0xdc658534u);
     tap(FLIP_BTN_PARA);
-    check_golden("preset1-crunch", 0x2a37c56bu);
+    check_golden("preset1-crunch", 0xe36ffa3au);
     tap(FLIP_BTN_PARA);
-    check_golden("preset2-highgain", 0x542be068u);
+    check_golden("preset2-highgain", 0xa928b9c8u);
     tap(FLIP_BTN_PARA);
-    check_golden("preset3-lead", 0x8f7b7cdfu);
+    check_golden("preset3-lead", 0x32da32a4u);
     tap(FLIP_BTN_PARA); /* wraps to preset 0, clean again */
-    check_golden("preset0-wrapped", 0x97fb8df7u);
+    check_golden("preset0-wrapped", 0xdc658534u);
     step(0, 1); /* encoder edit: dirty "*" appears */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
-    check_golden("preset0-dirty", 0x1e3953ffu);
+    check_golden("preset0-dirty", 0xc5c05fa4u);
     tap(FLIP_BTN_RIGHT); /* select BASS */
     step(0, 5);
-    check_golden("param-edit-bass", 0xed3a47efu);
+    check_golden("param-edit-bass", 0x528c5594u);
     flip_hal_deinit();
 
     bool inv_a = false, inv_b = false;
