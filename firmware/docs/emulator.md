@@ -28,6 +28,19 @@ a byte-identical file, so tone changes regression-compare by hash
 (`make test` proves determinism). This is the audition loop for
 comparing presets and DSP changes without hardware.
 
+## Scripted gestures (tests)
+
+`flip_emu_gesture_tap/hold/encoder` (`emu/flip_emu.h`) drive the
+real app input path the way a finger would: press frame, held
+frames every 10 ms of virtual time, release frame; encoder detents
+one per frame, never coalesced. Timing is exact on the virtual
+clock (a 600 ms hold advances `flip_hal_ms()` by exactly 600 and
+fires the rising edge once), other held buttons are preserved, and
+invalid buttons/durations are rejected without injecting anything.
+The scripted-input suite mirrors the hold/tap frame schedules into
+the control plane to prove PRESS + one LONG_PRESS for a hold and
+no LONG_PRESS for a tap.
+
 ## Determinism hooks (tests)
 
 `emu/flip_emu.h`: scripted buttons/encoder (saturating, masked),

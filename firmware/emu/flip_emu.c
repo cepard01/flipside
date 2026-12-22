@@ -775,6 +775,74 @@ void flip_emu_advance_ms(uint32_t ms)
     emu_virtual_ns += (uint64_t)ms * 1000000ULL;
 }
 
+/* Scripted gestures (see flip_emu.h): original implementation.
+ * One frame = set input state, run the real app iteration, then
+ * advance the virtual clock; the press frame therefore carries the
+ * gesture start timestamp and held frames sample every step. */
+static bool emu_gesture_button_ok(uint32_t button)
+{
+    return button != 0 && (button & (button - 1u)) == 0 &&
+           (button & EMU_BTN_KNOWN) == button;
+}
+
+static int emu_gesture_frame(uint32_t buttons, uint32_t advance_ms)
+{
+    emu_buttons = buttons & EMU_BTN_KNOWN;
+    int rc = flip_app_main_iter();
+    flip_emu_advance_ms(advance_ms);
+    return rc < 0 ? -1 : 0;
+}
+
+int flip_emu_gesture_tap(uint32_t button)
+{
+    if (!emu_initialized || !emu_gesture_button_ok(button)) return -1;
+    emu_virtual_clock = true;
+    uint32_t base = emu_buttons & ~button;
+    int rc = emu_gesture_frame(base | button, FLIP_EMU_GESTURE_TAP_MS);
+    if (emu_gesture_frame(base, FLIP_EMU_GESTURE_TAP_MS) < 0) rc = -1;
+    return rc;
+}
+
+int flip_emu_gesture_hold(uint32_t button, uint32_t duration_ms)
+{
+    if (!emu_initialized || !emu_gesture_button_ok(button) ||
+        duration_ms == 0 || duration_ms > 60000u)
+        return -1;
+    emu_virtual_clock = true;
+    uint32_t base = emu_buttons & ~button;
+    int rc = emu_gesture_frame(base | button, 0); /* press edge at t0 */
+    uint32_t elapsed = 0;
+    while (elapsed < duration_ms) {
+        uint32_t step = duration_ms - elapsed;
+        if (step > FLIP_EMU_GESTURE_STEP_MS)
+            step = FLIP_EMU_GESTURE_STEP_MS;
+        flip_emu_advance_ms(step);
+        if (emu_gesture_frame(base | button, 0) < 0) rc = -1;
+        elapsed += step;
+    }
+    /* Release frame at t0 + duration_ms; clock not advanced past it,
+     * so flip_hal_ms() after a hold reads exactly start + duration. */
+    if (emu_gesture_frame(base, 0) < 0) rc = -1;
+    return rc;
+}
+
+int flip_emu_gesture_encoder(int32_t detents)
+{
+    if (!emu_initialized || detents == 0 ||
+        detents > 10000 || detents < -10000)
+        return -1;
+    emu_virtual_clock = true;
+    int32_t step = detents > 0 ? 1 : -1;
+    uint32_t count = (uint32_t)(detents > 0 ? detents : -detents);
+    int rc = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        emu_encoder_add(step); /* one detent per frame, uncoalesced */
+        if (emu_gesture_frame(emu_buttons, FLIP_EMU_GESTURE_STEP_MS) < 0)
+            rc = -1;
+    }
+    return rc;
+}
+
 /* Pump exactly n silent/headless blocks (test hook): the same code
  * path flip_hal_run uses without a playback device. No-op unless
  * audio is set up and running. Returns blocks pumped. */

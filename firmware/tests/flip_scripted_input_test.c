@@ -9,6 +9,7 @@
 #include <string.h>
 #include "flip_hal.h"
 #include "flip_app.h"
+#include "flip_control.h"
 #include "../emu/flip_emu.h"
 
 static int failures;
@@ -157,6 +158,103 @@ int main(void)
     tap(FLIP_BTN_PARA);
     CHECK(flip_emu_frame_hash() != h1, "frame changes on preset change");
     flip_hal_deinit();
+
+    /* Scripted gestures: tap/hold/encoder on the virtual clock. */
+    flip_emu_set_headless(true);
+    (void)flip_hal_init();
+    flip_app_init();
+    flip_emu_set_virtual_clock(true);
+    step(0, 0);
+    uint32_t t0 = flip_hal_ms();
+    CHECK(flip_emu_gesture_tap(FLIP_BTN_PARA) == 0, "gesture tap runs");
+    CHECK(flip_preset_slot == 1, "gesture tap PARA advances preset");
+    CHECK(flip_hal_read_buttons() == 0, "gesture tap releases button");
+    CHECK(flip_hal_ms() - t0 == 2u * FLIP_EMU_GESTURE_TAP_MS,
+          "gesture tap advances virtual clock exactly");
+    t0 = flip_hal_ms();
+    CHECK(flip_emu_gesture_tap(0) < 0 &&
+          flip_emu_gesture_tap(FLIP_BTN_HOME | FLIP_BTN_PARA) < 0 &&
+          flip_emu_gesture_tap(1u << 9) < 0,
+          "gesture tap rejects zero/chord/unknown buttons");
+    CHECK(flip_preset_slot == 1 && flip_hal_ms() == t0,
+          "rejected gesture injects nothing, clock untouched");
+    CHECK(flip_emu_gesture_hold(FLIP_BTN_PARA, 600) == 0,
+          "gesture hold runs");
+    CHECK(flip_preset_slot == 2,
+          "600 ms hold fires rising edge once, no repeat");
+    CHECK(flip_hal_ms() - t0 == 600 && flip_hal_read_buttons() == 0,
+          "hold duration exact on virtual clock, released after");
+    CHECK(flip_emu_gesture_hold(FLIP_BTN_PARA, 0) < 0 &&
+          flip_emu_gesture_hold(FLIP_BTN_PARA, 60001) < 0 &&
+          flip_preset_slot == 2,
+          "hold rejects out-of-range durations");
+    int drive_before = flip_app_param_value(flip_app_selected_param());
+    t0 = flip_hal_ms();
+    CHECK(flip_emu_gesture_encoder(5) == 0 &&
+          flip_app_param_value(flip_app_selected_param()) ==
+              drive_before + 5,
+          "encoder gesture: +5 detents edits +5");
+    CHECK(flip_hal_ms() - t0 == 5u * FLIP_EMU_GESTURE_STEP_MS,
+          "encoder detents one frame each on virtual clock");
+    CHECK(flip_emu_gesture_encoder(-3) == 0 &&
+          flip_app_param_value(flip_app_selected_param()) ==
+              drive_before + 2,
+          "encoder gesture: -3 detents edits back");
+    CHECK(flip_emu_gesture_encoder(0) < 0 &&
+          flip_emu_gesture_encoder(10001) < 0,
+          "encoder gesture rejects zero/runaway detents");
+    /* Other held buttons survive a gesture on a different button. */
+    step(FLIP_BTN_PLUS, 0);
+    uint32_t master_held = flip_master_volume;
+    CHECK(flip_emu_gesture_tap(FLIP_BTN_MINUS) == 0 &&
+          flip_hal_read_buttons() == FLIP_BTN_PLUS &&
+          flip_master_volume == master_held - 50,
+          "gesture preserves other held buttons, no re-fire");
+    step(0, 0);
+    flip_hal_deinit();
+    CHECK(flip_emu_gesture_tap(FLIP_BTN_PARA) < 0,
+          "gesture before init rejected");
+
+    /* Long-press path: mirror the gesture frame schedule into the
+     * control plane (debounce 20 ms, long-press 500 ms). A 600 ms
+     * hold must yield PRESS + exactly one LONG_PRESS; a tap yields
+     * PRESS + RELEASE and never LONG_PRESS. */
+    {
+        flip_control_t ctl;
+        flip_event_t ev;
+        int presses = 0, longs = 0, releases = 0;
+        flip_control_init(&ctl);
+        for (uint32_t t = 0; t <= 600; t += FLIP_EMU_GESTURE_STEP_MS) {
+            flip_control_button(&ctl, 1, true, t);
+            while (flip_control_poll(&ctl, &ev)) {
+                if (ev.type == FLIP_EV_PRESS) presses++;
+                if (ev.type == FLIP_EV_LONG_PRESS) longs++;
+                if (ev.type == FLIP_EV_RELEASE) releases++;
+            }
+        }
+        flip_control_button(&ctl, 1, false, 600);
+        flip_control_button(&ctl, 1, false, 620);
+        while (flip_control_poll(&ctl, &ev))
+            if (ev.type == FLIP_EV_RELEASE) releases++;
+        CHECK(presses == 1 && longs == 1 && releases == 1,
+              "hold schedule: PRESS + one LONG_PRESS + RELEASE");
+        presses = longs = releases = 0;
+        flip_control_init(&ctl);
+        flip_control_button(&ctl, 1, true, 0);
+        flip_control_button(&ctl, 1, true, FLIP_EMU_GESTURE_TAP_MS);
+        flip_control_button(&ctl, 1, false, FLIP_EMU_GESTURE_TAP_MS);
+        flip_control_button(&ctl, 1, false,
+                            FLIP_EMU_GESTURE_TAP_MS + 20u);
+        while (flip_control_poll(&ctl, &ev)) {
+            if (ev.type == FLIP_EV_PRESS) presses++;
+            if (ev.type == FLIP_EV_LONG_PRESS) longs++;
+            if (ev.type == FLIP_EV_RELEASE) releases++;
+        }
+        CHECK(presses == 1 && longs == 0 && releases == 1,
+              "tap schedule: PRESS + RELEASE, no LONG_PRESS");
+    }
+    flip_emu_set_virtual_clock(false);
+
     bool inv_a = false, inv_b = false;
     snapshot_t soak_a = run_soak(&inv_a);
     snapshot_t soak_b = run_soak(&inv_b);

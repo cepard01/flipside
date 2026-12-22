@@ -33,6 +33,26 @@ void flip_emu_set_flash_persistent(bool persistent);
 void flip_emu_inject_buttons(uint32_t mask);
 void flip_emu_inject_encoder(int32_t delta);
 
+/* Scripted gestures over the injection hooks above: each gesture
+ * drives real app frames (flip_app_main_iter) on the virtual clock
+ * (enabled by the first gesture), so timing is deterministic and
+ * headless tests exercise the exact input path a finger would.
+ * A tap holds the button for FLIP_EMU_GESTURE_TAP_MS, then releases
+ * and settles the same span. A hold keeps it pressed for the given
+ * duration, running a frame every FLIP_EMU_GESTURE_STEP_MS so any
+ * long-press sampling in the app/control plane sees every step;
+ * the button fires its rising edge once, however long the hold.
+ * Encoder detents are delivered one per frame, never coalesced.
+ * The button must be exactly one known FLIP_BTN_* bit; other held
+ * buttons are preserved. Returns 0, or -1 (nothing injected, clock
+ * untouched) when uninitialized or the argument is out of range
+ * (hold 1..60000 ms, detents -10000..10000 excluding 0). */
+#define FLIP_EMU_GESTURE_STEP_MS 10u
+#define FLIP_EMU_GESTURE_TAP_MS 50u
+int flip_emu_gesture_tap(uint32_t button);
+int flip_emu_gesture_hold(uint32_t button, uint32_t duration_ms);
+int flip_emu_gesture_encoder(int32_t detents);
+
 /* FNV-1a hash of the whole framebuffer: frame identity for
  * determinism assertions without dumping pixels. */
 uint32_t flip_emu_frame_hash(void);
