@@ -150,3 +150,69 @@ Next steps if pursued: map panel GPIO/ADC inputs so the stock UI
 is interactive, feed DI audio into the ALNK RX half, trace USB
 enumeration, and upstream the board profile to fm1-emu (MIT)
 instead of carrying a local patch.
+
+## Follow-up spike (2026-12-22 evening): inputs, DI, MMIO
+
+The board profile grew panel inputs and a DI source (original code
+in the spike clone; patch + upstream PR draft kept with the spike
+artifacts, **not submitted upstream** — Pedro decides). One
+deterministic 7600 ms run (212 LCD frames, 5234 audio halves, one
+621 ms reset, no more) scripted every input in sequence, with a
+frame snapshot after each (BMPs + hashes outside git):
+
+| input (pin) | stock UI response |
+|---|---|
+| RIGHT (PA3) | preset P01 -> P02 |
+| LEFT (PA1) | preset P02 -> P01 |
+| VOL+ (PA0) | PresetVol overlay 60 -> 65 |
+| VOL- (PH9) | PresetVol 65 -> 60 |
+| HOME (PH8) | toggles to chain list (FX Noise Gate++, AMP 1, MOD Chorus, DLY Analog, REV Room, CAB 1) |
+| encoder +3 (PC0/PC1) | selection FX -> DLY (3 steps down) |
+| encoder -6 | selection DLY -> MOD (only ~1 step registered: 2 ms/quadrature-state injection likely aliases against the stock poll; direction sign matches) |
+| knob push (PH6) | MOD row outline turns red (edit mode) |
+| volume pot SARADC ch2 = 900 / 100 | master overlay 88 / 10 (= value/1023) — **ch2 volume confirmed** |
+| SARADC ch9 = 150 | no visible change (frame hash identical to pre-pot frame): battery-on-ch9 **not confirmed** by this test (icon may be cached/thresholded, or the channel differs) |
+
+GPIO write trace at run end validates the HAL pin map against
+stock: PA DIR 0x50B / DIE+PU 0x10B (buttons PA0/PA1/PA3 in+pull-up,
+PA8 audio in, PA10 analog in without pull-up), PH DIR/DIE/PU 0x340
+(PH6/PH8/PH9), PC DIR 0x403 / DIE 0x3E3 / PU 0x3 (encoder PC0/PC1
+in+pull-up, PC10 analog in, PC5..PC9 outputs), PB DIR 0x80 (PB7
+in), PB OUT 0x22 (CS PB1 + D/C PB5 high). One discrepancy: stock
+PC OUT ends at 0x1C0 (PC6/PC7/PC8 high, **PC5/PC9 low**) while our
+HAL drives PC5..PC9 all high as "power enables" — recheck before
+hardware; PC5/PC9 may be enables for something stock keeps off
+(BLE/USB?) or active-low.
+
+DI into ALNK RX: a 440 Hz sine at 250 permille of full scale
+(24-bit right-aligned, not sign-extended) injected at 6600 ms
+appears in the TX wav at the first half boundary at/after injection
+(onset frame 291008 = half 4547; wav timeline offset makes this
+"within ~1-2 halves", i.e. ≲3 ms, not a precise latency). Steady
+state: dominant 440 Hz (Goertzel), RMS ~192 / peak 384 int16 in
+both channels — quiet because the volume pot sat at 100/1023 from
+the input sequence; the chain (gate/amp/chorus/delay/reverb/cab)
+passes DI to TX with no resets and no half-rate change (5234
+halves / 7600 ms = LEN 128 words = 64 stereo frames per half,
+~1.45 ms). Silence before injection is exact digital zero, so the
+stock chain adds no dither/noise floor in emulation.
+
+HAL discrepancies found by comparison (fix queued, not done here):
+our ALNK `LEN` is set to 32 while stock uses 128 words/half and
+our half buffer holds 64 words — LEN, buffer size and the ISR's
+32-frame block disagree with each other and with stock; the ISR
+input conversion `(sample >> 9) & 0xFFFF` mishandles the
+not-sign-extended 24-bit RX format (negative samples wrap to large
+positive); PC5/PC9 as above.
+
+Unknown MMIO identified via the community BSP register names
+(pendel-bsp, MPL-2.0; facts only): 0x14000 = WL_BTEN (BT/RF
+enable), 0x14028/0x1402C = RF-die SPI port (busy bits [22:20]),
+0x14040..0x1405C = BLE/RF register group, 0x3101C = BBP port
+(bit17 start, bit16 read), 0x16A10 = second USB PHY block
+(0x16800..0x16A1F, polled ~40x/s), 0x40200 = SFC CON. All are
+BLE/USB/flash-controller blocks our HAL does not need for
+boot/UI/audio; benign stub defaults suffice in emulation. Counts
+in the 7600 ms run: 0x14028 r4921/w4928, 0x1402C w447, 0x3101C
+r36/w72, 0x1405C r5/w5, 0x16A10 r319 — the RF init burst is
+front-loaded, then only the USB PHY poll continues.

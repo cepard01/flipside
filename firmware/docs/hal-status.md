@@ -46,6 +46,14 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   the +40 row offset and ST7789-class assumption match stock;
   ALNK TX channel 0 / RX channel 1 (ADR0/ADR1, LEN 128) likewise
   matches the HAL. Emulator consistency, not hardware proof.
+  Follow-up input/DI spike (same doc): stock responds to all six
+  buttons + encoder + volume pot ch2 on exactly the HAL pins
+  (GPIO DIR/DIE/PU trace matches), DI sine on RX reaches TX within
+  ~1-2 halves. Queued HAL fixes from that comparison: ALNK LEN 32
+  vs stock 128 words/half (and our 64-word half buffer / 32-frame
+  ISR block), RX sample conversion vs the not-sign-extended 24-bit
+  format, PC5/PC9 driven high here but low in stock (PC OUT 0x1C0),
+  battery ch9 unconfirmed.
 - `flip_hal_ms/us` from TIMER4 (24 MHz), `flip_hal_clock_check()`
   read-only comparison against stock 360 MHz register values
   (CLK_SYS_CON/PLL1/HSB/CLK_MUX) — reports mismatches, never
