@@ -12,11 +12,12 @@
  * divergence can never drift silently — changing one of these pins
  * means updating docs/parity-map.md in the same commit.
  *
- * Matches: LEFT/RIGHT preset navigation in PLAY, HOME toggles the
- * chain list, encoder moves selection in CHAIN SELECT, knob PUSH
- * enters/toggles edit mode, VOL+/- steps of exactly 5, edit marks
- * the preset dirty, held buttons fire once.
- * Remaining divergences pinned below: PARA is a legacy
+ * Matches: LEFT/RIGHT preset navigation in HOME, HOME first
+ * press opens the chain list, encoder moves selection in CHAIN,
+ * knob PUSH enters edit mode (PARAM screen), VOL+/- steps of
+ * exactly 5, edit marks the preset dirty, held buttons fire once.
+ * Remaining divergences pinned below: HOME cycles 8 top modes
+ * (9-screen UI spec) instead of toggling back, PARA is a legacy
  * emulator-only next-preset alias (no chip pin, ignored in CHAIN),
  * the encoder quick-edits in PLAY (no select mode there), saving
  * is an explicit LEFT+RIGHT chord inside CHAIN (in PLAY the chord
@@ -52,6 +53,11 @@ static void tap(uint32_t button)
 {
     step(button, 0);
     step(0, 0);
+}
+static void go_home(void)
+{
+    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++)
+        tap(FLIP_BTN_HOME);
 }
 static void boot(void)
 {
@@ -128,9 +134,12 @@ int main(void)
           flip_app_selected_param() == FLIP_PARAM_DRIVE + 1,
           "RIGHT in CHAIN moves selection, never navigates");
     tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_TUNER,
+          "DIVERGENCE: HOME cycles top modes (CHAIN -> TUNER)");
+    go_home();
     CHECK(flip_app_screen() == FLIP_SCREEN_PLAY &&
           flip_app_edit_mode() == FLIP_MODE_SELECT,
-          "HOME returns to PLAY");
+          "HOME cycle returns to HOME screen");
     flip_hal_deinit();
 
     /* --- Volume: stock VOL+ PresetVol 60->65, VOL- 65->60.
@@ -157,7 +166,7 @@ int main(void)
     CHECK(flip_app_param_value(FLIP_PARAM_MASTER) == master0 + 5 &&
           flip_app_screen() == FLIP_SCREEN_CHAIN,
           "VOL+ works in CHAIN too");
-    tap(FLIP_BTN_HOME);
+    go_home();
     /* Held VOL+ fires once, no auto-repeat. */
     int before_hold = flip_app_param_value(FLIP_PARAM_MASTER);
     for (int i = 0; i < 30; i++) step(FLIP_BTN_PLUS, 0);
@@ -196,7 +205,8 @@ int main(void)
           flip_emu_frame_hash() == frame_before_vol,
           "overlay hidden at +1200 ms, frame restored");
     /* Overlay also draws over CHAIN. */
-    tap(FLIP_BTN_HOME);
+    go_home();
+    tap(FLIP_BTN_HOME); /* HOME -> CHAIN */
     uint32_t frame_chain_vol = flip_emu_frame_hash();
     tap(FLIP_BTN_PLUS);
     CHECK(flip_app_overlay_visible() &&
@@ -326,15 +336,16 @@ int main(void)
           flip_app_param_value(FLIP_PARAM_DRIVE) == drive_before,
           "same-frame PUSH+encoder selects in the new SELECT mode");
     /* Same-frame HOME+encoder acts on the new screen: CHAIN
-     * SELECT + HOME + 1 quick-edits in PLAY. */
+     * SELECT + HOME + 1 lands in TUNER, encoder inert there. */
     while (flip_app_selected_param() != FLIP_PARAM_DRIVE)
         tap(FLIP_BTN_LEFT);
     drive_before = flip_app_param_value(FLIP_PARAM_DRIVE);
     step(FLIP_BTN_HOME, 1);
     step(0, 0);
-    CHECK(flip_app_screen() == FLIP_SCREEN_PLAY &&
-          flip_app_param_value(FLIP_PARAM_DRIVE) == drive_before + 1,
-          "same-frame HOME+encoder quick-edits in PLAY");
+    CHECK(flip_app_ui_mode() == UI_TUNER &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == drive_before,
+          "DIVERGENCE: HOME cycles to TUNER, encoder inert");
+    go_home();
     /* Edit clamps at the parameter rails, neighbours untouched. */
     int bass0 = flip_app_param_value(FLIP_PARAM_BASS);
     step(0, 100000);
@@ -471,32 +482,36 @@ int main(void)
           "held chord latched once, SELECT encoder suppressed");
     step(0, 0);
     int saved_drive = flip_app_param_value(FLIP_PARAM_DRIVE);
-    tap(FLIP_BTN_HOME);
+    go_home();
     tap(FLIP_BTN_RIGHT);
     tap(FLIP_BTN_LEFT);
     CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == saved_drive &&
           !flip_app_preset_dirty(),
           "saved edit survives navigation round-trip");
-    /* Chord also saves in EDIT; encoder still edits while held
-     * (only selection/nav are suppressed). */
+    /* Chord also saves in PARAM (the EDIT screen). */
+    tap(FLIP_BTN_HOME); /* CHAIN */
+    tap(FLIP_BTN_PUSH); /* PARAM */
     step(0, 2);
-    tap(FLIP_BTN_PUSH); /* CHAIN EDIT */
+    CHECK(flip_app_preset_dirty(), "edit in PARAM is dirty");
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     step(0, 0);
-    CHECK(!flip_app_preset_dirty(), "chord saves in EDIT too");
+    CHECK(!flip_app_preset_dirty(), "chord saves in PARAM too");
     /* Entering CHAIN with the chord already held must not save:
-     * hold the chord from CHAIN into PLAY, edit there, come back
-     * still holding it — release and press again inside CHAIN. */
-    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* chord held, saved */
-    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT | FLIP_BTN_HOME, 0);
-    CHECK(flip_app_screen() == FLIP_SCREEN_PLAY,
-          "HOME leaves CHAIN with chord held");
+     * hold the chord, cycle HOME modes back to the HOME screen,
+     * quick-edit there still holding it, enter CHAIN still
+     * holding it -- release and press again inside CHAIN. */
+    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* chord held in PARAM */
+    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++) {
+        step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT | FLIP_BTN_HOME, 0);
+        step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
+    }
+    CHECK(flip_app_ui_mode() == UI_HOME,
+          "HOME cycle with chord held reaches HOME screen");
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 3); /* quick-edit, held */
-    CHECK(flip_app_preset_dirty(), "edit with chord held in PLAY");
+    CHECK(flip_app_preset_dirty(), "edit with chord held in HOME");
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT | FLIP_BTN_HOME, 0);
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* still held in CHAIN */
-    CHECK(flip_app_screen() == FLIP_SCREEN_CHAIN &&
-          flip_app_preset_dirty(),
+    CHECK(flip_app_ui_mode() == UI_CHAIN && flip_app_preset_dirty(),
           "chord held entering CHAIN does not save");
     step(0, 0);
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);

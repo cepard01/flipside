@@ -6,6 +6,7 @@
  */
 
 #include "flip_app.h"
+#include "flip_param.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -26,10 +27,10 @@ FLIP_POOL flip_fx_chain_t flip_fx;
 static flip_preset_t current_preset;
 static uint8_t selected_param = FLIP_PARAM_DRIVE;
 static uint32_t prev_buttons = 0;
-/* UI state: boot PLAY; mode meaningful in CHAIN (PLAY quick-edit
- * reports SELECT). Reset by flip_app_init. */
-static flip_screen_t ui_screen = FLIP_SCREEN_PLAY;
-static flip_edit_mode_t ui_mode = FLIP_MODE_SELECT;
+/* UI state: boot HOME. Reset by flip_app_init. */
+static ui_mode_t ui_mode = UI_HOME;
+static flip_ui_stub_t ui_stub;
+static uint32_t metro_last_tap_ms = 0;
 /* Volume-pot runtime trim + VOL overlay. pot_gain is the accepted
  * trim in permille (1000 = unity until the first main-iteration
  * sample adopts the baseline); pot_last is the most recent raw
@@ -209,8 +210,13 @@ void flip_app_init(void)
     selected_param = FLIP_PARAM_DRIVE;
     prev_buttons = 0;
     save_chord_latched = false;
-    ui_screen = FLIP_SCREEN_PLAY;
-    ui_mode = FLIP_MODE_SELECT;
+    ui_mode = UI_HOME;
+    memset(&ui_stub, 0, sizeof(ui_stub));
+    ui_stub.metro_bpm = 120;
+    ui_stub.metro_sig = 4;
+    ui_stub.looper_speed = 100;
+    ui_stub.brightness = 80;
+    metro_last_tap_ms = 0;
     pot_seen = false;
     pot_gain = 1000;
     pot_last = 1000;
@@ -262,8 +268,19 @@ const char *flip_app_param_name(uint8_t param)
 }
 
 uint8_t flip_app_selected_param(void) { return selected_param; }
-flip_screen_t flip_app_screen(void) { return ui_screen; }
-flip_edit_mode_t flip_app_edit_mode(void) { return ui_mode; }
+ui_mode_t flip_app_ui_mode(void) { return ui_mode; }
+flip_screen_t flip_app_screen(void)
+{
+    return (ui_mode == UI_HOME || ui_mode == UI_STAGE)
+               ? FLIP_SCREEN_PLAY : FLIP_SCREEN_CHAIN;
+}
+flip_edit_mode_t flip_app_edit_mode(void)
+{
+    return (ui_mode == UI_PARAM ||
+            (ui_mode == UI_SETTINGS && ui_stub.settings_edit))
+               ? FLIP_MODE_EDIT : FLIP_MODE_SELECT;
+}
+const flip_ui_stub_t *flip_app_ui_stub(void) { return &ui_stub; }
 uint32_t flip_app_pot_permille(void) { return pot_gain; }
 bool flip_app_overlay_visible(void) { return overlay_visible; }
 
@@ -349,104 +366,204 @@ static void move_selection(int32_t steps)
     selected_param = (uint8_t)sel;
 }
 
+static int32_t clamp_delta(int32_t d)
+{
+    return d > 1000 ? 1000 : (d < -1000 ? -1000 : d);
+}
+static uint8_t clamp_u8(int v, int lo, int hi)
+{
+    return (uint8_t)(v < lo ? lo : (v > hi ? hi : v));
+}
+
+/* Settings rows: 0 OUTPUT profile (real), 1 DITHER (real),
+ * 2 BRIGHTNESS (stub), 3 MASTER (real, mirrors VOL). */
+#define FLIP_SETTINGS_COUNT 4
+static void settings_edit(int32_t delta)
+{
+    delta = clamp_delta(delta);
+    switch (ui_stub.settings_sel) {
+    case 0: {
+        int v = (int)current_preset.fx.output_profile +
+                (delta > 0 ? 1 : -1);
+        current_preset.fx.output_profile = clamp_u8(v, 0, 2);
+        break;
+    }
+    case 1:
+        current_preset.fx.dither = delta > 0;
+        break;
+    case 2:
+        ui_stub.brightness = clamp_u8(
+            (int)ui_stub.brightness + (int)delta, 0, 100);
+        return; /* stub: not preset state, never dirty */
+    default: {
+        uint8_t saved = selected_param;
+        selected_param = FLIP_PARAM_MASTER;
+        flip_app_edit_param(delta);
+        selected_param = saved;
+        return;
+    }
+    }
+    preset_dirty = true;
+    flip_fx_set_params(&flip_fx, &current_preset.fx);
+}
+
 void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
 {
     uint32_t pressed = buttons & ~prev_buttons;   /* rising edges */
     prev_buttons = buttons;
 
-    /* Save chord, CHAIN only: LEFT+RIGHT held saves once (latched
-     * until both are released) and suppresses selection/nav while
-     * held. The latch is evaluated on the screen the frame started
-     * in: a chord already held in PLAY (where it is just the two
-     * navigation edges) sets the latch, so entering CHAIN with the
-     * chord still held cannot save by accident; release and press
-     * again inside CHAIN. */
+    /* Save chord, CHAIN/PARAM only: LEFT+RIGHT held saves once
+     * (latched until both released) and suppresses selection/nav
+     * while held. Evaluated on the screen the frame started in:
+     * a chord already held elsewhere sets the latch, so entering
+     * CHAIN/PARAM with it held cannot save by accident. */
     bool chord = (buttons & (FLIP_BTN_LEFT | FLIP_BTN_RIGHT)) ==
                  (FLIP_BTN_LEFT | FLIP_BTN_RIGHT);
     bool chord_suppress = false;
     if (!chord) {
         save_chord_latched = false;
-    } else if (ui_screen == FLIP_SCREEN_CHAIN) {
+    } else if (ui_mode == UI_CHAIN || ui_mode == UI_PARAM) {
         chord_suppress = true;
         if (!save_chord_latched) {
             save_chord_latched = true;
             (void)flip_app_save_preset();
         }
     } else {
-        save_chord_latched = true; /* held in PLAY: arm nothing */
+        save_chord_latched = true; /* held elsewhere: arm nothing */
     }
 
-    /* Screen/mode transitions first, so the encoder (and the
-     * buttons below) act in the resulting screen/mode. */
+    /* HOME cycles top modes (PARAM returns to CHAIN); PUSH is
+     * context action. Transitions first, so buttons/encoder
+     * below act in the resulting screen. */
     if (pressed & FLIP_BTN_HOME) {
-        if (ui_screen == FLIP_SCREEN_PLAY) {
-            ui_screen = FLIP_SCREEN_CHAIN;
-            ui_mode = FLIP_MODE_SELECT;
-        } else {
-            ui_screen = FLIP_SCREEN_PLAY;
-            ui_mode = FLIP_MODE_SELECT;
-        }
+        static const ui_mode_t cycle[] = {
+            UI_CHAIN, UI_TUNER, UI_METRO, UI_LOOPER,
+            UI_SCENE, UI_SETTINGS, UI_STAGE, UI_HOME
+        };
+        ui_mode = ui_mode == UI_PARAM ? UI_CHAIN
+                                      : cycle[ui_mode == UI_HOME ? 0 :
+                                              ui_mode == UI_CHAIN ? 1 :
+                                              ui_mode - UI_TUNER + 2];
+        if (ui_mode != UI_SETTINGS) ui_stub.settings_edit = false;
     }
     if (pressed & FLIP_BTN_PUSH) {
-        if (ui_screen == FLIP_SCREEN_PLAY) {
-            ui_screen = FLIP_SCREEN_CHAIN;
-            ui_mode = FLIP_MODE_EDIT;
-        } else {
-            ui_mode = ui_mode == FLIP_MODE_SELECT ? FLIP_MODE_EDIT
-                                                  : FLIP_MODE_SELECT;
+        switch (ui_mode) {
+        case UI_HOME: case UI_STAGE: case UI_CHAIN:
+            ui_mode = UI_PARAM; break;
+        case UI_PARAM: ui_mode = UI_CHAIN; break;
+        case UI_TUNER: ui_stub.tuner_mute = !ui_stub.tuner_mute; break;
+        case UI_METRO: { /* tap tempo stub: interval -> BPM */
+            uint32_t now = flip_hal_ms();
+            uint32_t dt = now - metro_last_tap_ms;
+            if (metro_last_tap_ms && dt >= 250u && dt <= 1500u)
+                ui_stub.metro_bpm = (uint16_t)(60000u / dt);
+            metro_last_tap_ms = now;
+            break;
+        }
+        case UI_LOOPER:
+            ui_stub.looper_state =
+                (uint8_t)((ui_stub.looper_state + 1u) % 3u);
+            break;
+        case UI_SCENE:
+            ui_stub.scene = (uint8_t)((ui_stub.scene + 1u) & 3u);
+            break;
+        case UI_SETTINGS:
+            ui_stub.settings_edit = !ui_stub.settings_edit;
+            break;
+        default: break;
         }
     }
 
-    /* LEFT/RIGHT/PARA in the resulting screen. Preset navigation
-     * exists only in PLAY (screen stays PLAY, unsaved edits are
-     * discarded by the load); in CHAIN LEFT/RIGHT move selection
-     * (mode unchanged) and PARA is ignored. While the save chord
-     * is held in CHAIN, selection is suppressed. */
-    if (ui_screen == FLIP_SCREEN_PLAY) {
-        /* chord_suppress also blocks nav here: CHAIN chord + HOME
-         * in one frame saves and leaves, it must not then navigate
-         * on the chord's own edges. */
-        if (!chord_suppress && (pressed & FLIP_BTN_LEFT)) {
-            flip_app_load_preset((uint8_t)(flip_preset_slot +
-                                           FLIP_USER_PRESET_COUNT - 1));
-        }
-        if (!chord_suppress && (pressed & FLIP_BTN_RIGHT)) {
-            flip_app_load_preset((uint8_t)(flip_preset_slot + 1));
+    /* LEFT/RIGHT/PARA in the resulting screen. */
+    if (!chord_suppress) {
+        int lr = (pressed & FLIP_BTN_RIGHT) ? 1 :
+                 (pressed & FLIP_BTN_LEFT) ? -1 : 0;
+        if (ui_mode == UI_HOME || ui_mode == UI_STAGE) {
+            /* Both edges apply in order (chord in HOME navigates
+             * away and back, discarding edits, never saves). */
+            if (pressed & FLIP_BTN_LEFT)
+                flip_app_load_preset((uint8_t)(
+                    flip_preset_slot + FLIP_USER_PRESET_COUNT - 1));
+            if (pressed & FLIP_BTN_RIGHT)
+                flip_app_load_preset(
+                    (uint8_t)(flip_preset_slot + 1));
+        } else if (lr) {
+            switch (ui_mode) {
+            case UI_CHAIN: case UI_PARAM:
+                move_selection(lr); break;
+            case UI_METRO:
+                ui_stub.metro_bpm = (uint16_t)clamp_u8(
+                    (int)ui_stub.metro_bpm + lr, 40, 240);
+                if (ui_stub.metro_bpm < 40) ui_stub.metro_bpm = 40;
+                break;
+            case UI_LOOPER:
+                ui_stub.looper_speed = clamp_u8(
+                    (int)ui_stub.looper_speed + lr * 5, 50, 150);
+                break;
+            case UI_SCENE:
+                ui_stub.scene = (uint8_t)((ui_stub.scene + lr) & 3);
+                break;
+            case UI_SETTINGS:
+                ui_stub.settings_sel = (uint8_t)(
+                    (ui_stub.settings_sel + lr + FLIP_SETTINGS_COUNT) %
+                    FLIP_SETTINGS_COUNT);
+                ui_stub.settings_edit = false;
+                break;
+            default: break;
+            }
         }
         if (pressed & FLIP_BTN_PARA) {
-            flip_app_load_preset((uint8_t)(flip_preset_slot + 1));
+            if (ui_mode == UI_HOME || ui_mode == UI_STAGE)
+                flip_app_load_preset(
+                    (uint8_t)(flip_preset_slot + 1));
+            else if (ui_mode == UI_LOOPER)
+                ui_stub.looper_reverse = !ui_stub.looper_reverse;
         }
-    } else if (!chord_suppress) {
-        if (pressed & FLIP_BTN_LEFT) move_selection(-1);
-        if (pressed & FLIP_BTN_RIGHT) move_selection(+1);
     }
 
-    /* VOL-/+ step the preset master by 5 on both screens, without
-     * moving the selection. */
-    if (pressed & FLIP_BTN_MINUS) {
+    /* VOL-/+ step the preset master by 5 on every screen. */
+    if (pressed & (FLIP_BTN_MINUS | FLIP_BTN_PLUS)) {
         uint8_t saved = selected_param;
         selected_param = FLIP_PARAM_MASTER;
-        flip_app_edit_param(-5);
-        selected_param = saved;
-        overlay_show(flip_master_volume / 10u);
-    }
-    if (pressed & FLIP_BTN_PLUS) {
-        uint8_t saved = selected_param;
-        selected_param = FLIP_PARAM_MASTER;
-        flip_app_edit_param(+5);
+        flip_app_edit_param((pressed & FLIP_BTN_PLUS) ? 5 : -5);
         selected_param = saved;
         overlay_show(flip_master_volume / 10u);
     }
 
-    /* Encoder last, in the resulting screen/mode: PLAY quick-edit
-     * and CHAIN EDIT edit the parameter; CHAIN SELECT moves the
-     * selection (suppressed while the save chord is held). */
-    if (encoder_delta != 0) {
-        if (ui_screen == FLIP_SCREEN_CHAIN &&
-            ui_mode == FLIP_MODE_SELECT) {
-            if (!chord_suppress) move_selection(encoder_delta);
-        } else {
-            flip_app_edit_param(encoder_delta);
+    /* Encoder last, in the resulting screen. */
+    if (encoder_delta != 0 && !chord_suppress) {
+        switch (ui_mode) {
+        case UI_CHAIN: move_selection(encoder_delta); break;
+        case UI_METRO: {
+            int bpm = (int)ui_stub.metro_bpm +
+                      (int)clamp_delta(encoder_delta);
+            ui_stub.metro_bpm = (uint16_t)(bpm < 40 ? 40 :
+                                           bpm > 240 ? 240 : bpm);
+            break;
+        }
+        case UI_LOOPER:
+            ui_stub.looper_speed = clamp_u8(
+                (int)ui_stub.looper_speed +
+                    (int)clamp_delta(encoder_delta), 50, 150);
+            break;
+        case UI_SCENE:
+            ui_stub.morph_pct = clamp_u8(
+                (int)ui_stub.morph_pct +
+                    (int)clamp_delta(encoder_delta), 0, 100);
+            break;
+        case UI_SETTINGS:
+            if (ui_stub.settings_edit) {
+                settings_edit(encoder_delta);
+            } else {
+                int sel = (int)ui_stub.settings_sel +
+                          (int)clamp_delta(encoder_delta);
+                sel %= FLIP_SETTINGS_COUNT;
+                if (sel < 0) sel += FLIP_SETTINGS_COUNT;
+                ui_stub.settings_sel = (uint8_t)sel;
+            }
+            break;
+        case UI_TUNER: break; /* shell: nothing to edit */
+        default: flip_app_edit_param(encoder_delta); break;
         }
     }
 }
@@ -567,36 +684,80 @@ static void fb_puts(uint16_t x, uint16_t y, const char *s, flip_color_t fg,
     }
 }
 
-/* Shared header: brand + preset slot. Callers draw the second
- * header line (screen/preset/mode) and the body. */
-static void render_header(flip_color_t panel, flip_color_t fg,
-                          flip_color_t cyan, flip_color_t orange)
+/* Design tokens (docs/firmware-design.md). Color is never the
+ * sole indicator: active also inverts, dirty also shows "*",
+ * clipping also shows "CLIP", off also reads OFF/muted label. */
+enum {
+    COL_BG = 0x0841, COL_PANEL = 0x2945, COL_FG = 0xFFFF,
+    COL_MUTED = 0x4208, COL_PRIMARY = 0x18C6, COL_SECONDARY = 0x4338,
+    COL_ACCENT = 0x07E0, COL_WARN = 0xFC60, COL_DESTRUCTIVE = 0xF800,
+    COL_CYAN = 0x07FF, COL_ORANGE = 0xFC60, COL_BLACK = 0x0000
+};
+
+static void fb_bar(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                   uint32_t pct, flip_color_t fg)
 {
-    char buf[40];
-    fb_rect(0, 0, FB_W, 40, panel);
-    fb_puts(8, 6, "FLIP", cyan, panel, 2);
-    fb_puts(8 + 4 * 12, 6, "SIDE", orange, panel, 2);
-    snprintf(buf, sizeof(buf), "P%02u/%02u", flip_preset_slot + 1,
-             FLIP_USER_PRESET_COUNT);
-    fb_puts(FB_W - 8 - 6 * 12, 6, buf, fg, panel, 2);
+    if (pct > 100u) pct = 100u;
+    uint16_t fill = (uint16_t)(((uint32_t)w * pct) / 100u);
+    fb_rect(x, y, fill, h, fg);
+    fb_rect((uint16_t)(x + fill), y, (uint16_t)(w - fill), h,
+            COL_MUTED);
 }
 
-static void render_play(flip_color_t bg, flip_color_t panel,
-                        flip_color_t fg, flip_color_t cyan,
-                        flip_color_t orange, flip_color_t dim)
+static const char *ui_mode_label(ui_mode_t m)
+{
+    static const char *labels[UI_MODE_COUNT] = {
+        "HOME", "CHAIN", "PARAM", "TUNER", "METRO",
+        "LOOPER", "SCENE", "SETTINGS", "STAGE"
+    };
+    return labels[m];
+}
+
+/* Top bar: brand, screen label, preset slot. */
+static void render_header(void)
+{
+    char buf[16];
+    fb_rect(0, 0, FB_W, 40, COL_PANEL);
+    fb_puts(8, 6, "FLIP", COL_CYAN, COL_PANEL, 2);
+    fb_puts(56, 6, "SIDE", COL_ORANGE, COL_PANEL, 2);
+    snprintf(buf, sizeof(buf), "P%02u/%02u", flip_preset_slot + 1,
+             FLIP_USER_PRESET_COUNT);
+    fb_puts(FB_W - 8 - 6 * 12, 6, buf, COL_FG, COL_PANEL, 2);
+    fb_puts(8, 26, ui_mode_label(ui_mode), COL_FG, COL_PANEL, 1);
+    if (preset_dirty)
+        fb_puts((uint16_t)(14 + strlen(ui_mode_label(ui_mode)) * 6),
+                26, "*", COL_WARN, COL_PANEL, 1);
+}
+
+static void render_footer(const char *hint)
+{
+    fb_puts(8, FB_H - 18, hint, COL_FG, COL_BG, 1);
+}
+
+static void render_meters(uint16_t y, uint16_t w)
+{
+    uint32_t in_pct = (flip_fx.peak_in * 100u) >> 21;
+    uint32_t out_pct = (flip_fx.peak_out * 100u) >> 21;
+    bool clip = in_pct >= 98u || out_pct >= 98u;
+    fb_puts(8, (uint16_t)(y + 2), "IN", COL_FG, COL_BG, 1);
+    fb_bar(32, y, w, 9, in_pct,
+           in_pct >= 98u ? COL_DESTRUCTIVE : COL_CYAN);
+    fb_puts(8, (uint16_t)(y + 16), "OUT", COL_FG, COL_BG, 1);
+    fb_bar(32, (uint16_t)(y + 14), w, 9, out_pct,
+           out_pct >= 98u ? COL_DESTRUCTIVE : COL_ORANGE);
+    if (clip)
+        fb_puts((uint16_t)(36 + w), (uint16_t)(y + 2), "CLIP",
+                COL_DESTRUCTIVE, COL_BG, 1);
+}
+
+static void render_home(void)
 {
     const flip_preset_t *preset = flip_app_current_preset();
     char buf[40];
-
-    fb_puts(8, 26, "PLAY", fg, panel, 1);
-
-    /* Preset name, large. */
-    fb_puts(8, 52, preset->name, fg, bg, 3);
-    if (preset_dirty) /* unsaved edits: "*" after the name */
+    fb_puts(8, 52, preset->name, COL_FG, COL_BG, 3);
+    if (preset_dirty)
         fb_puts((uint16_t)(8 + strlen(preset->name) * 18), 52, "*",
-                orange, bg, 3);
-
-    /* Effect on/off indicators. */
+                COL_WARN, COL_BG, 3);
     static const struct { uint8_t bit; const char *label; } fx_ind[] = {
         { FLIP_FX_GATE, "GATE" }, { FLIP_FX_COMP, "COMP" },
         { FLIP_FX_DRIVE, "DRV" }, { FLIP_FX_TONE, "TONE" },
@@ -607,110 +768,126 @@ static void render_play(flip_color_t bg, flip_color_t panel,
         uint16_t x = (uint16_t)(8 + (i % 4) * 58);
         uint16_t y = (uint16_t)(84 + (i / 4) * 20);
         bool on = (preset->fx.enabled & fx_ind[i].bit) != 0;
-        fb_rect(x, y, 52, 15, on ? cyan : dim);
+        fb_rect(x, y, 52, 15, on ? COL_ACCENT : COL_MUTED);
         fb_puts((uint16_t)(x + 4), (uint16_t)(y + 4), fx_ind[i].label,
-                on ? bg : fg, on ? cyan : dim, 1);
+                on ? COL_BLACK : COL_FG, on ? COL_ACCENT : COL_MUTED, 1);
     }
-
-    /* Selected parameter + value bar (quick edit target). */
     int value = flip_app_param_value(selected_param);
     int bar_max = (selected_param == FLIP_PARAM_DELAY_MS) ? 900 : 100;
-    snprintf(buf, sizeof(buf), "%s %d", flip_app_param_name(selected_param),
-             value);
-    fb_puts(8, 132, buf, orange, bg, 2);
-    uint16_t bar_w = (uint16_t)((value * 224) / bar_max);
-    if (bar_w > 224) bar_w = 224;
-    fb_rect(8, 152, bar_w, 12, orange);
-    fb_rect((uint16_t)(8 + bar_w), 152, (uint16_t)(224 - bar_w), 12, dim);
-
-    /* Real input/output peak meters (decayed in render_ui). */
-    uint16_t in_w = (uint16_t)((flip_fx.peak_in * 180) >> 21);
-    uint16_t out_w = (uint16_t)((flip_fx.peak_out * 180) >> 21);
-    if (in_w > 180) in_w = 180;
-    if (out_w > 180) out_w = 180;
-    fb_puts(8, 176, "IN", fg, bg, 1);
-    fb_rect(32, 174, in_w, 9, cyan);
-    fb_rect((uint16_t)(32 + in_w), 174, (uint16_t)(180 - in_w), 9, dim);
-    fb_puts(8, 190, "OUT", fg, bg, 1);
-    fb_rect(32, 188, out_w, 9, orange);
-    fb_rect((uint16_t)(32 + out_w), 188, (uint16_t)(180 - out_w), 9, dim);
-
-    fb_puts(8, FB_H - 18, "L/R PRESET HOME CHAIN ENC EDIT", fg, bg, 1);
+    snprintf(buf, sizeof(buf), "%s %d",
+             flip_app_param_name(selected_param), value);
+    fb_puts(8, 132, buf, COL_WARN, COL_BG, 2);
+    fb_bar(8, 152, 224, 12, (uint32_t)((value * 100) / bar_max),
+           COL_WARN);
+    render_meters(174, 150);
+    render_footer("L/R PRESET HOME MENU ENC EDIT");
 }
 
-/* Chain list: the 10 editable parameters in signal order, name +
- * value per row, selected row highlighted (cyan in SELECT, orange
- * in EDIT), preset name/slot + dirty + mode in the header. */
-static void render_chain(flip_color_t bg, flip_color_t panel,
-                         flip_color_t fg, flip_color_t cyan,
-                         flip_color_t orange, flip_color_t dim)
+/* CHAIN: 6-row scrolling window over the 10 editable params,
+ * selected row inverted (accent), module on/off dot + label. */
+static void render_chain(void)
 {
+    static const uint8_t param_bit[FLIP_PARAM_COUNT] = {
+        FLIP_FX_DRIVE, FLIP_FX_TONE, FLIP_FX_TONE, FLIP_FX_TONE,
+        FLIP_FX_GATE, FLIP_FX_COMP, FLIP_FX_DELAY, FLIP_FX_DELAY,
+        FLIP_FX_REVERB, 0
+    };
     const flip_preset_t *preset = flip_app_current_preset();
     char buf[40];
-    (void)dim;
-
-    fb_puts(8, 26, preset->name, fg, panel, 1);
-    if (preset_dirty)
-        fb_puts((uint16_t)(8 + strlen(preset->name) * 6), 26, "*",
-                orange, panel, 1);
-    const char *mode = ui_mode == FLIP_MODE_EDIT ? "EDIT" : "SELECT";
-    fb_puts((uint16_t)(FB_W - 8 - strlen(mode) * 6), 26, mode,
-            ui_mode == FLIP_MODE_EDIT ? orange : cyan, panel, 1);
-
-    for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++) {
-        uint16_t y = (uint16_t)(46 + i * 16);
+    fb_puts(120, 26, preset->name, COL_FG, COL_PANEL, 1);
+    int start = (int)selected_param - 2;
+    if (start > FLIP_PARAM_COUNT - 6) start = FLIP_PARAM_COUNT - 6;
+    if (start < 0) start = 0;
+    for (int row = 0; row < 6; row++) {
+        uint8_t i = (uint8_t)(start + row);
+        uint16_t y = (uint16_t)(48 + row * 26);
         bool sel = i == selected_param;
-        flip_color_t row_bg = sel ? (ui_mode == FLIP_MODE_EDIT
-                                         ? orange : cyan)
-                                  : bg;
-        if (sel) fb_rect(4, y, FB_W - 8, 15, row_bg);
-        snprintf(buf, sizeof(buf), "%s %d", flip_app_param_name(i),
-                 flip_app_param_value(i));
-        fb_puts(12, (uint16_t)(y + 1), buf, sel ? bg : fg, row_bg, 2);
+        bool on = param_bit[i] == 0 ||
+                  (preset->fx.enabled & param_bit[i]) != 0;
+        flip_color_t row_bg = sel ? COL_ACCENT : COL_BG;
+        if (sel) fb_rect(4, y, FB_W - 8, 22, row_bg);
+        fb_rect(10, (uint16_t)(y + 6), 10, 10,
+                on ? COL_PRIMARY : COL_MUTED);
+        snprintf(buf, sizeof(buf), "%s %d %s",
+                 flip_app_param_name(i), flip_app_param_value(i),
+                 on ? "ON" : "OFF");
+        fb_puts(28, (uint16_t)(y + 4), buf, sel ? COL_BLACK : COL_FG,
+                row_bg, 2);
     }
+    render_footer("ENC SELECT PUSH EDIT L+R SAVE");
+}
 
-    fb_puts(8, FB_H - 18,
-            ui_mode == FLIP_MODE_EDIT ? "PUSH SELECT HOME PLAY L+R SAVE"
-                                      : "PUSH EDIT HOME PLAY L+R SAVE",
-            fg, bg, 1);
+/* PARAM: large value, bar, range/curve from param metadata,
+ * related (neighbour) params. */
+static void render_param(void)
+{
+    static const uint16_t param_pid[FLIP_PARAM_COUNT] = {
+        FLIP_PID_DRIVE, FLIP_PID_BASS, FLIP_PID_MID, FLIP_PID_TREBLE,
+        FLIP_PID_GATE, FLIP_PID_COMP, FLIP_PID_DELAY_MS,
+        FLIP_PID_DELAY_MIX, FLIP_PID_REVERB_MIX, FLIP_PID_MASTER
+    };
+    static const char *curve_names[] = { "LINEAR", "LOG", "EXP",
+                                         "STEP" };
+    const flip_param_meta_t *meta =
+        flip_param_meta(param_pid[selected_param]);
+    char buf[40];
+    int value = flip_app_param_value(selected_param);
+    fb_puts(8, 52, flip_app_param_name(selected_param), COL_CYAN,
+            COL_BG, 2);
+    if (preset_dirty) fb_puts(200, 52, "*", COL_WARN, COL_BG, 2);
+    snprintf(buf, sizeof(buf), "%d", value);
+    fb_puts(8, 84, buf, COL_FG, COL_BG, 3);
+    int lo = meta ? (int)meta->min : 0;
+    int hi = meta ? (int)meta->max : 100;
+    fb_bar(8, 120, 224, 16,
+           (uint32_t)(((value - lo) * 100) / (hi - lo)), COL_ACCENT);
+    snprintf(buf, sizeof(buf), "RANGE %d-%d %s", lo, hi,
+             meta ? curve_names[meta->curve & 3u] : "LINEAR");
+    fb_puts(8, 146, buf, COL_FG, COL_BG, 1);
+    uint8_t prev = (uint8_t)((selected_param + FLIP_PARAM_COUNT - 1) %
+                             FLIP_PARAM_COUNT);
+    uint8_t next = (uint8_t)((selected_param + 1) % FLIP_PARAM_COUNT);
+    snprintf(buf, sizeof(buf), "< %s %d", flip_app_param_name(prev),
+             flip_app_param_value(prev));
+    fb_puts(8, 166, buf, COL_SECONDARY, COL_BG, 1);
+    snprintf(buf, sizeof(buf), "> %s %d", flip_app_param_name(next),
+             flip_app_param_value(next));
+    fb_puts(8, 182, buf, COL_SECONDARY, COL_BG, 1);
+    render_footer("ENC EDIT L/R PARAM PUSH CHAIN");
+}
+
+static void render_shell_placeholder(void)
+{
+    fb_puts(8, 84, ui_mode_label(ui_mode), COL_FG, COL_BG, 3);
+    fb_puts(8, 124, "SHELL - NO DSP YET", COL_WARN, COL_BG, 1);
+    render_footer("HOME MENU");
 }
 
 void flip_app_render_ui(void)
 {
-    const flip_color_t bg     = 0x0841;  /* dark blue-grey */
-    const flip_color_t panel  = 0x2945;  /* slate */
-    const flip_color_t fg     = 0xFFFF;  /* white */
-    const flip_color_t cyan   = 0x07FF;  /* FLIP side */
-    const flip_color_t orange = 0xFC60;  /* SIDE side */
-    const flip_color_t dim    = 0x4208;
-
-    fb_clear(bg);
-    render_header(panel, fg, cyan, orange);
-    if (ui_screen == FLIP_SCREEN_CHAIN)
-        render_chain(bg, panel, fg, cyan, orange, dim);
-    else
-        render_play(bg, panel, fg, cyan, orange, dim);
-    /* VOL overlay over either screen (pot move or VOL-/+). */
+    fb_clear(ui_mode == UI_STAGE ? COL_BLACK : COL_BG);
+    render_header();
+    switch (ui_mode) {
+    case UI_HOME: render_home(); break;
+    case UI_CHAIN: render_chain(); break;
+    case UI_PARAM: render_param(); break;
+    default: render_shell_placeholder(); break;
+    }
+    /* VOL overlay over every screen (pot move or VOL-/+). */
     if (overlay_visible) {
         char buf[40];
-        fb_rect(32, 92, 176, 56, panel);
-        fb_rect(32, 92, 176, 2, orange);
-        fb_rect(32, 146, 176, 2, orange);
-        fb_rect(32, 92, 2, 56, orange);
-        fb_rect(206, 92, 2, 56, orange);
-        snprintf(buf, sizeof(buf), "%s %d", "VOL", (int)overlay_pct);
-        fb_puts(48, 102, buf, fg, panel, 2);
-        uint16_t bar_w = (uint16_t)((overlay_pct * 144u) / 100u);
-        fb_rect(48, 128, bar_w, 10, cyan);
-        fb_rect((uint16_t)(48 + bar_w), 128, (uint16_t)(144 - bar_w),
-                10, dim);
+        fb_rect(32, 92, 176, 56, COL_PANEL);
+        fb_rect(32, 92, 176, 2, COL_WARN);
+        fb_rect(32, 146, 176, 2, COL_WARN);
+        fb_rect(32, 92, 2, 56, COL_WARN);
+        fb_rect(206, 92, 2, 56, COL_WARN);
+        snprintf(buf, sizeof(buf), "VOL %d", (int)overlay_pct);
+        fb_puts(48, 102, buf, COL_FG, COL_PANEL, 2);
+        fb_bar(48, 128, 144, 10, overlay_pct, COL_CYAN);
     }
-    /* Existing meter decay, once per render on either screen.
-     * Rendering owns no other state (overlay expiry lives in
-     * flip_app_main_iter). */
+    /* Meter decay once per render; rendering owns no other state. */
     flip_fx.peak_in = (flip_fx.peak_in * 7) / 8;
     flip_fx.peak_out = (flip_fx.peak_out * 7) / 8;
-
     flip_lcd_draw_rect(0, 0, FB_W, FB_H, fb);
 }
 

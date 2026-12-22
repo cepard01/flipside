@@ -210,6 +210,12 @@ static void tap_btn(uint32_t button)
     flip_app_handle_input(button, 0);
     flip_app_handle_input(0, 0);
 }
+/* HOME cycles top modes; cycle back to the HOME screen. */
+static void go_home(void)
+{
+    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++)
+        tap_btn(FLIP_BTN_HOME);
+}
 
 int main(void)
 {
@@ -392,16 +398,19 @@ int main(void)
     flip_app_handle_input(0, -1000);
     CHECK(flip_app_param_value(FLIP_PARAM_BASS) == 0,
           "parameter clamps at minimum");
-    tap_btn(FLIP_BTN_HOME);
+    tap_btn(FLIP_BTN_HOME); /* PARAM -> CHAIN */
+    CHECK(flip_app_ui_mode() == UI_CHAIN,
+          "HOME in PARAM returns to CHAIN");
+    go_home();
     CHECK(flip_app_screen() == FLIP_SCREEN_PLAY &&
           flip_app_edit_mode() == FLIP_MODE_SELECT,
-          "HOME returns to PLAY");
+          "HOME cycle returns to HOME screen");
     tap_btn(FLIP_BTN_PUSH);
-    CHECK(flip_app_screen() == FLIP_SCREEN_CHAIN &&
+    CHECK(flip_app_ui_mode() == UI_PARAM &&
           flip_app_edit_mode() == FLIP_MODE_EDIT &&
           flip_app_selected_param() == FLIP_PARAM_BASS,
-          "PUSH in PLAY opens CHAIN EDIT on selected parameter");
-    tap_btn(FLIP_BTN_HOME);
+          "PUSH in HOME opens PARAM EDIT on selected parameter");
+    tap_btn(FLIP_BTN_HOME); /* PARAM -> CHAIN */
 
     /* Tap tempo: two taps 500 ms apart -> 500 ms delay. */
     flip_app_tap_tempo(10000);
@@ -427,7 +436,8 @@ int main(void)
 
     /* DELAY_MS editing: 10 ms per detent, clamped 30..900. */
     flip_app_load_preset(0);
-    tap_btn(FLIP_BTN_HOME); /* CHAIN SELECT */
+    go_home();
+    tap_btn(FLIP_BTN_HOME); /* HOME -> CHAIN SELECT */
     while (flip_app_selected_param() != FLIP_PARAM_DELAY_MS)
         flip_app_handle_input(0, 1);
     tap_btn(FLIP_BTN_PUSH); /* EDIT */
@@ -480,7 +490,7 @@ int main(void)
     flip_app_handle_input(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     flip_app_handle_input(0, 0);
     CHECK(!flip_app_preset_dirty(), "LEFT+RIGHT chord saves once");
-    tap_btn(FLIP_BTN_HOME); /* PLAY */
+    go_home(); /* CHAIN -> ... -> HOME */
     tap_btn(FLIP_BTN_PARA);
     tap_btn(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0 &&

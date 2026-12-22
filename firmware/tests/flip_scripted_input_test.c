@@ -59,8 +59,10 @@ static snapshot_t run_script(void)
     step(0, -3);                             /* encoder edit -3 */
     tap(FLIP_BTN_PLUS);                      /* master +5 */
     tap(FLIP_BTN_MINUS);                     /* master -5 */
-    tap(FLIP_BTN_LEFT);                      /* select DRIVE, EDIT */
-    tap(FLIP_BTN_HOME);                      /* PLAY quick-edit */
+    tap(FLIP_BTN_LEFT);                      /* select DRIVE, PARAM */
+    tap(FLIP_BTN_PUSH);                      /* back to CHAIN */
+    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++)
+        tap(FLIP_BTN_HOME);                  /* cycle to HOME */
     step(0, 100000);                         /* clamp at max */
     step(0, -200000);                        /* clamp at min */
     step(0, 25);
@@ -239,8 +241,8 @@ int main(void)
           flip_app_edit_mode() == FLIP_MODE_EDIT,
           "gesture tap PUSH opens CHAIN EDIT");
     CHECK(flip_emu_gesture_tap(FLIP_BTN_HOME) == 0 &&
-          flip_app_screen() == FLIP_SCREEN_PLAY,
-          "gesture tap HOME returns to PLAY");
+          flip_app_ui_mode() == UI_CHAIN,
+          "gesture tap HOME in PARAM returns to CHAIN");
     /* Other held buttons survive a gesture on a different button. */
     step(FLIP_BTN_PLUS, 0);
     uint32_t master_held = flip_master_volume;
@@ -294,41 +296,42 @@ int main(void)
     flip_emu_set_virtual_clock(false);
 
     /* Golden frames: each preset, dirty marker, chain SELECT/EDIT,
-     * param edit. Regenerated for the 40-slot header (P01/40)
-     * and the P05 empty-user-slot frame; see docs/emulator.md. */
+     * param edit. Regenerated for the 9-screen UI (design
+     * tokens, HOME/CHAIN 6-row window/PARAM screens);
+     * see docs/emulator.md. */
     flip_emu_set_headless(true);
     flip_emu_set_virtual_clock(true);
     (void)flip_hal_init();
     flip_app_init();
     step(0, 0);
-    check_golden("preset0-clean", 0x569f6ebeu);
+    check_golden("preset0-clean", 0xde948e3eu);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset1-crunch", 0x83493fcau);
+    check_golden("preset1-crunch", 0xd8bfa1fau);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset2-highgain", 0xb8165cedu);
+    check_golden("preset2-highgain", 0xce51c61du);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset3-lead", 0x742194e6u);
+    check_golden("preset3-lead", 0x1cc75826u);
     tap(FLIP_BTN_RIGHT); /* P05: empty user slot, CLEAN voicing */
     CHECK(flip_preset_slot == 4 &&
           strcmp(flip_app_current_preset()->name, "USER 05") == 0,
           "P05 empty slot: USER 05 name, factory voicing cycles");
-    check_golden("preset4-user05", 0xb0258249u);
+    check_golden("preset4-user05", 0x3943ab79u);
     for (int i = 0; i < 4; i++) tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0, "LEFT x4 returns P05 -> P01");
-    check_golden("preset0-wrapped", 0x569f6ebeu);
+    check_golden("preset0-wrapped", 0xde948e3eu);
     step(0, 1); /* quick-edit: dirty "*" appears */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
-    check_golden("preset0-dirty", 0x8cdb6426u);
+    check_golden("preset0-dirty", 0x788a60cau);
     tap(FLIP_BTN_HOME); /* CHAIN SELECT, dirty header */
-    check_golden("chain-select-dirty", 0xe06ef6c5u);
+    check_golden("chain-select-dirty", 0x5289ccd3u);
     step(0, 1); /* select BASS */
-    check_golden("chain-select-bass", 0x1e0a07edu);
+    check_golden("chain-select-bass", 0x8d852e67u);
     tap(FLIP_BTN_PUSH); /* EDIT */
-    check_golden("chain-edit-bass", 0x8c6dd7acu);
+    check_golden("chain-edit-bass", 0x9012863du);
     step(0, 5);
-    check_golden("param-edit-bass", 0xbffc13ecu);
-    tap(FLIP_BTN_HOME); /* PLAY, BASS selected + dirty */
-    check_golden("play-after-chain", 0xb1755db6u);
+    check_golden("param-edit-bass", 0xd10652ceu);
+    tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
+    check_golden("chain-after-param", 0x17296867u);
     flip_hal_deinit();
 
     bool inv_a = false, inv_b = false;

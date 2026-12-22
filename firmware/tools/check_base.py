@@ -50,7 +50,7 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 36 * 1024
+TEXT_BUDGET_BYTES = 44 * 1024  # bumped for 9-screen device UI (flash gate is 397312 B)
 DATA_BUDGET_BYTES = 1536
 BSS_BUDGET_BYTES = 320 * 1024
 

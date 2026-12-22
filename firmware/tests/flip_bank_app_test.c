@@ -50,6 +50,11 @@ static void tap(uint32_t button)
     step(button, 0);
     step(0, 0);
 }
+static void go_home(void)
+{
+    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++)
+        tap(FLIP_BTN_HOME);
+}
 
 typedef struct {
     char name[FLIP_PRESET_NAME_LEN];
@@ -97,7 +102,7 @@ int main(void)
     CHECK(!flip_app_preset_dirty(), "chord save clears dirty");
     CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE,
           "chord does not move parameter selection");
-    tap(FLIP_BTN_HOME); /* PLAY */
+    go_home(); /* cycle back to HOME */
     tap(FLIP_BTN_PARA);
     CHECK(flip_preset_slot == 1 &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 55,
@@ -159,7 +164,7 @@ int main(void)
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     step(0, 0);
     CHECK(!flip_app_preset_dirty(), "chord saves P40");
-    tap(FLIP_BTN_HOME); /* PLAY */
+    go_home(); /* cycle back to HOME */
     tap(FLIP_BTN_RIGHT); /* wrap to P01 */
     tap(FLIP_BTN_LEFT);  /* back to P40: stored, not fallback */
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1 &&

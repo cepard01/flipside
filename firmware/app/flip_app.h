@@ -5,29 +5,47 @@
  * flip_app.h — Application: presets, parameter editing, UI, audio
  * Open-source firmware for M-VAVE / Donner Pocket AMP (JieLi AC791N / pi32v2)
  *
- * UI: two screens, PLAY (boot) and CHAIN (parameter list), with
- * SELECT/EDIT modes inside CHAIN. Original FLIPSIDE design; stock
- * panel behavior was study-only input to the semantics
- * (docs/parity-map.md), no stock UI/code/assets are copied.
+ * UI: nine screens (ui_mode_t below; docs/firmware-design.md).
+ * HOME (boot) is the play screen, CHAIN the parameter list,
+ * PARAM the large-value editor; TUNER/METRO/LOOPER/SCENE are
+ * shells over stub state until their DSP features land (never
+ * faked), SETTINGS edits real output/dither plus stub
+ * brightness, STAGE is a high-contrast HOME. Original FLIPSIDE
+ * design; stock panel behavior was study-only input to the
+ * semantics (docs/parity-map.md), no stock UI/code/assets copied.
  *
  * Controls (emulator keys in parentheses):
- *   HOME (h)              toggle PLAY <-> CHAIN (entering = SELECT)
- *   PUSH (Enter)          PLAY: open CHAIN in EDIT on the selected
- *                         parameter; CHAIN: toggle SELECT <-> EDIT
- *   LEFT / RIGHT          PLAY: previous / next preset;
- *                         CHAIN: move parameter selection (in EDIT
- *                         the mode stays EDIT)
- *   PARA (p)              PLAY only: next preset (legacy emulator
- *                         alias; no PARA pin on chip, ignored in CHAIN)
- *   encoder (up/down)     PLAY (quick edit) and CHAIN EDIT: edit the
- *                         selected parameter; CHAIN SELECT: move
- *                         the selection, one entry per detent, wraps
- *   VOL- / VOL+ (- / +)   preset master -/+ 5, both screens
- *   LEFT+RIGHT chord      CHAIN only: save current preset to the
- *                         flash bank (latched once, selection/nav
- *                         suppressed while held). In PLAY the chord
- *                         is just the two navigation edges; save
- *                         from CHAIN.
+ *   HOME (h)              cycle top modes HOME -> CHAIN -> TUNER
+ *                         -> METRO -> LOOPER -> SCENE -> SETTINGS
+ *                         -> STAGE -> HOME; in PARAM, HOME returns
+ *                         to CHAIN. (Divergence from the earlier
+ *                         PLAY<->CHAIN toggle and from stock HOME:
+ *                         first press still opens the chain list.)
+ *   PUSH (Enter)          HOME/STAGE/CHAIN: open PARAM editor on
+ *                         the selected parameter; PARAM: back to
+ *                         CHAIN; TUNER: mute toggle (stub);
+ *                         METRO: tap tempo (stub); LOOPER:
+ *                         transport cycle (stub); SCENE: next
+ *                         scene (stub); SETTINGS: toggle edit.
+ *   LEFT / RIGHT          HOME/STAGE: previous / next preset;
+ *                         CHAIN/PARAM: move parameter selection;
+ *                         METRO: BPM -/+ 1; LOOPER: speed -/+ 5;
+ *                         SCENE: scene -/+; SETTINGS: scroll.
+ *   PARA (p)              HOME/STAGE: next preset (legacy
+ *                         emulator alias; no PARA pin on chip);
+ *                         LOOPER: reverse toggle (stub); ignored
+ *                         elsewhere.
+ *   encoder (up/down)     HOME/STAGE quick-edit and PARAM: edit
+ *                         the selected parameter; CHAIN: move
+ *                         selection (wraps); METRO: BPM; LOOPER:
+ *                         speed; SCENE: morph % (stub);
+ *                         SETTINGS: scroll, or edit when editing.
+ *   VOL- / VOL+ (- / +)   preset master -/+ 5, every screen
+ *   LEFT+RIGHT chord      CHAIN/PARAM only: save current preset
+ *                         to the flash bank (latched once,
+ *                         selection/nav suppressed while held).
+ *                         Elsewhere the chord is just its two
+ *                         navigation edges; save from CHAIN/PARAM.
  *
  * Same-frame order is defined: save-chord latch, HOME, PUSH,
  * LEFT/RIGHT/PARA, VOL-/+, then the encoder in the resulting
@@ -130,12 +148,36 @@ bool flip_app_preset_dirty(void);
 /* Open bank for tests/editor, NULL when unavailable (factory-only). */
 flip_bank_t *flip_app_bank(void);
 uint8_t flip_app_selected_param(void);
-/* UI screen/mode. Mode is meaningful in CHAIN; PLAY is quick-edit
- * (encoder edits immediately) and reports FLIP_MODE_SELECT. */
+/* UI screens. PARAM is a sub-screen of CHAIN (not in the HOME
+ * cycle). flip_app_screen()/flip_app_edit_mode() are compat
+ * shims: PLAY for HOME/STAGE, CHAIN otherwise; EDIT in PARAM
+ * (and SETTINGS while editing), SELECT otherwise. */
+typedef enum {
+    UI_HOME = 0, UI_CHAIN, UI_PARAM, UI_TUNER, UI_METRO,
+    UI_LOOPER, UI_SCENE, UI_SETTINGS, UI_STAGE, UI_MODE_COUNT
+} ui_mode_t;
 typedef enum { FLIP_SCREEN_PLAY = 0, FLIP_SCREEN_CHAIN } flip_screen_t;
 typedef enum { FLIP_MODE_SELECT = 0, FLIP_MODE_EDIT } flip_edit_mode_t;
+ui_mode_t flip_app_ui_mode(void);
 flip_screen_t flip_app_screen(void);
 flip_edit_mode_t flip_app_edit_mode(void);
+/* Shell state for screens whose DSP feature does not exist yet
+ * (tuner/metronome/looper/scene morph) plus settings UI state.
+ * Rendered clearly as shells; never presented as live DSP. */
+typedef struct {
+    bool tuner_mute;
+    uint16_t metro_bpm;    /* 40..240 */
+    uint8_t metro_sig;     /* beats per bar, 4 */
+    uint8_t looper_state;  /* 0 stop, 1 rec, 2 play (stub) */
+    uint8_t looper_speed;  /* percent 50..150 (stub) */
+    bool looper_reverse;   /* stub */
+    uint8_t scene;         /* 0..3 = A..D (stub selection) */
+    uint8_t morph_pct;     /* 0..100 (stub) */
+    uint8_t settings_sel;
+    bool settings_edit;
+    uint8_t brightness;    /* 0..100 stub, no backlight driver yet */
+} flip_ui_stub_t;
+const flip_ui_stub_t *flip_app_ui_stub(void);
 /* Runtime volume-pot trim in permille (0..1000, 1000 = unity
  * before the first main-iteration sample) and VOL overlay
  * visibility (expiry is evaluated in flip_app_main_iter). */
