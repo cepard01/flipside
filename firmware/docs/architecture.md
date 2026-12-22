@@ -34,8 +34,16 @@ never leak into `app/` or `dsp/`.
 
 - No heap allocation in `app/`/`dsp/` (static state only). The emulator
   may allocate at init (SRAM model) and must handle failure.
-- `flip_fx_chain_t` is a few tens of KiB (delay line 900 ms int16 +
-  reverb buffers); allocate statically, never on the stack.
+- `flip_fx_chain_t` measured 96,824 B BSS on host (delay line 900 ms
+  int16 = ~79 KiB dominates); allocate statically, never on the stack.
+  Host emulator text ~42 KiB; framebuffer 115,200 B static.
+- Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
+  `tools/check_base.py` in `make check` (host `-O2` proxy until the
+  pi32v2 cross-build can measure the real thing): text <= 32 KiB
+  (measured 26,273 B), data <= 1,536 B (measured 932 B), BSS <= 216 KiB
+  (measured 212,248 B = framebuffer + chain + misc). Headroom is small
+  on purpose: exceeding a budget means documenting the new state here
+  and bumping the budget in the same commit, never silent growth.
 - Stack: audio path uses small fixed arrays only (<= 32 frames). The
   240x240 framebuffer is static, not stack.
 - Flash: 1 MiB NOR, app at 0x4000, OTA staging at 0xB8000, chip key
@@ -67,19 +75,43 @@ never leak into `app/` or `dsp/`.
 
 ## HAL contract (summary; flip_hal.h is authoritative)
 
-- `flip_flash_write` programs NOR (1->0 only, no erase);
+- `flip_flash_write` programs NOR (1->0 only, no erase) and never
+  crosses a 256 B page boundary in one call (callers chunk);
   `flip_flash_erase_sector` erases one aligned 4 KiB sector to 0xFF.
+  Bounds are overflow-safe; zero-length read/write is a no-op.
 - `flip_lcd_draw_rect` clips to the display; source stride is the
-  unclipped width.
-- `flip_hal_ms/us` are monotonic (CLOCK_MONOTONIC in the emulator).
-- Audio callback: `in_l/in_r` may be NULL (silence), `nframes <= 32`.
+  unclipped width. Fully off-screen/NULL is an error, empty is a no-op.
+- `flip_hal_ms/us` are monotonic (CLOCK_MONOTONIC in the emulator),
+  0 before first init, never rewound by deinit/re-init.
+- Audio setup accepts only the native 44118 Hz / 32-frame block;
+  unsupported values are rejected, never silently ignored. Start
+  requires setup, double start/re-setup while running is an error,
+  stop/deinit are idempotent. Callback: `in_l/in_r` may be NULL
+  (silence), `nframes <= 32`.
+- Init is deterministic (erased flash, input defaults, no audio
+  setup); double init without deinit is a no-op, not a reset.
+- Enforced offline by `tests/flip_hal_test.c` against the real
+  emulator HAL (headless, `FLIP_EMU_NO_MAIN`), in `make test` and
+  the ASan/UBSan gate. Emulator-only test hooks live in
+  `emu/flip_emu.h`; portable code must never include it.
 
 ## Feature gate checklist
 
 A feature (morph, tuner, looper, scenes, ...) may merge only when:
 
 1. `make check` passes: `-Werror` build, unit tests, ASan/UBSan,
-   static analysis.
+   static analysis (cppcheck when installed, plus GCC `-fanalyzer`
+   over portable + emulator + tests whenever the compiler supports
+   it, so analysis is never silently skipped on a plain GCC host),
+   and `tools/check_base.py` invariants (no heap or
+   unsafe string calls in `app/`/`dsp/`/`include/`, no libm
+   transcendentals outside `dsp/flip_fx.c` coefficient design,
+   per-function stack <= 512 B, no unbounded dynamic stack, portable
+   text/data/BSS within the budgets above, and a reproducible build:
+   portable objects compiled twice from different trees with debug
+   info are byte-identical, no `__DATE__`/`__TIME__`/`__TIMESTAMP__`
+   in portable code; the version stamp is the git hash, never a
+   build timestamp).
 2. It has offline tests with deterministic seeds, including corrupt /
    extreme inputs, and silence-in/silence-out still holds.
 3. No heap, no libm transcendentals, no unbounded loops in the audio

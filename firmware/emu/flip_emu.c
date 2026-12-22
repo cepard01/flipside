@@ -25,6 +25,7 @@
 
 #include "flip_hal.h"
 #include "flip_app.h"
+#include "flip_emu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,11 +59,19 @@ static uint8_t *emu_sram = NULL;
 static uint32_t emu_sram_size = 0x80000; /* 512 KiB */
 
 static bool     emu_running = true;
+static bool     emu_initialized = false;
 static bool     emu_headless = false;
+/* Set by main()'s flags, read by the ALSA path; omit when neither is
+ * compiled in (headless contract test without ALSA) so the build
+ * stays warning-free in every configuration. */
+#if defined(FLIP_HAVE_ALSA) || !defined(FLIP_EMU_NO_MAIN)
 static bool     emu_no_audio = false;
 static bool     emu_tone = false;
+#endif
 static uint32_t emu_max_frames = 0;      /* 0 = run until Esc */
+#ifndef FLIP_EMU_NO_MAIN
 static const char *emu_dump_path = NULL;
+#endif
 
 /* Monotonic clock base so flip_hal_ms() returns real elapsed time. */
 static uint64_t emu_start_ns = 0;
@@ -102,21 +111,41 @@ static int32_t  emu_encoder_delta = 0;
 static uint32_t emu_volume_pct = 1000;
 static uint32_t emu_adc[4] = {2048, 2048, 2048, 2048};
 
+/* Audio state (declared here: init/deinit reset it deterministically). */
+static flip_audio_cb_t emu_audio_cb = NULL;
+static void *emu_audio_user = NULL;
+static bool emu_audio_running = false;
+
 /* ========================================================================
  *  HAL implementation (emulator)
  * ======================================================================== */
 
 int flip_hal_init(void)
 {
+    /* Double init is a no-op: it must not reset flash, reopen the
+     * display or leak. Deinit first for a deterministic fresh state. */
+    if (emu_initialized) return 0;
+
     memset(emu_flash, 0xFF, sizeof(emu_flash));
-    free(emu_sram);            /* double-init must not leak */
+    memset(emu_xpix, 0, sizeof(emu_xpix));
+    emu_buttons = 0;
+    emu_encoder_delta = 0;
+    emu_volume_pct = 1000;
+    for (int i = 0; i < 4; i++) emu_adc[i] = 2048;
+    emu_running = true;
+    emu_audio_cb = NULL;
+    emu_audio_user = NULL;
+    emu_audio_running = false;
+    free(emu_sram);
     emu_sram = calloc(1, emu_sram_size);
     if (!emu_sram) {
         return -1;
     }
+    /* Monotonic clock: set once, never rewound by deinit/re-init. */
+    if (emu_start_ns == 0) emu_start_ns = emu_clock_ns();
 
     if (emu_headless) {
-        emu_start_ns = emu_clock_ns();
+        emu_initialized = true;
         flip_log("emu: headless mode (no X11 window)\n");
         return 0;
     }
@@ -127,7 +156,7 @@ int flip_hal_init(void)
         /* Missing display is never fatal: degrade to headless. */
         flip_log("emu: cannot open X display, continuing headless\n");
         emu_headless = true;
-        emu_start_ns = emu_clock_ns();
+        emu_initialized = true;
         return 0;
     }
 
@@ -145,12 +174,20 @@ int flip_hal_init(void)
                  ExposureMask | KeyPressMask | KeyReleaseMask);
 
     emu_gc = XCreateGC(emu_dpy, emu_win, 0, NULL);
-    if (!emu_gc) { XCloseDisplay(emu_dpy); emu_dpy = NULL; return -1; }
+    if (!emu_gc) {
+        XCloseDisplay(emu_dpy); emu_dpy = NULL;
+        free(emu_sram); emu_sram = NULL;
+        return -1;
+    }
 
     emu_ximg = XCreateImage(emu_dpy, CopyFromParent, 24, ZPixmap, 0,
                             (char *)emu_xpix,
                             FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT, 8, 0);
-    if (!emu_ximg) { XCloseDisplay(emu_dpy); emu_dpy = NULL; return -1; }
+    if (!emu_ximg) {
+        XCloseDisplay(emu_dpy); emu_dpy = NULL; emu_gc = 0;
+        free(emu_sram); emu_sram = NULL;
+        return -1;
+    }
 
     /* Confirmation pattern: green border + grey centre, proving the
      * X11 pipeline works before the app takes over. */
@@ -170,8 +207,7 @@ int flip_hal_init(void)
     XMapWindow(emu_dpy, emu_win);
     XFlush(emu_dpy);
 
-    emu_start_ns = emu_clock_ns();
-
+    emu_initialized = true;
     flip_log("emu: initialized (flash %u MiB, sram %u KiB)\n",
              FLIP_FLASH_SIZE / (1024 * 1024), emu_sram_size / 1024);
     return 0;
@@ -179,18 +215,24 @@ int flip_hal_init(void)
 
 void flip_hal_deinit(void)
 {
+    /* Idempotent. Stops audio and clears its setup, so a later init
+     * starts from deterministic defaults. The monotonic clock base
+     * is kept: flip_hal_ms/us never go backwards. */
+    flip_audio_stop();
+    emu_audio_cb = NULL;
+    emu_audio_user = NULL;
     emu_running = false;
+    emu_initialized = false;
     if (emu_dpy) {
         XCloseDisplay(emu_dpy);
         emu_dpy = NULL;
         emu_ximg = NULL;   /* owned by display connection */
+        emu_gc = 0;
+        emu_win = 0;
     }
     free(emu_sram);
     emu_sram = NULL;
 }
-
-static flip_audio_cb_t emu_audio_cb = NULL;
-static void *emu_audio_user = NULL;
 
 #ifdef FLIP_HAVE_ALSA
 static snd_pcm_t *emu_pcm_play = NULL;
@@ -236,8 +278,12 @@ fail:
 int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
                      uint32_t sample_rate, uint32_t block_size)
 {
-    if (!cb || sample_rate == 0 || block_size == 0 ||
-        block_size > FLIP_BLOCK_SIZE) return -1;
+    /* Only the native rate/block are supported. Anything else is
+     * rejected, never silently ignored (the pump runs at the native
+     * rate/block, so accepting another would lie to the caller). */
+    if (!cb || sample_rate != FLIP_SAMPLE_RATE ||
+        block_size != FLIP_BLOCK_SIZE) return -1;
+    if (emu_audio_running) return -1;
     emu_audio_cb = cb;
     emu_audio_user = user_data;
     return 0;
@@ -245,6 +291,9 @@ int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
 
 int flip_audio_start(void)
 {
+    if (!emu_audio_cb) return -1;   /* setup first */
+    if (emu_audio_running) return -1;
+    emu_audio_running = true;       /* logical state, even if silent */
 #ifdef FLIP_HAVE_ALSA
     if (emu_no_audio) {
         flip_log("emu: audio disabled (--no-audio)\n");
@@ -270,6 +319,8 @@ int flip_audio_start(void)
 
 void flip_audio_stop(void)
 {
+    /* Idempotent; the callback setup is kept for a later start. */
+    emu_audio_running = false;
 #ifdef FLIP_HAVE_ALSA
     if (emu_pcm_play) { snd_pcm_close(emu_pcm_play); emu_pcm_play = NULL; }
     if (emu_pcm_cap)  { snd_pcm_close(emu_pcm_cap);  emu_pcm_cap = NULL; }
@@ -369,6 +420,7 @@ uint32_t flip_hal_read_adc(uint32_t channel)
 int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                        const flip_color_t *pixels)
 {
+    if (w == 0 || h == 0) return 0;    /* empty rect: no-op */
     if (!pixels) return -1;
     if (x >= FLIP_LCD_WIDTH || y >= FLIP_LCD_HEIGHT) return -1;
     uint16_t src_w = w;        /* source stride survives clipping */
@@ -404,18 +456,26 @@ int flip_lcd_backlight(uint32_t pct)
 /* Flash */
 int flip_flash_read(uint32_t addr, uint8_t *buf, uint32_t len)
 {
-    if (!buf && len > 0) return -1;
-    if (addr > FLIP_FLASH_SIZE || len > FLIP_FLASH_SIZE - addr) return -1;
+    if (addr > FLIP_FLASH_SIZE) return -1;
+    if (len == 0) return 0;             /* no-op, NULL buf allowed */
+    if (!buf) return -1;
+    if (len > FLIP_FLASH_SIZE - addr) return -1;
     memcpy(buf, emu_flash + addr, len);
     return 0;
 }
 
 int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
 {
-    if (!buf && len > 0) return -1;
-    if (addr > FLIP_FLASH_SIZE || len > FLIP_FLASH_SIZE - addr) return -1;
+    if (addr > FLIP_FLASH_SIZE) return -1;
+    if (len == 0) return 0;             /* no-op, NULL buf allowed */
+    if (!buf) return -1;
+    if (len > FLIP_FLASH_SIZE - addr) return -1;
+    /* NOR page program: one call never crosses a page boundary.
+     * Real parts wrap or fault there; callers chunk at
+     * FLIP_FLASH_PAGE, which is portable across parts. */
+    if (len > FLIP_FLASH_PAGE - (addr % FLIP_FLASH_PAGE)) return -1;
     for (uint32_t i = 0; i < len; i++) {
-        emu_flash[addr + i] &= buf[i];
+        emu_flash[addr + i] &= buf[i];  /* 1->0 only, no erase */
     }
     return 0;
 }
@@ -529,6 +589,7 @@ static void emu_pump_events(void)
  *  Emulator entry point
  * ======================================================================== */
 
+#ifndef FLIP_EMU_NO_MAIN
 static void emu_audio_adapter(const int16_t *in_l, const int16_t *in_r,
                               int16_t *out_l, int16_t *out_r,
                               uint32_t nframes, void *user_data)
@@ -551,7 +612,59 @@ static int emu_dump_ppm(const char *path)
     if (fclose(f) != 0) return -1;
     return 0;
 }
+#endif /* FLIP_EMU_NO_MAIN */
 
+/* Main loop (HAL contract): pump input/audio, run one app iteration
+ * per UI frame (~60 fps windowed, every iteration headless), push
+ * the framebuffer, until Esc/window close, the app asks to exit
+ * (flip_app_main_iter < 0), or the --frames limit is reached. */
+int flip_hal_run(void)
+{
+    uint32_t last_ms = flip_hal_ms();
+    uint32_t frames = 0;
+    while (emu_running) {
+        if (!emu_headless && emu_dpy) emu_pump_events();
+        emu_audio_pump();
+
+        uint32_t now_ms = flip_hal_ms();
+        if (emu_headless || now_ms - last_ms >= 16) { /* ~60 fps UI */
+            last_ms = now_ms;
+            frames++;
+
+            if (flip_app_main_iter() < 0)
+                emu_running = false;
+
+            /* Push framebuffer to screen */
+            if (emu_dpy && emu_ximg && emu_win) {
+                XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
+                          0, 0, 0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT);
+                XFlush(emu_dpy);
+            }
+        }
+
+        if (emu_max_frames != 0 && frames >= emu_max_frames)
+            emu_running = false;
+
+        struct timespec ts = {0, 1000000L}; /* 1 ms */
+        nanosleep(&ts, NULL);
+    }
+    return 0;
+}
+
+/* Emulator-only test hooks (not part of the HAL contract): force
+ * headless mode and probe the framebuffer from contract tests. */
+void flip_emu_set_headless(bool headless)
+{
+    emu_headless = headless;
+}
+
+uint32_t flip_emu_lcd_pixel(uint16_t x, uint16_t y)
+{
+    if (x >= FLIP_LCD_WIDTH || y >= FLIP_LCD_HEIGHT) return 0;
+    return emu_xpix[y * FLIP_LCD_WIDTH + x];
+}
+
+#ifndef FLIP_EMU_NO_MAIN
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -583,33 +696,7 @@ int main(int argc, char **argv)
 
     flip_log("emu: running. Keys: h/home p/para -/+=vol arrows=encoder ESC=quit\n");
 
-    uint32_t last_ms = flip_hal_ms();
-    uint32_t frames = 0;
-    while (emu_running) {
-        if (!emu_headless) emu_pump_events();
-        emu_audio_pump();
-
-        uint32_t now_ms = flip_hal_ms();
-        if (emu_headless || now_ms - last_ms >= 16) { /* ~60 fps UI */
-            last_ms = now_ms;
-            frames++;
-
-            flip_app_main_iter();
-
-            /* Push framebuffer to screen */
-            if (emu_dpy && emu_ximg && emu_win) {
-                XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
-                          0, 0, 0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT);
-                XFlush(emu_dpy);
-            }
-        }
-
-        if (emu_max_frames != 0 && frames >= emu_max_frames)
-            emu_running = false;
-
-        struct timespec ts = {0, 1000000L}; /* 1 ms */
-        nanosleep(&ts, NULL);
-    }
+    flip_hal_run();
 
     if (emu_dump_path) {
         if (emu_dump_ppm(emu_dump_path) == 0)
@@ -623,3 +710,4 @@ int main(int argc, char **argv)
     flip_log("emu: shutdown complete\n");
     return 0;
 }
+#endif /* FLIP_EMU_NO_MAIN */

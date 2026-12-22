@@ -160,8 +160,12 @@ static void design_filters(flip_fx_chain_t *fx)
                       knob_db(p->eq_low, 15.0));
         biquad_design(&fx->ch[c].eq[1], BQ_PEAKING, 1000.0, 1.0,
                       knob_db(p->eq_mid, 15.0));
+        /* Output profile voicing: amp/cab input is already dark,
+         * mixer/PA gets presence; headphones flat. */
+        double prof_db = (p->output_profile == 1) ? -4.0 :
+                         (p->output_profile == 2) ? 2.0 : 0.0;
         biquad_design(&fx->ch[c].eq[2], BQ_HIGHSHELF, 6000.0, 0.9,
-                      knob_db(p->eq_high, 15.0));
+                      knob_db(p->eq_high, 15.0) + prof_db);
         biquad_design(&fx->ch[c].cab_hp, BQ_HIGHPASS, 85.0, 0.707, 0.0);
         biquad_design(&fx->ch[c].cab_pres, BQ_PEAKING, 2800.0, 1.1, 3.0);
 
@@ -250,6 +254,19 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     /* Normalize bool via byte read: a corrupt/storage-loaded struct may
      * hold a non-0/1 byte, and loading it as _Bool is UB. */
     p->dither = ((const uint8_t *)params)[offsetof(flip_fx_params_t, dither)] != 0;
+    p->output_profile = clamp_u8(p->output_profile, 0, 2);
+    {   /* Validate slot order is a permutation of 0..7, else default. */
+        uint8_t seen = 0;
+        bool ok = true;
+        for (int i = 0; i < 8; i++) {
+            if (p->order[i] > 7 || (seen & (1u << p->order[i]))) ok = false;
+            else seen |= (uint8_t)(1u << p->order[i]);
+        }
+        if (!ok) {
+            static const uint8_t def[8] = {0,1,2,3,4,5,6,7};
+            memcpy(p->order, def, 8);
+        }
+    }
     uint32_t ms = params->delay_ms;
     if (ms < 30) ms = 30;
     if (ms > FLIP_FX_DELAY_MAX_MS) ms = FLIP_FX_DELAY_MAX_MS;
@@ -479,20 +496,37 @@ void flip_fx_process(flip_fx_chain_t *fx,
 
             x = mul_wide(x, in_gain);
             x = dc_block(&fx->ch[c].dc_in_x, &fx->ch[c].dc_in_y, x);
-            if (p->enabled & FLIP_FX_GATE)  x = gate_process(fx, c, x);
-            if (p->enabled & FLIP_FX_COMP)  x = comp_process(fx, c, x);
-            if (p->enabled & FLIP_FX_DRIVE) x = drive_process(fx, c, x);
-            if (p->enabled & FLIP_FX_TONE) {
-                x = biquad_wide(&fx->ch[c].tone[0], x);
-                x = biquad_wide(&fx->ch[c].tone[1], x);
-                x = biquad_wide(&fx->ch[c].tone[2], x);
+            /* Slot graph: pre-tails modules run in preset order.
+             * DELAY/REVERB live on the tails bus after the slots so
+             * scene/preset changes never cut ambience. MOD slot is
+             * reserved (bypass until the modulation feature lands). */
+            for (int slot = 0; slot < 8; slot++) {
+                switch (p->order[slot]) {
+                case 0: if (p->enabled & FLIP_FX_GATE)
+                                x = gate_process(fx, c, x);
+                            break;
+                case 1: if (p->enabled & FLIP_FX_COMP)
+                                x = comp_process(fx, c, x);
+                            break;
+                case 2: if (p->enabled & FLIP_FX_DRIVE)
+                                x = drive_process(fx, c, x);
+                            break;
+                case 3: if (p->enabled & FLIP_FX_TONE) {
+                            x = biquad_wide(&fx->ch[c].tone[0], x);
+                            x = biquad_wide(&fx->ch[c].tone[1], x);
+                            x = biquad_wide(&fx->ch[c].tone[2], x);
+                        } break;
+                case 4: if (p->enabled & FLIP_FX_EQ) {
+                            x = biquad_wide(&fx->ch[c].eq[0], x);
+                            x = biquad_wide(&fx->ch[c].eq[1], x);
+                            x = biquad_wide(&fx->ch[c].eq[2], x);
+                        } break;
+                case 5: if (p->enabled & FLIP_FX_CAB)
+                                x = cab_process(fx, c, x);
+                            break;
+                default: break; /* MOD reserved, tails bus below */
+                }
             }
-            if (p->enabled & FLIP_FX_EQ) {
-                x = biquad_wide(&fx->ch[c].eq[0], x);
-                x = biquad_wide(&fx->ch[c].eq[1], x);
-                x = biquad_wide(&fx->ch[c].eq[2], x);
-            }
-            if (p->enabled & FLIP_FX_CAB) x = cab_process(fx, c, x);
             wet[c] = x;
         }
 

@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Mechanical base-invariant gate for FLIPSIDE portable code.
+
+Enforces docs/architecture.md rules that a compiler cannot:
+  1. No heap / alloca / unsafe string functions in app/, dsp/, include/.
+  2. No libm transcendentals outside dsp/flip_fx.c, where they are used
+     only at init / parameter-change time to precompute coefficients
+     (never in the per-sample audio path).
+  3. Per-function stack usage in app/ + dsp/ stays within budget and no
+     function has unbounded dynamic stack (VLA / alloca).
+  4. Reproducible build: portable objects compiled twice from two
+     different directory trees (with debug info) are byte-identical,
+     and no __DATE__/__TIME__/__TIMESTAMP__ macros appear in portable
+     code (build time must never leak into the firmware; the version
+     stamp is the git hash, see Makefile).
+  5. Portable (app/ + dsp/) text/data/BSS totals stay within the budgets
+     in docs/architecture.md, so a new large static buffer cannot sneak
+     in unreviewed. Host -O2 sizes are a proxy; the pi32v2 cross-build
+     remains authoritative once the JieLi toolchain is available.
+
+Exit 0 = gate passed, 1 = violation (each printed with file:line).
+License: GPL-3.0-only (see ../LICENSE)
+"""
+
+import hashlib
+import os
+import shutil
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PORTABLE_DIRS = ["app", "dsp", "include"]
+STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
+# Portable size budgets (host -O2 proxy, docs/architecture.md).
+# Measured 2026-12-22: text 26273 B, data 932 B,
+# BSS 212248 B (framebuffer 115200 + flip_fx_chain_t 96824 + misc).
+# Headroom is deliberately small: growing past a budget requires a
+# conscious budget bump with the new state documented, not silence.
+TEXT_BUDGET_BYTES = 32 * 1024
+DATA_BUDGET_BYTES = 1536
+BSS_BUDGET_BYTES = 216 * 1024
+
+BANNED_EVERYWHERE = [
+    "malloc", "calloc", "realloc", "free", "alloca",
+    "strcpy", "strcat", "sprintf", "vsprintf", "gets",
+]
+LIBM_TRANSCENDENTALS = [
+    "pow", "exp", "exp2", "log", "log2", "log10",
+    "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+    "sinh", "cosh", "tanh", "sqrt", "cbrt",
+]
+# Only file allowed libm transcendentals (coefficient design at
+# parameter-change time; see architecture.md timing model).
+LIBM_ALLOWED_FILE = os.path.join("dsp", "flip_fx.c")
+
+
+def strip_comments_and_strings(text):
+    """Blank out comments and string/char literals, keeping line numbers."""
+    out = []
+    i, n = 0, len(text)
+    state = None  # None, 'line', 'block', 'str', 'chr'
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state is None:
+            if c == "/" and nxt == "/":
+                state = "line"
+                out.append("  ")
+                i += 2
+            elif c == "/" and nxt == "*":
+                state = "block"
+                out.append("  ")
+                i += 2
+            elif c == '"':
+                state = "str"
+                out.append(" ")
+                i += 1
+            elif c == "'":
+                state = "chr"
+                out.append(" ")
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+        elif state == "line":
+            out.append("\n" if c == "\n" else " ")
+            if c == "\n":
+                state = None
+            i += 1
+        elif state == "block":
+            if c == "*" and nxt == "/":
+                out.append("  ")
+                i += 2
+                state = None
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+        else:  # str / chr
+            quote = '"' if state == "str" else "'"
+            if c == "\\":
+                out.append("  " if nxt else " ")
+                i += 2 if nxt else 1
+            elif c == quote or c == "\n":
+                out.append("\n" if c == "\n" else " ")
+                state = None
+                i += 1
+            else:
+                out.append(" ")
+                i += 1
+    return "".join(out)
+
+
+def portable_sources():
+    for d in PORTABLE_DIRS:
+        full = os.path.join(ROOT, d)
+        for name in sorted(os.listdir(full)):
+            if name.endswith((".c", ".h")):
+                yield os.path.join(d, name)
+
+
+def check_banned_calls():
+    problems = []
+    banned_re = re.compile(
+        r"\b(" + "|".join(BANNED_EVERYWHERE) + r")\s*\(")
+    libm_re = re.compile(
+        r"\b(" + "|".join(LIBM_TRANSCENDENTALS) + r")\s*\(")
+    for rel in portable_sources():
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+            code = strip_comments_and_strings(fh.read())
+        for lineno, line in enumerate(code.splitlines(), 1):
+            for m in banned_re.finditer(line):
+                problems.append(
+                    f"{rel}:{lineno}: banned call {m.group(1)}() "
+                    f"(no heap/unsafe strings in portable code)")
+            for macro in ("__DATE__", "__TIME__", "__TIMESTAMP__"):
+                if macro in code.splitlines()[lineno - 1]:
+                    problems.append(
+                        f"{rel}:{lineno}: {macro} leaks build time into "
+                        f"the firmware (reproducible-build rule)")
+            if rel != LIBM_ALLOWED_FILE:
+                for m in libm_re.finditer(line):
+                    problems.append(
+                        f"{rel}:{lineno}: libm {m.group(1)}() outside "
+                        f"{LIBM_ALLOWED_FILE} (audio path is fixed-point)")
+    return problems
+
+
+def portable_c_sources():
+    return [os.path.join(d, n)
+            for d in ("app", "dsp")
+            for n in sorted(os.listdir(os.path.join(ROOT, d)))
+            if n.endswith(".c")]
+
+
+def check_stack_budget():
+    problems = []
+    sources = portable_c_sources()
+    cc = os.environ.get("CC", "cc")
+    with tempfile.TemporaryDirectory(prefix="flip-stack-") as tmp:
+        for rel in sources:
+            obj = os.path.join(
+                tmp, os.path.basename(rel)[:-2] + ".o")
+            # -O0 on purpose: the optimizer can delete a dead VLA at -O2
+            # and hide unbounded stack; -O0 reports it as "dynamic".
+            cmd = [cc, "-std=c11", "-O0", "-DFLIP_HOST_SIM",
+                   "-D_POSIX_C_SOURCE=199309L",
+                   "-Iinclude", "-Iapp", "-Idsp",
+                   "-fstack-usage", "-c", rel, "-o", obj]
+            proc = subprocess.run(cmd, cwd=ROOT, capture_output=True,
+                                  text=True)
+            if proc.returncode != 0:
+                problems.append(
+                    f"{rel}: stack-usage compile failed:\n{proc.stderr}")
+                continue
+            su_path = obj[:-2] + ".su"
+            if not os.path.exists(su_path):
+                problems.append(f"{rel}: no .su file produced")
+                continue
+            with open(su_path, encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) < 3:
+                        continue
+                    where, size_s, kind = parts[0], parts[1], parts[2]
+                    try:
+                        size = int(size_s)
+                    except ValueError:
+                        problems.append(f"{where}: unparsable stack {line!r}")
+                        continue
+                    if kind == "dynamic":
+                        problems.append(
+                            f"{where}: unbounded dynamic stack "
+                            f"(VLA/alloca) not allowed")
+                    elif size > STACK_BUDGET_BYTES:
+                        problems.append(
+                            f"{where}: stack {size} B exceeds budget "
+                            f"{STACK_BUDGET_BYTES} B")
+    return problems
+
+
+def check_size_budget():
+    """Sum text/data/BSS of portable objects compiled at -O2.
+
+    Returns (problems, totals) where totals is a (text, data, bss)
+    tuple, or None when the sizes could not be measured (that is a
+    gate failure, never a silent skip)."""
+    problems = []
+    cc = os.environ.get("CC", "cc")
+    with tempfile.TemporaryDirectory(prefix="flip-size-") as tmp:
+        objects = []
+        for rel in portable_c_sources():
+            obj = os.path.join(
+                tmp, os.path.basename(rel)[:-2] + ".o")
+            cmd = [cc, "-std=c11", "-O2", "-DFLIP_HOST_SIM",
+                   "-D_POSIX_C_SOURCE=199309L",
+                   "-Iinclude", "-Iapp", "-Idsp",
+                   "-c", rel, "-o", obj]
+            proc = subprocess.run(cmd, cwd=ROOT, capture_output=True,
+                                  text=True)
+            if proc.returncode != 0:
+                problems.append(
+                    f"{rel}: size-budget compile failed:\n{proc.stderr}")
+            else:
+                objects.append(obj)
+        if problems:
+            return problems, None
+        try:
+            proc = subprocess.run(["size"] + objects, cwd=ROOT,
+                                  capture_output=True, text=True)
+        except OSError as exc:
+            return [f"size budget unverifiable: cannot run `size` "
+                    f"({exc}); install binutils"], None
+        if proc.returncode != 0:
+            return [f"size budget unverifiable: `size` failed:\n"
+                    f"{proc.stderr}"], None
+        totals = [0, 0, 0]
+        measured = 0
+        for line in proc.stdout.splitlines()[1:]:  # skip header
+            fields = line.split()
+            if len(fields) < 4:
+                continue
+            try:
+                for i in range(3):
+                    totals[i] += int(fields[i])
+            except ValueError:
+                return [f"size budget unverifiable: unparsable "
+                        f"`size` line {line!r}"], None
+            measured += 1
+        if measured != len(objects):
+            return [f"size budget unverifiable: `size` reported "
+                    f"{measured} of {len(objects)} objects"], None
+    budgets = (("text", TEXT_BUDGET_BYTES),
+               ("data", DATA_BUDGET_BYTES),
+               ("BSS", BSS_BUDGET_BYTES))
+    for (name, budget), total in zip(budgets, totals):
+        if total > budget:
+            problems.append(
+                f"portable {name} {total} B exceeds budget {budget} B "
+                f"(document the new state and bump the budget in "
+                f"tools/check_base.py + docs/architecture.md together)")
+    return problems, tuple(totals)
+
+
+def check_reproducible_build():
+    """Compile portable sources twice from two different trees.
+
+    Debug info is on (-g) so embedded paths would show up; each tree
+    is prefix-mapped to "." exactly like the Makefile maps CURDIR.
+    Any byte difference, or a failed compile, fails the gate.
+    Returns (problems, object_count)."""
+    problems = []
+    cc = os.environ.get("CC", "cc")
+    env = dict(os.environ, SOURCE_DATE_EPOCH="0", ZERO_AR_DATE="1")
+    sources = portable_c_sources()
+    with tempfile.TemporaryDirectory(prefix="flip-repro-") as tmp:
+        hashes = []
+        for tag in ("a", "b"):
+            tree = os.path.join(tmp, tag)
+            for d in PORTABLE_DIRS:
+                shutil.copytree(os.path.join(ROOT, d),
+                                os.path.join(tree, d))
+            tree_hashes = {}
+            for rel in sources:
+                obj = os.path.join(tree, os.path.basename(rel)[:-2] + ".o")
+                cmd = [cc, "-std=c11", "-O2", "-g", "-Wdate-time",
+                       "-fno-ident", "-DFLIP_HOST_SIM",
+                       "-D_POSIX_C_SOURCE=199309L",
+                       "-ffile-prefix-map=" + tree + "=.",
+                       "-Iinclude", "-Iapp", "-Idsp",
+                       "-c", rel, "-o", obj]
+                proc = subprocess.run(cmd, cwd=tree, env=env,
+                                      capture_output=True, text=True)
+                if proc.returncode != 0:
+                    problems.append(
+                        f"{rel}: reproducible-build compile failed:\n"
+                        f"{proc.stderr}")
+                    continue
+                with open(obj, "rb") as fh:
+                    tree_hashes[rel] = hashlib.sha256(fh.read()).hexdigest()
+            hashes.append(tree_hashes)
+        if problems:
+            return problems, 0
+        for rel in sources:
+            if hashes[0].get(rel) != hashes[1].get(rel):
+                problems.append(
+                    f"{rel}: object differs between two builds from "
+                    f"different trees (non-reproducible: embedded path, "
+                    f"timestamp or unordered output)")
+    return problems, len(sources)
+
+
+
+def main():
+    size_problems, totals = check_size_budget()
+    repro_problems, repro_count = check_reproducible_build()
+    problems = (check_banned_calls() + check_stack_budget()
+                + size_problems + repro_problems)
+    if problems:
+        print("check_base: BASE INVARIANT VIOLATIONS")
+        for p in problems:
+            print("  " + p)
+        return 1
+    print(f"check_base: invariants ok "
+          f"(no heap/libm-in-audio-path, stack <= {STACK_BUDGET_BYTES} B, "
+          f"portable text/data/BSS {totals[0]}/{totals[1]}/{totals[2]} B "
+          f"within {TEXT_BUDGET_BYTES}/{DATA_BUDGET_BYTES}/"
+          f"{BSS_BUDGET_BYTES} B, {repro_count} objects reproducible)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,6 +11,10 @@
  */
 
 #include "flip_app.h"
+#include "flip_param.h"
+#include "flip_store.h"
+#include "flip_control.h"
+#include "flip_proto.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -323,6 +327,209 @@ int main(void)
         printf("long-run 60s rms=%.0f peak=%d dc=%.1f\n", rms, peak, dc);
         CHECK(rms > 200.0 && peak <= 32767 && fabs(dc) < 300.0,
               "long-run 60s stable");
+    }
+
+    /* ---- Parameter system + preset schema (base) ---- */
+    {
+        CHECK(flip_param_meta(0) != NULL &&
+              flip_param_meta(FLIP_PID_COUNT) == NULL,
+              "param metadata bounds");
+        bool ids_stable = true;
+        for (uint16_t id = 0; id < flip_param_count(); id++)
+            if (!flip_param_meta(id) || flip_param_meta(id)->id != id ||
+                !flip_param_meta(id)->name)
+                ids_stable = false;
+        CHECK(ids_stable, "param IDs stable and named");
+        flip_fx_params_t pp;
+        memset(&pp, 0, sizeof(pp));
+        CHECK(flip_param_set(&pp, FLIP_PID_DRIVE, 9999) == 0 && pp.drive == 100,
+              "param set clamps to metadata max");
+        CHECK(flip_param_set(&pp, FLIP_PID_DELAY_MS, 1) == 0 && pp.delay_ms == 30,
+              "param set clamps delay_ms min");
+        CHECK(flip_param_set(&pp, 9999, 1) == -1, "unknown param ID rejected");
+        const flip_param_meta_t *master = flip_param_meta(FLIP_PID_MASTER);
+        CHECK(flip_param_from_cc(master, 0) == 0 &&
+              flip_param_from_cc(master, 127) == 100 &&
+              flip_param_from_cc(master, 64) < 50,
+              "CC exp curve endpoints + shape");
+        /* Preset schema round-trip incl scenes. */
+        flip_preset_data_t preset, back;
+        memset(&preset, 0, sizeof(preset));
+        memcpy(preset.name, "TEST", sizeof("TEST"));
+        preset.fx = flip_app_current_preset()->fx;
+        preset.fx_b = preset.fx; preset.fx_b.drive = 77;
+        preset.scene_enabled[1] = 1;
+        preset.scenes[1] = preset.fx; preset.scenes[1].master = 33;
+        uint8_t buf[FLIP_PRESET_SERIAL_SIZE];
+        CHECK(flip_preset_serialize(&preset, buf, sizeof(buf)) ==
+              FLIP_PRESET_SERIAL_SIZE, "preset serialize size");
+        CHECK(flip_preset_deserialize(&back, buf, sizeof(buf)) == 0 &&
+              back.fx.drive == preset.fx.drive && back.fx_b.drive == 77 &&
+              back.scene_enabled[1] == 1 && back.scenes[1].master == 33 &&
+              strcmp(back.name, "TEST") == 0,
+              "preset schema round-trip with scenes");
+        buf[100] ^= 0xFF;
+        CHECK(flip_preset_deserialize(&back, buf, sizeof(buf)) == -1,
+              "corrupt preset rejected by CRC");
+        CHECK(flip_preset_serialize(&preset, buf, sizeof(buf)) > 0, "re-serialize");
+        buf[4] = 99; buf[5] = 0; /* future version */
+        uint32_t crc = flip_crc32(buf, FLIP_PRESET_SERIAL_SIZE - 4);
+        memcpy(buf + FLIP_PRESET_SERIAL_SIZE - 4, &crc, 4);
+        CHECK(flip_preset_deserialize(&back, buf, sizeof(buf)) == -2,
+              "future schema version rejected, not guessed");
+        CHECK(flip_preset_deserialize(&back, buf, 10) == -1,
+              "truncated preset rejected");
+        CHECK(flip_crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u,
+              "CRC32 known vector");
+    }
+
+    /* ---- Storage base: atomic NOR records + fault injection ---- */
+    {
+        static uint8_t flash[FLIP_FLASH_SIZE];
+        memset(flash, 0xFF, sizeof(flash));
+        flip_store_t store;
+        CHECK(flip_store_init(&store, flash, sizeof(flash), 0x80000) == 0,
+              "store init in user region");
+        CHECK(flip_store_init(&store, flash, sizeof(flash), 0xFFFF0) != 0,
+              "store init rejects out-of-range region");
+        uint8_t out[128];
+        CHECK(flip_store_read(&store, 3, out, sizeof(out)) == -1,
+              "empty record reads as none (factory fallback)");
+        CHECK(flip_store_write(&store, 3, (const uint8_t *)"hello", 5) == 0,
+              "store write v1");
+        CHECK(flip_store_read(&store, 3, out, sizeof(out)) == 5 &&
+              memcmp(out, "hello", 5) == 0, "store read v1");
+        CHECK(flip_store_write(&store, 3, (const uint8_t *)"world!", 6) == 0,
+              "store write v2 (other slot)");
+        CHECK(flip_store_read(&store, 3, out, sizeof(out)) == 6 &&
+              memcmp(out, "world!", 6) == 0, "newest record wins");
+        /* Power loss at every byte offset of a v3 write: read must give
+         * v2 or v3, never torn data. */
+        bool atomic = true;
+        for (uint32_t cut = 0; cut < 40; cut++) {
+            static uint8_t snap[FLIP_FLASH_SIZE];
+            memcpy(snap, flash, sizeof(snap));
+            flip_store_t s2;
+            flip_store_init(&s2, snap, sizeof(snap), 0x80000);
+            flip_store_inject_fault(&s2, cut);
+            flip_store_write(&s2, 3, (const uint8_t *)"v3-data", 7);
+            flip_store_inject_fault(&s2, UINT32_MAX);
+            int n = flip_store_read(&s2, 3, out, sizeof(out));
+            bool ok = (n == 6 && memcmp(out, "world!", 6) == 0) ||
+                      (n == 7 && memcmp(out, "v3-data", 7) == 0);
+            if (!ok) atomic = false;
+        }
+        CHECK(atomic, "power loss at any byte: old or new, never torn");
+        /* Corrupt newest slot: fall back to older valid slot. */
+        flash[0x80000 + 3 * 8192 + 4096 + 20] ^= 0x01; /* v2 payload area */
+        int n = flip_store_read(&store, 3, out, sizeof(out));
+        CHECK(n == 5 && memcmp(out, "hello", 5) == 0,
+              "corrupt newest falls back to older record");
+    }
+
+    /* ---- Control plane: debounce, long-press, queue bounds ---- */
+    {
+        flip_control_t ctl;
+        flip_control_init(&ctl);
+        flip_event_t ev;
+        /* Bounce: rapid toggles inside debounce window -> no event. */
+        for (uint32_t ms = 0; ms < 100; ms += 5)
+            flip_control_button(&ctl, 0, (ms / 5) % 2 == 0, ms);
+        flip_control_button(&ctl, 0, false, 200);
+        CHECK(!flip_control_poll(&ctl, &ev), "debounce swallows bounce");
+        /* Clean press + long press + release. */
+        flip_control_button(&ctl, 1, true, 1000);
+        flip_control_button(&ctl, 1, true, 1030);
+        CHECK(flip_control_poll(&ctl, &ev) && ev.type == FLIP_EV_PRESS,
+              "debounced press event");
+        flip_control_button(&ctl, 1, true, 1600);
+        CHECK(flip_control_poll(&ctl, &ev) && ev.type == FLIP_EV_LONG_PRESS,
+              "long-press event at 500ms");
+        flip_control_button(&ctl, 1, false, 1700);
+        flip_control_button(&ctl, 1, false, 1730);
+        CHECK(flip_control_poll(&ctl, &ev) && ev.type == FLIP_EV_RELEASE,
+              "release event");
+        /* Queue overflow drops, never blocks/corrupts. */
+        for (int i = 0; i < 100; i++)
+            flip_control_encoder(&ctl, 1, 2000 + (uint32_t)i);
+        CHECK(ctl.dropped > 0 && ctl.count == FLIP_CONTROL_QUEUE,
+              "event queue bounded with drop counter");
+        int drained = 0;
+        while (flip_control_poll(&ctl, &ev)) drained++;
+        CHECK(drained == FLIP_CONTROL_QUEUE, "queue drains exactly");
+        /* Expression calibration + MIDI bounds. */
+        ctl.expr_min = 500; ctl.expr_max = 3500;
+        for (int i = 0; i < 20; i++)
+            flip_control_expression(&ctl, 3500, 3000);
+        bool got_expr = false;
+        while (flip_control_poll(&ctl, &ev))
+            if (ev.type == FLIP_EV_EXPRESSION && ev.value > 950) got_expr = true;
+        CHECK(got_expr, "expression calibrates to permille");
+        flip_control_midi_cc(&ctl, 200, 200, 3100);
+        CHECK(!flip_control_poll(&ctl, &ev), "invalid MIDI CC rejected");
+    }
+
+    /* ---- Editor protocol: framing, resync, fuzz ---- */
+    {
+        flip_proto_parser_t parser;
+        flip_proto_init(&parser);
+        uint8_t frame[300];
+        uint8_t payload[4] = { 3, 0, 80, 0 };
+        int flen = flip_proto_encode(FLIP_CMD_SET_PARAM, payload, 4,
+                                     frame, sizeof(frame));
+        CHECK(flen > 0, "proto encode");
+        flip_proto_msg_t msg;
+        bool got = false;
+        /* Garbage prefix must resync. */
+        const uint8_t garbage[5] = { 0x00, 0xF0, 'X', 0x12, 0xF7 };
+        for (int i = 0; i < 5; i++) flip_proto_feed(&parser, garbage[i], &msg);
+        for (int i = 0; i < flen; i++)
+            if (flip_proto_feed(&parser, frame[i], &msg)) got = true;
+        CHECK(got && msg.cmd == FLIP_CMD_SET_PARAM && msg.len == 4 &&
+              memcmp(msg.payload, payload, 4) == 0,
+              "proto round-trip after garbage resync");
+        frame[8] ^= 0xFF; /* corrupt payload -> CRC fail */
+        got = false;
+        for (int i = 0; i < flen; i++)
+            if (flip_proto_feed(&parser, frame[i], &msg)) got = true;
+        CHECK(!got && parser.frames_bad > 0, "proto bad CRC dropped");
+        /* Fuzz: random bytes never crash, counters consistent. */
+        uint32_t rng = 42;
+        for (int i = 0; i < 200000; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            flip_proto_feed(&parser, (uint8_t)(rng >> 24), &msg);
+        }
+        CHECK(parser.frames_ok >= 1, "proto fuzz survives 200k random bytes");
+        CHECK(flip_proto_encode(1, payload, 300, frame, sizeof(frame)) == -1,
+              "proto oversize payload rejected");
+    }
+
+    /* ---- Signal-chain graph: reorder + output profiles ---- */
+    {
+        flip_app_load_preset(1);
+        flip_fx_params_t gp = flip_app_current_preset()->fx;
+        /* Invalid order -> default; valid reorder accepted. */
+        memset(gp.order, 0, sizeof(gp.order));
+        flip_fx_set_params(&flip_fx, &gp);
+        CHECK(flip_fx.params.order[0] == 0 && flip_fx.params.order[7] == 7,
+              "invalid slot order falls back to default");
+        uint8_t rev[8] = {5,4,3,2,1,0,6,7};
+        memcpy(gp.order, rev, 8);
+        gp.output_profile = 2;
+        flip_fx_set_params(&flip_fx, &gp);
+        CHECK(memcmp(flip_fx.params.order, rev, 8) == 0 &&
+              flip_fx.params.output_profile == 2,
+              "reordered slots + output profile accepted");
+        double rms, dc; int peak;
+        flip_fx_reset_tails(&flip_fx);
+        render_di(1.0, &rms, &peak, &dc);
+        /* render_di uses app chain (preset params), just bounds-check */
+        CHECK(peak <= 32767 && rms > 100, "graph render bounded");
+        gp.output_profile = 99;
+        flip_fx_set_params(&flip_fx, &gp);
+        CHECK(flip_fx.params.output_profile == 2,
+              "output profile clamped");
+        flip_app_load_preset(0);
     }
 
     /* UI render is non-blank. */

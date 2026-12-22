@@ -67,6 +67,11 @@ typedef struct {
     uint8_t  reverb_decay;   /* 0..100 */
     uint8_t  master;         /* master volume 0..100 */
     bool     dither;         /* TPDF dither on Q21 -> Q15 output */
+    uint8_t  output_profile; /* 0 headphones, 1 amp/cab, 2 mixer/PA */
+    /* Slot graph order: permutation of module IDs 0..7
+     * (GATE,COMP,DRIVE,TONE,EQ,CAB,MOD,DELAY/REVERB tails bus).
+     * Invalid permutation -> default order in set_params. */
+    uint8_t  order[8];
 } flip_fx_params_t;
 
 /* Opaque-ish chain state; allocate statically (delay/reverb buffers inside).

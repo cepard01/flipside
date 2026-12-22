@@ -33,6 +33,16 @@ without risk of bricking:
 
 The same `app/` and `dsp/` sources compile for both the emulator and the chip.
 
+## Base first
+
+FLIPSIDE is being built base-first (Pedro's order, 2026-12-22): an
+armored foundation before features. `make check` is the gate —
+`-Werror` build, unit/fuzz/long-run tests, ASan/UBSan, static
+analysis. See `docs/architecture.md` (invariants + feature gate),
+`docs/parity-map.md` (stock parity by design), `docs/flash-safety.md`
+and `docs/release-checklist.md`. Morph/tuner/looper land only through
+that gate.
+
 ## Build
 
 ### Host (emulator) — recommended for development

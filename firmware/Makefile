@@ -51,8 +51,12 @@ endif
 
 HOST_SRCS := \
 	$(APPDIR)/flip_app.c \
+	$(APPDIR)/flip_store.c \
+	$(APPDIR)/flip_control.c \
+	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
+	$(DSPDIR)/flip_param.c \
 	$(EMUDIR)/flip_emu.c
 
 HOST_OBJS := $(patsubst %.c,$(BUILDDIR)/host/%.o,$(HOST_SRCS))
@@ -79,14 +83,18 @@ PI32_LDFLAGS := -T app.ld -nostdlib -lc -lm -lcompiler_rt
 
 CROSS_SRCS := \
 	$(APPDIR)/flip_app.c \
+	$(APPDIR)/flip_store.c \
+	$(APPDIR)/flip_control.c \
+	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
-	$(DSPDIR)/flip_fx.c
+	$(DSPDIR)/flip_fx.c \
+	$(DSPDIR)/flip_param.c
 
 CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS))
 CROSS_ELF  := $(BUILDDIR)/flipside.elf
 CROSS_BIN  := $(BUILDDIR)/flipside.bin
 
-.PHONY: all emu cross clean run help test check test-sanitize coverage analyze
+.PHONY: all emu cross clean run help test check test-sanitize coverage analyze invariants
 
 all: emu
 
@@ -123,15 +131,29 @@ $(BUILDDIR)/cross/%.o: %.c
 
 # ---------- Offline test (no X11/ALSA needed) ----------
 TEST_BIN := $(BUILDDIR)/flip_test
-TEST_SRCS := $(APPDIR)/flip_app.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
+TEST_SRCS := $(APPDIR)/flip_app.c $(APPDIR)/flip_store.c \
+             $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
+             $(DSPDIR)/flip_param.c \
              tests/flip_test.c
 
 $(TEST_BIN): $(TEST_SRCS)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(HOST_CFLAGS) -o $@ $(TEST_SRCS) -lm
 
-test: $(TEST_BIN)
+# HAL contract test: real emulator HAL (headless, no main), checking
+# NOR/LCD/audio/init semantics portable code relies on. Needs X11
+# headers/libs like the emulator build; runs without a display.
+HAL_TEST_BIN := $(BUILDDIR)/flip_hal_test
+HAL_TEST_SRCS := $(EMUDIR)/flip_emu.c tests/flip_hal_test.c
+
+$(HAL_TEST_BIN): $(HAL_TEST_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(HAL_TEST_SRCS) \
+	    $(HOST_LDFLAGS)
+
+test: $(TEST_BIN) $(HAL_TEST_BIN)
 	./$(TEST_BIN)
+	./$(HAL_TEST_BIN)
 	python3 tools/test_make_fwsc.py
 
 # Sanitizers: ASan+UBSan host test (memory safety / UB gate).
@@ -141,8 +163,15 @@ $(SAN_BIN): $(TEST_SRCS)
 	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(TEST_SRCS) -lm
-test-sanitize: $(SAN_BIN)
+HAL_SAN_BIN := $(BUILDDIR)/flip_hal_test_san
+$(HAL_SAN_BIN): $(HAL_TEST_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(HAL_TEST_SRCS) $(HOST_LDFLAGS)
+test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN)
 	./$(SAN_BIN)
+	./$(HAL_SAN_BIN)
 
 # Coverage (gcov): builds instrumented test, prints line coverage.
 coverage: $(TEST_SRCS)
@@ -152,15 +181,39 @@ coverage: $(TEST_SRCS)
 	cd $(BUILDDIR)/cov && ./flip_test > /dev/null && \
 	    gcov -b flip_test-*.gcno 2>/dev/null | grep -A1 "File '" | head -40
 
-# Static analysis when tools exist; skipped cleanly otherwise.
+# Static analysis: cppcheck when installed (CI), plus GCC -fanalyzer
+# whenever the compiler supports it, so the gate never silently skips
+# analysis on a plain GCC host. clang-tidy is the fallback when
+# neither is available. Any analyzer finding fails the gate.
 analyze:
-	@if command -v cppcheck >/dev/null 2>&1; then \
+	@ran=0; \
+	if command -v cppcheck >/dev/null 2>&1; then \
 	    cppcheck --enable=warning,performance,portability --error-exitcode=1 \
 	        --suppress=missingIncludeSystem -I$(INCDIR) -I$(APPDIR) \
-	        $(APPDIR) $(DSPDIR) $(EMUDIR) tests; \
+	        $(APPDIR) $(DSPDIR) $(EMUDIR) tests || exit 1; \
+	    ran=1; \
+	fi; \
+	if echo 'int main(void){return 0;}' | \
+	    $(CC) -fanalyzer -x c - -c -o /dev/null >/dev/null 2>&1; then \
+	    echo "analyze: gcc -fanalyzer over portable + emu + tests"; \
+	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c; do \
+	        $(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -fanalyzer -Werror \
+	            -c $$f -o /dev/null || exit 1; \
+	    done; \
+	    ran=1; \
 	elif command -v clang-tidy >/dev/null 2>&1; then \
-	    clang-tidy $(APPDIR)/*.c $(DSPDIR)/*.c -- $(COMMON_CFLAGS); \
-	else echo "analyze: no cppcheck/clang-tidy installed, skipped"; fi
+	    clang-tidy $(APPDIR)/*.c $(DSPDIR)/*.c -- $(COMMON_CFLAGS) || exit 1; \
+	    ran=1; \
+	fi; \
+	if [ $$ran -eq 0 ]; then \
+	    echo "analyze: WARNING no cppcheck/clang-tidy/-fanalyzer, skipped"; \
+	fi
+
+# Mechanical base invariants: no heap/libm-in-audio-path in portable
+# code, per-function stack budget, no unbounded dynamic stack,
+# portable text/data/BSS size budgets, reproducible-build double-compile.
+invariants:
+	python3 tools/check_base.py
 
 # One-command base gate: warnings-as-errors build + tests + sanitizers.
 check:
@@ -168,6 +221,7 @@ check:
 	$(MAKE) WERROR=1 emu
 	$(MAKE) WERROR=1 test
 	$(MAKE) WERROR=1 test-sanitize
+	$(MAKE) invariants
 	$(MAKE) analyze
 	@echo "=== make check: BASE GATE PASSED ===" 
 

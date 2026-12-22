@@ -45,24 +45,35 @@ typedef void (*flip_audio_cb_t)(const int16_t *in_l, const int16_t *in_r,
  *  Initialization / shutdown
  * ======================================================================== */
 
-/* Initialize the whole HAL. Returns 0 on success, <0 on failure. */
+/* Initialize the whole HAL. Returns 0 on success, <0 on failure.
+ * Deterministic fresh state: flash erased, input defaults, no audio
+ * setup. Calling init again without deinit is a no-op success (it
+ * must not reset flash or reopen devices). Missing display/audio
+ * device in the emulator degrades to headless/silence, never fatal. */
 int flip_hal_init(void);
 
-/* Shut down the HAL. */
+/* Shut down the HAL. Idempotent; stops audio and clears its setup,
+ * so a later init starts from the deterministic defaults above. */
 void flip_hal_deinit(void);
 
-/* Main loop: returns when the firmware should power off. */
+/* Main loop: pump input/audio and run app iterations until power
+ * off (Esc/window close in the emulator, or the app asks to exit).
+ * Returns 0. Call after flip_hal_init + flip_app_init. */
 int flip_hal_run(void);
 
 /* ========================================================================
  *  Audio
  * ======================================================================== */
 
-/* Configure the audio callback and rate/block size. */
+/* Configure the audio callback. Only the native FLIP_SAMPLE_RATE /
+ * FLIP_BLOCK_SIZE are supported: anything else (or a NULL callback,
+ * or setup while running) returns <0, never silently ignored. */
 int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
                      uint32_t sample_rate, uint32_t block_size);
 
-/* Start / stop capture and playback. */
+/* Start capture/playback. <0 if not set up or already running; a
+ * missing device still starts (silence) in the emulator. Stop is
+ * idempotent and keeps the setup for a later start. */
 int flip_audio_start(void);
 void flip_audio_stop(void);
 
@@ -88,7 +99,8 @@ uint32_t flip_hal_read_buttons(void);
 /* Read encoder delta since last call (positive = clockwise). */
 int32_t flip_hal_read_encoder_delta(void);
 
-/* Read a generic potentiometer (0..4095, 12 bits). channel = 0..3. */
+/* Read a generic potentiometer (0..4095, 12 bits). channel = 0..3;
+ * an invalid channel reads 0. */
 uint32_t flip_hal_read_adc(uint32_t channel);
 
 /* ========================================================================
@@ -102,14 +114,17 @@ uint32_t flip_hal_read_adc(uint32_t channel);
 typedef uint16_t flip_color_t;
 
 /* Send a rectangle of pixels to the display. In the emulator it updates the
- * preview window; on hardware it writes via SPI1. */
+ * preview window; on hardware it writes via SPI1. Partially
+ * off-screen rects are clipped (source stride stays w); a rect
+ * fully off-screen or with NULL pixels returns <0; w or h = 0 is a
+ * successful no-op. */
 int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                        const flip_color_t *pixels);
 
 /* Clear the screen with a color. */
 int flip_lcd_clear(flip_color_t color);
 
-/* Set backlight (0..100). */
+/* Set backlight (0..100); >100 returns <0. */
 int flip_lcd_backlight(uint32_t pct);
 
 /* ========================================================================
@@ -120,23 +135,31 @@ int flip_lcd_backlight(uint32_t pct);
 #define FLIP_FLASH_SECTOR     4096u
 #define FLIP_FLASH_PAGE       256u
 
-/* Read from flash. Returns 0 on success. */
+/* Read from flash. Returns 0 on success, <0 on NULL buf (len > 0)
+ * or any range outside [0, FLIP_FLASH_SIZE] (overflow-safe: addr
+ * near UINT32_MAX is rejected, never wrapped). len = 0 is a
+ * successful no-op, NULL buf included, at any addr <= size. */
 int flip_flash_read(uint32_t addr, uint8_t *buf, uint32_t len);
 
-/* Write to flash (program page, no erase). Returns 0 on success. */
+/* Program flash (NOR 1->0 only, no erase). Same bounds rules as
+ * read. One call never crosses a FLIP_FLASH_PAGE boundary (real
+ * parts wrap/fault there): chunk writes at page boundaries. */
 int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len);
 
-/* Erase a 4 KiB sector. Returns 0 on success. */
+/* Erase one aligned 4 KiB sector to 0xFF. Unaligned or out-of-range
+ * addr returns <0. */
 int flip_flash_erase_sector(uint32_t addr);
 
 /* ========================================================================
  *  Time / watchdog
  * ======================================================================== */
 
-/* Return milliseconds (monotonic, wraps at 2^32 ms ~49 days). */
+/* Return milliseconds (monotonic, wraps at 2^32 ms ~49 days).
+ * 0 before the first flip_hal_init; never goes backwards across
+ * deinit/re-init. */
 uint32_t flip_hal_ms(void);
 
-/* Return microseconds (wraps at 2^32 us ~71 min). */
+/* Return microseconds (monotonic, wraps at 2^32 us ~71 min). */
 uint32_t flip_hal_us(void);
 
 /* Feed the watchdog. Call periodically from the main loop. */
