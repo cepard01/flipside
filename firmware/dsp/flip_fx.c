@@ -176,8 +176,6 @@ static void design_cab(flip_fx_chain_t *fx)
         fx->cab_taps[i] = q21_of(taps[i] / sum);
 }
 
-static uint8_t prev_tone[6];
-static bool prev_valid;
 void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
 {
     fx->params = *params;
@@ -191,24 +189,12 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     fx->delay_len = (ms * 44118u) / 1000u;
     if (fx->delay_len >= FLIP_FX_DELAY_SAMPLES)
         fx->delay_len = FLIP_FX_DELAY_SAMPLES - 1;
-    /* Morph re-applies params per block: only redesign biquads when a
-     * tone/EQ knob actually changed (double math is init-time only). */
-    if (params->bass != prev_tone[0] || params->mid != prev_tone[1] ||
-        params->treble != prev_tone[2] || params->eq_low != prev_tone[3] ||
-        params->eq_mid != prev_tone[4] || params->eq_high != prev_tone[5] ||
-        !prev_valid) {
-        design_filters(fx);
-        prev_tone[0]=params->bass; prev_tone[1]=params->mid;
-        prev_tone[2]=params->treble; prev_tone[3]=params->eq_low;
-        prev_tone[4]=params->eq_mid; prev_tone[5]=params->eq_high;
-        prev_valid = true;
-    }
+    design_filters(fx);
 }
 
 void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params)
 {
     memset(fx, 0, sizeof(*fx));
-    prev_valid = false;
     fx->rng = 0x12345678u;
     for (int c = 0; c < 2; c++) {
         fx->ch[c].gate_gain = FLIP_Q21_ONE;
