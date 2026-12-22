@@ -29,7 +29,7 @@ COMMON_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow \
                  -I$(INCDIR) -I$(APPDIR) -I$(DSPDIR)
 
 # ---------- Host (emulator) build ----------
-HOST_CFLAGS  := $(COMMON_CFLAGS) -O2 -g -DFLIP_HOST_SIM
+HOST_CFLAGS  := $(COMMON_CFLAGS) -O2 -g -DFLIP_HOST_SIM -D_POSIX_C_SOURCE=199309L
 HOST_LDFLAGS := -lX11 -lasound -lpthread -lm
 
 HOST_SRCS := \
@@ -74,7 +74,8 @@ all: emu
 emu: $(HOST_BIN)
 
 run: $(HOST_BIN)
-	@$(HOST_BIN)
+	@echo "=== Running emulator (ESC to quit) ==="
+	@./$(HOST_BIN)
 
 $(HOST_BIN): $(HOST_OBJS)
 	@$(MKDIR) $(dir $@)

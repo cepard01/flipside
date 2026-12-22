@@ -1,25 +1,20 @@
 /*
- * flip_emu.c — 1:1 hardware emulator (PC target)
+ * flip_emu.c — Minimal hardware emulator (PC target)
  * Open-source firmware for M-VAVE / Donner Pocket AMP
  *
- * Simulates:
- *   - SPI NOR flash 1 MiB (faithful NOR semantics: 1->0 only, sector erase)
- *   - SRAM / POOL memory map
- *   - ST7789 display 240x240 RGB565 (X11 window)
- *   - ALNK0 I2S audio (ALSA playback, 44118 Hz, 32-frame blocks)
- *   - GPIO buttons, encoder, ADC pots (keyboard mapping)
- *   - Watchdog, timers, millis/micros
+ * This is a deliberately SIMPLE emulator:
+ *   - Single thread, no audio (ALSA removed to avoid timing/SIGFPE issues)
+ *   - X11 window showing the LCD framebuffer (RGB565 -> X11 pixels)
+ *   - Keyboard input mapped to buttons/encoder
+ *   - Fake flash/SRAM/time for the HAL interface
  *
- * The SAME app sources (app/, dsp/, hal/interface) compile here with
- * FLIP_HOST_SIM defined. No hardware-specific registers are used.
+ * The SAME app sources (app/, dsp/) compile here and on the chip.
  *
  * License: GPL-3.0-only (see LICENSE)
  */
 
 #define FLIP_HOST_SIM 1
-#define _GNU_SOURCE
-#define _DEFAULT_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#define _POSIX_C_SOURCE 199309L
 
 #include "flip_hal.h"
 #include "flip_app.h"
@@ -30,26 +25,36 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdarg.h>
-#include <math.h>
 #include <unistd.h>
-#include <alloca.h>
-#include <signal.h>
-#include <pthread.h>
+
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 199309L
+#endif
+
+#include <time.h>
+
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
-#include <alsa/asoundlib.h>
 
 /* ========================================================================
- *  Emulated memory map
+ *  Emulated memory (tiny fake)
  * ======================================================================== */
 
 static uint8_t  emu_flash[FLIP_FLASH_SIZE];
 static uint8_t *emu_sram = NULL;
 static uint32_t emu_sram_size = 0x80000; /* 512 KiB */
 
-static uint32_t emu_tick_ms = 0;
-static uint32_t emu_tick_us = 0;
 static bool     emu_running = true;
+
+/* Monotonic clock base so flip_hal_ms() returns real elapsed time. */
+static uint64_t emu_start_ns = 0;
+
+static uint64_t emu_clock_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 /* ========================================================================
  *  Display (X11)
@@ -62,7 +67,6 @@ static XImage    *emu_ximg = NULL;
 static uint32_t   emu_xpix[FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT];
 static int        emu_scale = 3;
 
-/* Convert RGB565 to a 24-bit X11 pixel value */
 static inline unsigned long rgb565_to_xpixel(uint16_t c565)
 {
     int r = ((c565 >> 11) & 0x1F) * 255 / 31;
@@ -70,69 +74,6 @@ static inline unsigned long rgb565_to_xpixel(uint16_t c565)
     int b = ((c565 >>  0) & 0x1F) * 255 / 31;
     return (unsigned long)((r << 16) | (g << 8) | b);
 }
-
-/* ========================================================================
- *  Audio (ALSA)
- * ======================================================================== */
-
-static snd_pcm_t *emu_pcm = NULL;
-static int16_t    emu_audio_out_l[FLIP_BLOCK_SIZE];
-static int16_t    emu_audio_out_r[FLIP_BLOCK_SIZE];
-static pthread_mutex_t emu_audio_mutex = PTHREAD_MUTEX_INITIALIZER;
-static flip_audio_cb_t emu_audio_cb = NULL;
-static void           *emu_audio_user = NULL;
-static uint32_t        emu_sample_rate = FLIP_SAMPLE_RATE;
-static uint32_t        emu_block_size  = FLIP_BLOCK_SIZE;
-
-static void *emu_audio_thread(void *arg)
-{
-    (void)arg;
-
-    while (emu_running) {
-        pthread_mutex_lock(&emu_audio_mutex);
-
-        int16_t in_l[FLIP_BLOCK_SIZE];
-        int16_t in_r[FLIP_BLOCK_SIZE];
-        memset(in_l, 0, sizeof(in_l));
-        memset(in_r, 0, sizeof(in_r));
-
-        if (emu_audio_cb) {
-            emu_audio_cb(in_l, in_r,
-                         emu_audio_out_l, emu_audio_out_r,
-                         emu_block_size, emu_audio_user);
-        } else {
-            memset(emu_audio_out_l, 0, sizeof(emu_audio_out_l));
-            memset(emu_audio_out_r, 0, sizeof(emu_audio_out_r));
-        }
-
-        pthread_mutex_unlock(&emu_audio_mutex);
-
-        /* Interleave L/R */
-        int16_t interleaved[FLIP_BLOCK_SIZE * 2];
-        for (uint32_t i = 0; i < emu_block_size; i++) {
-            interleaved[i * 2 + 0] = emu_audio_out_l[i];
-            interleaved[i * 2 + 1] = emu_audio_out_r[i];
-        }
-
-        snd_pcm_sframes_t frames = snd_pcm_writei(emu_pcm, interleaved, emu_block_size);
-        if (frames < 0) {
-            frames = snd_pcm_recover(emu_pcm, frames, 0);
-            if (frames < 0) {
-                fprintf(stderr, "alsa write error: %s\n", snd_strerror((int)frames));
-                break;
-            }
-        }
-
-        /* Advance emulated time */
-        uint32_t block_us = (uint32_t)(((uint64_t)emu_block_size * 1000000ULL) /
-                                       emu_sample_rate);
-        emu_tick_us += block_us;
-        emu_tick_ms += block_us / 1000;
-    }
-    return NULL;
-}
-
-static pthread_t emu_audio_tid;
 
 /* ========================================================================
  *  Input state
@@ -174,43 +115,33 @@ int flip_hal_init(void)
                                   WhitePixel(emu_dpy, screen));
     XStoreName(emu_dpy, emu_win, "Flipside — Pocket AMP Emulator");
     XSelectInput(emu_dpy, emu_win,
-                 ExposureMask | KeyPressMask | KeyReleaseMask |
-                 ButtonPressMask | ButtonReleaseMask);
+                 ExposureMask | KeyPressMask | KeyReleaseMask);
 
     emu_gc = XCreateGC(emu_dpy, emu_win, 0, NULL);
 
-    /* XImage: 24-bit RGB, one pixel per LCD pixel */
     emu_ximg = XCreateImage(emu_dpy, CopyFromParent, 24, ZPixmap, 0,
                             (char *)emu_xpix,
                             FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT, 8, 0);
 
+    /* Padrão de confirmação: borda verde + centro cinza, para provar que o
+     * pipeline X11 -> tela funciona (não fica branco nem preto). */
+    for (uint16_t y = 0; y < FLIP_LCD_HEIGHT; y++) {
+        for (uint16_t x = 0; x < FLIP_LCD_WIDTH; x++) {
+            uint32_t c = 0x0841; /* cinza-azulado */
+            if (x < 6 || x > FLIP_LCD_WIDTH - 7 ||
+                y < 6 || y > FLIP_LCD_HEIGHT - 7)
+                c = 0x07E0; /* verde RGB565 */
+            emu_xpix[y * FLIP_LCD_WIDTH + x] = rgb565_to_xpixel(c);
+        }
+    }
+    XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
+              0, 0, 0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT);
+    XFlush(emu_dpy);
+
     XMapWindow(emu_dpy, emu_win);
     XFlush(emu_dpy);
 
-    /* Audio */
-    int err;
-    if ((err = snd_pcm_open(&emu_pcm, "default",
-                            SND_PCM_STREAM_PLAYBACK, 0)) < 0) {
-        fprintf(stderr, "emu: cannot open ALSA device: %s (running without audio)\n",
-                snd_strerror(err));
-        emu_pcm = NULL;
-    } else {
-        snd_pcm_hw_params_t *params;
-        snd_pcm_hw_params_alloca(&params);
-        snd_pcm_hw_params_any(emu_pcm, params);
-        snd_pcm_hw_params_set_access(emu_pcm, params, SND_PCM_ACCESS_RW_INTERLEAVED);
-        snd_pcm_hw_params_set_format(emu_pcm, params, SND_PCM_FORMAT_S16_LE);
-        snd_pcm_hw_params_set_rate(emu_pcm, params, emu_sample_rate, 0);
-        snd_pcm_hw_params_set_channels(emu_pcm, params, 2);
-        snd_pcm_hw_params_set_period_size_near(emu_pcm, params,
-                                               (snd_pcm_uframes_t *)&emu_block_size, 0);
-        snd_pcm_hw_params(emu_pcm, params);
-
-        if (pthread_create(&emu_audio_tid, NULL, emu_audio_thread, NULL) != 0) {
-            fprintf(stderr, "emu: cannot create audio thread\n");
-            emu_audio_tid = 0;
-        }
-    }
+    emu_start_ns = emu_clock_ns();
 
     flip_log("emu: initialized (flash %u MiB, sram %u KiB)\n",
              FLIP_FLASH_SIZE / (1024 * 1024), emu_sram_size / 1024);
@@ -220,13 +151,6 @@ int flip_hal_init(void)
 void flip_hal_deinit(void)
 {
     emu_running = false;
-    if (emu_audio_tid) {
-        pthread_cancel(emu_audio_tid);
-        pthread_join(emu_audio_tid, NULL);
-    }
-    if (emu_pcm) {
-        snd_pcm_close(emu_pcm);
-    }
     if (emu_dpy) {
         XCloseDisplay(emu_dpy);
     }
@@ -236,10 +160,8 @@ void flip_hal_deinit(void)
 int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
                      uint32_t sample_rate, uint32_t block_size)
 {
-    emu_audio_cb = cb;
-    emu_audio_user = user_data;
-    emu_sample_rate = sample_rate;
-    emu_block_size = block_size;
+    (void)cb; (void)user_data; (void)sample_rate; (void)block_size;
+    /* No audio in the minimal emulator. */
     return 0;
 }
 
@@ -336,12 +258,14 @@ int flip_flash_erase_sector(uint32_t addr)
 /* Time */
 uint32_t flip_hal_ms(void)
 {
-    return emu_tick_ms;
+    if (emu_start_ns == 0) return 0;
+    return (uint32_t)((emu_clock_ns() - emu_start_ns) / 1000000ULL);
 }
 
 uint32_t flip_hal_us(void)
 {
-    return emu_tick_us;
+    if (emu_start_ns == 0) return 0;
+    return (uint32_t)((emu_clock_ns() - emu_start_ns) / 1000ULL);
 }
 
 void flip_hal_wdt_feed(void)
@@ -444,7 +368,6 @@ int main(int argc, char **argv)
 
     flip_log("emu: running. Keys: h/home p/para -/+=vol arrows=encoder ESC=quit\n");
 
-    /* Main loop: run app iterations at ~60 Hz */
     uint32_t last_ms = flip_hal_ms();
     while (emu_running) {
         emu_pump_events();
@@ -455,7 +378,7 @@ int main(int argc, char **argv)
 
             flip_app_main_iter();
 
-            /* Render framebuffer to screen with scaling */
+            /* Push framebuffer to screen */
             if (emu_dpy && emu_ximg && emu_win) {
                 XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
                           0, 0, 0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT);
@@ -463,7 +386,8 @@ int main(int argc, char **argv)
             }
         }
 
-        usleep(1000);
+        struct timespec ts = {0, 1000000L}; /* 1 ms */
+        nanosleep(&ts, NULL);
     }
 
     flip_audio_stop();
