@@ -158,7 +158,7 @@ Emulator keys:
 - `p` / `P` — PARA button (next preset)
 - `-` / `=` — VOL- / VOL+ (master volume)
 - `↑` / `↓` — encoder (edit selected parameter)
-- `←` / `→` — LEFT / RIGHT buttons (select parameter)
+- `←` / `→` — LEFT / RIGHT buttons (select parameter; both together save the preset to the flash bank)
 - `Esc` — quit
 
 Headless / CI usage:
@@ -203,7 +203,10 @@ the tools in `tools/`.
 - [x] `.fwsc` packager with manifest/checksums + NOR install simulation
       (**not yet installable on real hardware**: SFC encryption is not
       implemented/verified — see `docs/flash-safety.md`, do not flash)
-- [ ] Preset storage in flash
+- [x] Preset storage in flash (128-slot journal bank wired into the
+      app: load on boot/navigation, explicit save, factory fallback;
+      emulator-verified, hardware region UNVERIFIED — see
+      `docs/architecture.md`)
 - [ ] Cross-build verified with the JieLi pi32v2 toolchain
 - [ ] On-hardware bring-up (BSP, LCD init, audio ISR)
 

@@ -13,7 +13,7 @@ bring-up to prove).
 
 | Stock capability | FLIPSIDE base status | Notes / budget |
 |---|---|---|
-| 80 presets (40 factory + 40 user), banks | interface | Preset schema v1 + versioning/migration rules; storage regions sized for 128 presets (see storage layout). Factory 4 today. |
+| 80 presets (40 factory + 40 user), banks | base-ready (4) | Preset schema v1 + 128-slot journal bank wired into the app (boot/navigation load, explicit LEFT+RIGHT save, factory fallback, power-loss atomic). 4 slots exposed today; bank region `[0x65000,0xA5000)` UNVERIFIED on hardware (loader must preserve it). |
 | 6 module slots (FX/AMP/CAB/MOD/DLY/REV), reorderable | interface | Slot graph base: reorderable module IDs, tails bus outside slots, crossfade points defined. Current chain is fixed-order; graph execution is the next base step. |
 | 20 amp models | base-ready (3) | Drive models clean/crunch/high-gain in Q21; model = parameter set, adding models is data + voicing, not architecture. |
 | 20 cab sims + user IR loading | interface | FIR cab today (48 taps). IR region in flash layout; IR length budget: 512 taps @44.1kHz max by CPU (measure on chip), stored int16. |
@@ -40,8 +40,9 @@ bring-up to prove).
   = ~79 KiB is the largest single buffer). Preset bank in RAM: schema
   v1 preset <= 256 B, 128 presets = 32 KiB if fully resident (or
   load-on-demand from flash).
-- Flash 1 MiB: head 16 KiB, app <= 0xA1000, user data region for
-  presets/IRs defined in storage layout, OTA staging 0xB8000.
+- Flash 1 MiB: head 16 KiB, app image <= 0x61000 (ends before the
+  preset bank at `[0x65000,0xA5000)`), OTA staging 0xB8000. No IR
+  region yet: the VM area is too small for the bank, let alone IRs.
 - Latency: ~1.45 ms block in/out + codec; graph crossfades <= 5 ms.
 
 ## Honest limits

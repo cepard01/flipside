@@ -141,6 +141,7 @@ $(CROSS_BIN): $(CROSS_ELF)
 	$(PI32_OC) -O binary -j .ram_text $< $@.ram_text
 	$(PI32_OC) -O binary -j .data $< $@.data
 	cat $@.text $@.ram_text $@.data > $@
+	@test $$(wc -c < $@) -le 397312 || { echo "cross bin overlaps preset bank region [0x65000,0xA5000)"; exit 1; }
 	rm -f $@.text $@.ram_text $@.data
 	@echo "=== cross binary built: $@ ==="
 
@@ -184,7 +185,8 @@ $(HAL_TEST_BIN): $(HAL_TEST_SRCS)
 # emulator flash backend, power loss at every programmed byte.
 STORE_HAL_BIN := $(BUILDDIR)/flip_store_hal_test
 STORE_HAL_SRCS := $(EMUDIR)/flip_emu.c $(APPDIR)/flip_store.c \
-                  $(APPDIR)/flip_store_hal.c $(DSPDIR)/flip_param.c \
+                  $(APPDIR)/flip_store_hal.c $(APPDIR)/flip_bank.c \
+                  $(DSPDIR)/flip_param.c \
                   tests/flip_store_hal_test.c
 $(STORE_HAL_BIN): $(STORE_HAL_SRCS)
 	@$(MKDIR) $(dir $@)
@@ -200,11 +202,21 @@ $(SCRIPT_BIN): $(SCRIPT_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(SCRIPT_SRCS) \
 	    $(HOST_LDFLAGS)
 
-test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN)
+# Preset bank wired into the app: save/navigation/reboot/corruption/
+# power-loss through the real emulator flash.
+BANK_APP_BIN := $(BUILDDIR)/flip_bank_app_test
+BANK_APP_SRCS := $(HOST_SRCS) tests/flip_bank_app_test.c
+$(BANK_APP_BIN): $(BANK_APP_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(BANK_APP_SRCS) \
+	    $(HOST_LDFLAGS)
+
+test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN)
 	./$(TEST_BIN)
 	./$(HAL_TEST_BIN)
 	./$(STORE_HAL_BIN)
 	./$(SCRIPT_BIN)
+	./$(BANK_APP_BIN)
 	python3 tools/test_make_fwsc.py
 
 # Sanitizers: ASan+UBSan host test (memory safety / UB gate).
@@ -232,11 +244,18 @@ $(SCRIPT_SAN_BIN): $(SCRIPT_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(SCRIPT_SRCS) $(HOST_LDFLAGS)
-test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN)
+BANK_APP_SAN_BIN := $(BUILDDIR)/flip_bank_app_test_san
+$(BANK_APP_SAN_BIN): $(BANK_APP_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(BANK_APP_SRCS) $(HOST_LDFLAGS)
+test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN)
 	./$(SAN_BIN)
 	./$(HAL_SAN_BIN)
 	./$(STORE_HAL_SAN_BIN)
 	./$(SCRIPT_SAN_BIN)
+	./$(BANK_APP_SAN_BIN)
 
 # Coverage (gcov): builds instrumented test, prints line coverage.
 coverage: $(TEST_SRCS)
@@ -261,7 +280,7 @@ analyze:
 	if echo 'int main(void){return 0;}' | \
 	    $(CC) -fanalyzer -x c - -c -o /dev/null >/dev/null 2>&1; then \
 	    echo "analyze: gcc -fanalyzer over portable + emu + tests"; \
-	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c; do \
+	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c tests/flip_bank_app_test.c; do \
 	        $(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -fanalyzer -Werror \
 	            -c $$f -o /dev/null || exit 1; \
 	    done; \

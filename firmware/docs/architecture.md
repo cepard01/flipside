@@ -40,8 +40,8 @@ never leak into `app/` or `dsp/`.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
   pi32v2 cross-build can measure the real thing): text <= 32 KiB
-  (measured 26,273 B), data <= 1,536 B (measured 932 B), BSS <= 320 KiB (real SRAM budget: docs/memory-map.md)
-  (measured 212,248 B = framebuffer + chain + misc). Headroom is small
+  (measured 32,434 B after preset-bank wiring), data <= 1,536 B (measured 964 B), BSS <= 320 KiB (real SRAM budget: docs/memory-map.md)
+  (measured 212,376 B = framebuffer + chain + bank state + misc). Headroom is small
   on purpose: exceeding a budget means documenting the new state here
   and bumping the budget in the same commit, never silent growth.
 - Stack: audio path uses small fixed arrays only (<= 32 frames). The
@@ -49,6 +49,27 @@ never leak into `app/` or `dsp/`.
 - Flash: 1 MiB NOR, app at 0x4000, OTA staging at 0xB8000, chip key
   0x980F. See `flash-safety.md`. Nothing writes real flash without two
   compared 1 MiB backups.
+
+## Preset storage
+
+The app is wired to the preset bank (`include/flip_bank.h`, 128-slot
+append-only journal, two-half GC, CRC + commit-last atomicity):
+boot and navigation load the stored record for the slot, falling
+back to the factory preset when the slot is empty/corrupt or the
+bank cannot open (both headers invalid and non-blank: nothing is
+erased, saves fail, factory presets play). Saving is explicit —
+LEFT+RIGHT chord or `flip_app_save_preset()` — and unsaved edits
+(UI "*") are discarded by navigating away. The bank region is the
+tail of the app area, `[0x65000, 0xA5000)` (2 x 32 sectors): the VM
+region is only 96 KiB with OTA staging inside it, and
+BTIF/OTP/USR/key_mac are protected. The load image must end before
+0x65000 (`app.ld` ASSERT + Makefile bin-size gate). UNVERIFIED on
+hardware: a loader rewriting the whole app area would erase
+presets, so packager/loader preservation of this region is required
+before any real flash. Verified offline by
+`tests/flip_bank_app_test.c` (round-trip across a simulated reboot
+via the emulator flash-persistence hook, corruption fallback,
+sampled power-loss cuts during save).
 
 ## Numeric invariants
 
@@ -89,7 +110,9 @@ never leak into `app/` or `dsp/`.
   stop/deinit are idempotent. Callback: `in_l/in_r` may be NULL
   (silence), `nframes <= 32`.
 - Init is deterministic (erased flash, input defaults, no audio
-  setup); double init without deinit is a no-op, not a reset.
+  setup); double init without deinit is a no-op, not a reset. The
+  emulator-only `flip_emu_set_flash_persistent` hook keeps the flash
+  image across deinit/init to simulate a reboot (real NOR persists).
 - Enforced offline by `tests/flip_hal_test.c` against the real
   emulator HAL (headless, `FLIP_EMU_NO_MAIN`), in `make test` and
   the ASan/UBSan gate. Emulator-only test hooks live in

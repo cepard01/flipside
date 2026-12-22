@@ -8,8 +8,16 @@
  * Controls (emulator keys in parentheses):
  *   HOME (h) / PARA (p)   previous / next preset
  *   LEFT / RIGHT arrows   select parameter
+ *   LEFT+RIGHT chord      save current preset to the flash bank
  *   encoder (up/down)     edit selected parameter
  *   VOL- / VOL+ (- / +)   master volume
+ *
+ * Presets persist in the flash bank (flip_bank.h): boot/navigation
+ * loads the stored record, falling back to the factory preset when
+ * the slot is empty or corrupt. Edits are explicit-save only: an
+ * unsaved edit (UI shows "*") is discarded by navigating away.
+ * The chord uses existing buttons only; long-press save can replace
+ * it once the app consumes flip_control timestamped events.
  *
  * License: GPL-3.0-only (see LICENSE)
  */
@@ -17,6 +25,7 @@
 #include "flip_hal.h"
 #include "flip_dsp.h"
 #include "flip_fx.h"
+#include "flip_bank.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -69,6 +78,13 @@ int flip_app_main_iter(void);
 uint8_t flip_app_preset_count(void);
 const flip_preset_t *flip_app_current_preset(void);
 void flip_app_load_preset(uint8_t slot);
+/* Save current preset to its bank slot. 0 ok, <0 bank unavailable
+ * or write failed (old record stays readable; see flip_bank.h). */
+int flip_app_save_preset(void);
+/* True when the current preset has unsaved edits. */
+bool flip_app_preset_dirty(void);
+/* Open bank for tests/editor, NULL when unavailable (factory-only). */
+flip_bank_t *flip_app_bank(void);
 uint8_t flip_app_selected_param(void);
 const char *flip_app_param_name(uint8_t param);
 int flip_app_param_value(uint8_t param);

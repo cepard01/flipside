@@ -35,6 +35,18 @@ extern "C" {
     (1u + (FLIP_BANK_SLOTS * FLIP_BANK_RECORD_SIZE * 5u / 4u + \
            FLIP_STORE_SECTOR - 1u) / FLIP_STORE_SECTOR)
 
+/* App bank region (flash offsets): the tail of the app area,
+ * [0x65000, 0xA5000) = 2 halves x 32 sectors. The VM region
+ * [0xA5000, 0xBD000) is only 96 KiB (OTA staging inside it) and
+ * cannot hold a 128-slot journal; BTIF/OTP/USR/key_mac are
+ * protected and never touched. The firmware load image must end
+ * before 0x65000 (app.ld ASSERT + Makefile bin-size gate).
+ * UNVERIFIED on hardware: a stock-style loader rewriting the whole
+ * app area would erase presets, so the packager/loader must learn
+ * to preserve this region before any real flash (flash-safety.md). */
+#define FLIP_BANK_REGION_BASE 0x65000u
+#define FLIP_BANK_HALF_SECTORS FLIP_BANK_MIN_HALF_SECTORS
+
 typedef struct {
     flip_store_backend_t backend;
     uint32_t region_base;
@@ -67,6 +79,10 @@ int flip_bank_write(flip_bank_t *b, uint8_t slot,
 int flip_bank_read(flip_bank_t *b, uint8_t slot,
                    uint8_t *out, uint32_t out_cap);
 void flip_bank_inject_fault(flip_bank_t *b, uint32_t after_bytes);
+/* HAL flash backend (flip_flash_*), page-chunked programming,
+ * same backend flip_store_init_hal uses. */
+int flip_bank_init_hal(flip_bank_t *b, uint32_t region_base,
+                       uint32_t half_sectors);
 #ifdef __cplusplus
 }
 #endif

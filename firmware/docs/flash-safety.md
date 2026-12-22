@@ -74,6 +74,15 @@ No backup, no flash. "It's just one sector" is not an exception.
   `0x980F`, executed in place (XIP) from `0x02000120`. Maximum app area
   seen in the reference firmwares: Pendel `0xA0000`, Onyx `0x81CD9`
   (~531 KiB); both end before `0xA5000`.
+- **Preset bank `[0x65000,0xA5000)`** — FLIPSIDE carves the tail of
+  the app area for its 128-slot preset journal (the 96 KiB VM region
+  cannot hold it). UNVERIFIED on hardware: the firmware load image
+  must end before `0x65000` (linker/Makefile gates enforce this),
+  and any loader/packager that rewrites the whole app area would
+  erase presets — preservation of this region must be implemented
+  and verified before a real flash. A blank region is formatted by
+  the app; a non-blank region with invalid bank headers is left
+  untouched (factory presets, saves disabled).
 - **OTA staging at `0xB8000`** — `[0xB8000,0x0BD000)`, inside the VM region
   `[0xA5000,0x0BD000)`, with the update record (OTA_RES) at `0x0BCF00`.
   The OTA loader stages the new image here before applying it.

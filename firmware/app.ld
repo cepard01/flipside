@@ -113,3 +113,7 @@ ASSERT(LOADADDR(.ram_text) + SIZEOF(.ram_text) <= ORIGIN(xip) + LENGTH(xip),
 ASSERT(_etext <= ORIGIN(xip) + LENGTH(xip), ".text overflows XIP app area")
 ASSERT(LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(xip) + LENGTH(xip),
        ".data load image overflows XIP app area")
+/* Preset bank carve-out: flash [0x65000, 0xA5000), i.e. load-image
+ * offset 0x61000 (flip_bank.h). The image must never grow into it. */
+ASSERT(LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(xip) + 0x61000,
+       "load image overlaps preset bank region")

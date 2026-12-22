@@ -1,0 +1,194 @@
+/*
+ * flip_bank_app_test.c — Preset bank wired into the app, end to end:
+ * real app + emulator HAL flash. Empty bank loads factory presets,
+ * edit -> LEFT+RIGHT chord save -> navigation and simulated reboot
+ * (flash image survives deinit/init) load the stored values, unsaved
+ * edits are discarded, corrupt records fall back to factory, and a
+ * save interrupted by power loss at sampled byte cuts leaves the old
+ * or the new preset, never a torn one.
+ * License: GPL-3.0-only (see LICENSE)
+ */
+#include <stdio.h>
+#include <string.h>
+#include "flip_hal.h"
+#include "flip_app.h"
+#include "../emu/flip_emu.h"
+
+static int failures;
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { printf("  FAIL: %s\n", msg); failures++; } \
+    else printf("  ok: %s\n", msg); \
+} while (0)
+
+/* Fresh erased flash + app boot. */
+static void boot_fresh(void)
+{
+    flip_emu_set_headless(true);
+    flip_emu_set_flash_persistent(false);
+    flip_hal_deinit();
+    (void)flip_hal_init();
+    flip_app_init();
+}
+
+/* Simulated reboot: HAL down/up with the flash image kept, app boot. */
+static void reboot(void)
+{
+    flip_emu_set_flash_persistent(true);
+    flip_hal_deinit();
+    (void)flip_hal_init();
+    flip_app_init();
+}
+
+static void step(uint32_t buttons, int32_t encoder)
+{
+    flip_emu_inject_buttons(buttons);
+    flip_emu_inject_encoder(encoder);
+    (void)flip_app_main_iter();
+}
+static void tap(uint32_t button)
+{
+    step(button, 0);
+    step(0, 0);
+}
+
+typedef struct {
+    char name[FLIP_PRESET_NAME_LEN];
+    int values[FLIP_PARAM_COUNT];
+    uint32_t master;
+} snap_t;
+
+static snap_t snap_current(void)
+{
+    snap_t s;
+    memcpy(s.name, flip_app_current_preset()->name, sizeof(s.name));
+    for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++)
+        s.values[i] = flip_app_param_value(i);
+    s.master = flip_master_volume;
+    return s;
+}
+
+int main(void)
+{
+    printf("preset bank app wiring\n");
+
+    /* Empty bank: factory defaults on every slot. */
+    boot_fresh();
+    CHECK(flip_app_bank() != NULL, "bank opens on blank flash");
+    static const int factory_drive[FLIP_FACTORY_PRESET_COUNT] =
+        { 25, 55, 70, 80 };
+    bool factory_ok = true;
+    for (uint8_t slot = 0; slot < FLIP_FACTORY_PRESET_COUNT; slot++) {
+        flip_app_load_preset(slot);
+        if (flip_app_param_value(FLIP_PARAM_DRIVE) !=
+                factory_drive[slot] ||
+            flip_app_preset_dirty())
+            factory_ok = false;
+    }
+    CHECK(factory_ok, "empty bank loads factory defaults, clean");
+
+    /* Edit slot 0, save via the LEFT+RIGHT chord, navigate away and
+     * back: stored values load, not factory. */
+    flip_app_load_preset(0);
+    flip_app_edit_param(+20); /* DRIVE 25 -> 45 (selected at boot) */
+    CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
+    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* chord: save */
+    step(0, 0);
+    CHECK(!flip_app_preset_dirty(), "chord save clears dirty");
+    CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE,
+          "chord does not move parameter selection");
+    tap(FLIP_BTN_PARA);
+    CHECK(flip_preset_slot == 1 &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 55,
+          "navigation loads next slot (factory)");
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_preset_slot == 0 &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 45,
+          "navigation back loads stored values");
+
+    /* Unsaved edits are discarded by navigation (explicit save). */
+    flip_app_edit_param(+10); /* 45 -> 55, not saved */
+    tap(FLIP_BTN_PARA);
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 45 &&
+          !flip_app_preset_dirty(),
+          "unsaved edit discarded on navigation");
+
+    /* Edit several params, save via API, reboot: identical params. */
+    flip_app_edit_param(+5);                    /* DRIVE 50 */
+    tap(FLIP_BTN_RIGHT);                        /* BASS */
+    step(0, -15);                               /* BASS 55 -> 40 */
+    tap(FLIP_BTN_PLUS);                         /* master +5 */
+    CHECK(flip_app_save_preset() == 0, "explicit save succeeds");
+    snap_t before = snap_current();
+    reboot();
+    CHECK(flip_preset_slot == 0, "boot loads slot 0");
+    snap_t after = snap_current();
+    CHECK(memcmp(&before, &after, sizeof(before)) == 0,
+          "edit->save->reboot->load identical params");
+    CHECK(!flip_app_preset_dirty(), "clean after reboot load");
+
+    /* Corrupt the only record's payload (NOR AND a byte to 0x00):
+     * bank CRC rejects it, app falls back to factory. */
+    boot_fresh();
+    flip_app_edit_param(+20);
+    CHECK(flip_app_save_preset() == 0, "save before corruption");
+    uint8_t zero = 0x00;
+    uint32_t payload = FLIP_BANK_REGION_BASE + FLIP_STORE_SECTOR +
+                       16u /* record header */ + 8u /* name "CLEAN" */;
+    CHECK(flip_flash_write(payload, &zero, 1) == 0,
+          "corrupt payload byte in flash");
+    reboot();
+    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 25 &&
+          strcmp(flip_app_current_preset()->name, "CLEAN") == 0,
+          "corrupt CRC record falls back to factory");
+
+    /* Power loss during save at sampled byte cuts: old or new. */
+    static const uint32_t cuts[] = {
+        0, 1, 15, 16, 17, 64, 128, 256, 400, 512, 700, 783, 784,
+        785, 786, 1000
+    };
+    bool atomic = true;
+    for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
+        boot_fresh();
+        flip_app_edit_param(+5); /* DRIVE 30 = old */
+        if (flip_app_save_preset() != 0) { atomic = false; break; }
+        flip_app_edit_param(+60); /* DRIVE 90 = new */
+        flip_bank_inject_fault(flip_app_bank(), cuts[i]);
+        (void)flip_app_save_preset(); /* may die mid-write */
+        reboot();
+        int drive = flip_app_param_value(FLIP_PARAM_DRIVE);
+        if (drive != 30 && drive != 90) atomic = false;
+        if (flip_app_bank() == NULL) atomic = false;
+        /* Bank must still accept saves after the interrupted one. */
+        flip_app_edit_param(+1);
+        if (flip_app_save_preset() != 0) atomic = false;
+    }
+    CHECK(atomic, "power-loss cuts leave old or new, bank usable");
+
+    /* Both bank headers garbage (non-blank): bank stays closed,
+     * factory presets load, save fails cleanly, nothing erased. */
+    boot_fresh();
+    uint8_t garbage[16];
+    memset(garbage, 0x00, sizeof(garbage));
+    (void)flip_flash_write(FLIP_BANK_REGION_BASE, garbage,
+                           sizeof(garbage));
+    (void)flip_flash_write(FLIP_BANK_REGION_BASE +
+                           FLIP_BANK_HALF_SECTORS * FLIP_STORE_SECTOR,
+                           garbage, sizeof(garbage));
+    reboot();
+    CHECK(flip_app_bank() == NULL, "corrupt bank stays closed");
+    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 25,
+          "closed bank still loads factory");
+    flip_app_edit_param(+10);
+    CHECK(flip_app_save_preset() != 0 && flip_app_preset_dirty(),
+          "save with closed bank fails, edit kept dirty");
+    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* chord: no crash */
+    step(0, 0);
+    CHECK(flip_app_preset_dirty(), "chord with closed bank is safe");
+
+    flip_emu_set_flash_persistent(false);
+    flip_hal_deinit();
+    printf(failures ? "RESULT: %d FAILURES\n"
+                    : "RESULT: ALL BANK-APP TESTS PASS\n", failures);
+    return failures ? 1 : 0;
+}

@@ -23,6 +23,17 @@ FLIP_POOL flip_fx_chain_t flip_fx;
 static flip_preset_t presets[FLIP_FACTORY_PRESET_COUNT];
 static uint8_t selected_param = FLIP_PARAM_DRIVE;
 static uint32_t prev_buttons = 0;
+/* Preset bank state. Static (never stack): bank index ~1 KiB,
+ * serialized preset 768 B, schema data ~0.7 KiB. */
+static flip_bank_t bank;
+static bool bank_open = false;
+static bool preset_dirty = false;
+static bool save_chord_latched = false;
+static uint8_t serial_buf[FLIP_PRESET_SERIAL_SIZE];
+static flip_preset_data_t preset_data;
+_Static_assert(FLIP_BANK_REGION_BASE +
+               2u * FLIP_BANK_HALF_SECTORS * FLIP_STORE_SECTOR == 0xA5000u,
+               "bank region must end at the app-area boundary");
 
 /* ------------------------------------------------------------------ */
 /* Factory presets                                                    */
@@ -43,9 +54,11 @@ static flip_fx_params_t base_params(void)
     return p;
 }
 
-static void make_factory_presets(void)
+static void make_factory_preset(uint8_t slot)
 {
     flip_fx_params_t p;
+    switch (slot) {
+    case 0:
 
     p = base_params();
     p.drive_model = FLIP_DRIVE_CLEAN; p.drive = 25;
@@ -55,6 +68,8 @@ static void make_factory_presets(void)
     memcpy(presets[0].name, "CLEAN", sizeof("CLEAN"));
     presets[0].fx = p;
 
+        break;
+    case 1:
     p = base_params();
     p.drive_model = FLIP_DRIVE_CRUNCH; p.drive = 55;
     p.gate = 25; p.comp = 20;
@@ -63,6 +78,8 @@ static void make_factory_presets(void)
     memcpy(presets[1].name, "CRUNCH", sizeof("CRUNCH"));
     presets[1].fx = p;
 
+        break;
+    case 2:
     p = base_params();
     p.drive_model = FLIP_DRIVE_HIGH_GAIN; p.drive = 70;
     p.gate = 55; p.comp = 10;
@@ -72,6 +89,8 @@ static void make_factory_presets(void)
     memcpy(presets[2].name, "HIGH GAIN", sizeof("HIGH GAIN"));
     presets[2].fx = p;
 
+        break;
+    case 3:
     p = base_params();
     p.drive_model = FLIP_DRIVE_CRUNCH; p.drive = 80;
     p.gate = 35; p.comp = 35;
@@ -80,6 +99,16 @@ static void make_factory_presets(void)
     p.reverb_mix = 40; p.reverb_decay = 65;
     memcpy(presets[3].name, "LEAD", sizeof("LEAD"));
     presets[3].fx = p;
+        break;
+    default:
+        break;
+    }
+}
+
+static void make_factory_presets(void)
+{
+    for (uint8_t i = 0; i < FLIP_FACTORY_PRESET_COUNT; i++)
+        make_factory_preset(i);
 }
 
 uint8_t flip_app_preset_count(void) { return FLIP_FACTORY_PRESET_COUNT; }
@@ -89,25 +118,83 @@ const flip_preset_t *flip_app_current_preset(void)
     return &presets[flip_preset_slot];
 }
 
+/* Load one slot from the bank; empty/corrupt/unavailable bank
+ * falls back to the factory preset. Returns true if stored. */
+static bool load_slot(uint8_t slot)
+{
+    if (bank_open &&
+        flip_bank_read(&bank, slot, serial_buf,
+                       sizeof(serial_buf)) == FLIP_PRESET_SERIAL_SIZE &&
+        flip_preset_deserialize(&preset_data, serial_buf,
+                                sizeof(serial_buf)) == 0) {
+        memcpy(presets[slot].name, preset_data.name,
+               FLIP_PRESET_NAME_LEN);
+        presets[slot].name[FLIP_PRESET_NAME_LEN - 1] = '\0';
+        presets[slot].fx = preset_data.fx;
+        return true;
+    }
+    make_factory_preset(slot);
+    return false;
+}
+
 void flip_app_load_preset(uint8_t slot)
 {
     flip_preset_slot = (uint8_t)(slot % FLIP_FACTORY_PRESET_COUNT);
+    bool stored = load_slot(flip_preset_slot);
+    preset_dirty = false; /* unsaved edits are discarded on load */
     flip_fx_set_params(&flip_fx, &presets[flip_preset_slot].fx);
     flip_master_volume = (uint32_t)presets[flip_preset_slot].fx.master * 10u;
-    flip_log("flip_app: preset %u %s\n", flip_preset_slot + 1,
-             presets[flip_preset_slot].name);
+    flip_log("flip_app: preset %u %s (%s)\n", flip_preset_slot + 1,
+             presets[flip_preset_slot].name,
+             stored ? "bank" : "factory");
 }
+
+int flip_app_save_preset(void)
+{
+    if (!bank_open) return -1;
+    /* The app edits name+fx only; side B/scenes are not app state
+     * yet, so a save stores fx as B and disabled scenes. */
+    memset(&preset_data, 0, sizeof(preset_data));
+    memcpy(preset_data.name, presets[flip_preset_slot].name,
+           FLIP_PRESET_NAME_LEN);
+    preset_data.fx = presets[flip_preset_slot].fx;
+    preset_data.fx_b = preset_data.fx;
+    for (int i = 0; i < FLIP_SCENE_COUNT; i++)
+        preset_data.scenes[i] = preset_data.fx;
+    if (flip_preset_serialize(&preset_data, serial_buf,
+                              sizeof(serial_buf)) !=
+        FLIP_PRESET_SERIAL_SIZE)
+        return -1;
+    if (flip_bank_write(&bank, flip_preset_slot, serial_buf,
+                        sizeof(serial_buf)) != 0)
+        return -1; /* dirty stays set; old record still readable */
+    preset_dirty = false;
+    flip_log("flip_app: preset %u saved\n", flip_preset_slot + 1);
+    return 0;
+}
+
+bool flip_app_preset_dirty(void) { return preset_dirty; }
+
+flip_bank_t *flip_app_bank(void) { return bank_open ? &bank : NULL; }
 
 void flip_app_init(void)
 {
     make_factory_presets();
+    /* Blank region formats; corrupt region (both headers invalid,
+     * non-blank) stays closed: factory presets, saves fail, and
+     * nothing is erased without an explicit factory reset. */
+    bank_open = flip_bank_init_hal(&bank, FLIP_BANK_REGION_BASE,
+                                   FLIP_BANK_HALF_SECTORS) == 0;
+    if (!bank_open)
+        flip_log("flip_app: preset bank unavailable, factory only\n");
     flip_fx_init(&flip_fx, &presets[0].fx);
     flip_preset_slot = 0;
     selected_param = FLIP_PARAM_DRIVE;
     prev_buttons = 0;
-    flip_master_volume = (uint32_t)presets[0].fx.master * 10u;
-    flip_log("flip_app: initialized, %u presets, current %s\n",
-             FLIP_FACTORY_PRESET_COUNT, presets[0].name);
+    save_chord_latched = false;
+    flip_app_load_preset(0);
+    flip_log("flip_app: initialized, %u presets, bank %s\n",
+             FLIP_FACTORY_PRESET_COUNT, bank_open ? "open" : "closed");
 }
 
 /* ------------------------------------------------------------------ */
@@ -180,6 +267,7 @@ void flip_app_edit_param(int32_t delta)
         if (nv > 100) nv = 100;
         *v = (uint8_t)nv;
     }
+    preset_dirty = true;
     flip_fx_set_params(&flip_fx, p);
     flip_master_volume = (uint32_t)p->master * 10u;
 }
@@ -188,6 +276,7 @@ void flip_app_tap_tempo(uint32_t now_ms)
 {
     uint16_t ms = flip_fx_tap_tempo(&flip_fx, now_ms);
     presets[flip_preset_slot].fx.delay_ms = ms;
+    preset_dirty = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -206,12 +295,29 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
     if (pressed & FLIP_BTN_PARA) {
         flip_app_load_preset((uint8_t)(flip_preset_slot + 1));
     }
-    if (pressed & FLIP_BTN_LEFT) {
-        selected_param = (uint8_t)((selected_param + FLIP_PARAM_COUNT - 1) %
-                                   FLIP_PARAM_COUNT);
-    }
-    if (pressed & FLIP_BTN_RIGHT) {
-        selected_param = (uint8_t)((selected_param + 1) % FLIP_PARAM_COUNT);
+    /* LEFT+RIGHT chord saves (existing buttons only). Latched so
+     * holding the chord saves once; while both are held, parameter
+     * selection is suppressed. Pressing the second button after the
+     * first already moved the selection is harmless: no preset
+     * change, no edit loss (unlike a HOME+PARA chord would cause). */
+    bool save_chord = (buttons & (FLIP_BTN_LEFT | FLIP_BTN_RIGHT)) ==
+                      (FLIP_BTN_LEFT | FLIP_BTN_RIGHT);
+    if (save_chord) {
+        if (!save_chord_latched) {
+            save_chord_latched = true;
+            (void)flip_app_save_preset();
+        }
+    } else {
+        save_chord_latched = false;
+        if (pressed & FLIP_BTN_LEFT) {
+            selected_param = (uint8_t)(
+                (selected_param + FLIP_PARAM_COUNT - 1) %
+                FLIP_PARAM_COUNT);
+        }
+        if (pressed & FLIP_BTN_RIGHT) {
+            selected_param = (uint8_t)((selected_param + 1) %
+                                       FLIP_PARAM_COUNT);
+        }
     }
     if (pressed & FLIP_BTN_MINUS) {
         uint8_t saved = selected_param;
@@ -368,6 +474,9 @@ void flip_app_render_ui(void)
 
     /* Preset name, large. */
     fb_puts(8, 52, preset->name, fg, bg, 3);
+    if (preset_dirty) /* unsaved edits: "*" after the name */
+        fb_puts((uint16_t)(8 + strlen(preset->name) * 18), 52, "*",
+                orange, bg, 3);
 
     /* Effect on/off indicators. */
     static const struct { uint8_t bit; const char *label; } fx_ind[] = {
@@ -410,7 +519,7 @@ void flip_app_render_ui(void)
     flip_fx.peak_in = (flip_fx.peak_in * 7) / 8;
     flip_fx.peak_out = (flip_fx.peak_out * 7) / 8;
 
-    fb_puts(8, FB_H - 18, "H/P PRESET  ARROWS PARAM  ENC EDIT", fg, bg, 1);
+    fb_puts(8, FB_H - 18, "H/P PRESET  L+R SAVE  ENC EDIT", fg, bg, 1);
 
     flip_lcd_draw_rect(0, 0, FB_W, FB_H, fb);
 }

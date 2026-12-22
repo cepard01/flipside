@@ -61,6 +61,8 @@ static uint32_t emu_sram_size = 0x80000; /* 512 KiB */
 static bool     emu_running = true;
 static bool     emu_initialized = false;
 static bool     emu_headless = false;
+static bool     emu_flash_persistent = false;
+static bool     emu_flash_valid = false; /* image holds NOR state */
 /* Set by main()'s flags, read by the ALSA path; omit when neither is
  * compiled in (headless contract test without ALSA) so the build
  * stays warning-free in every configuration. */
@@ -126,7 +128,12 @@ int flip_hal_init(void)
      * display or leak. Deinit first for a deterministic fresh state. */
     if (emu_initialized) return 0;
 
-    memset(emu_flash, 0xFF, sizeof(emu_flash));
+    /* Default init erases flash (deterministic tests). With the
+     * persistence hook on, the image survives deinit/init like real
+     * NOR across a reboot; the first init still starts erased. */
+    if (!emu_flash_persistent || !emu_flash_valid)
+        memset(emu_flash, 0xFF, sizeof(emu_flash));
+    emu_flash_valid = true;
     memset(emu_xpix, 0, sizeof(emu_xpix));
     emu_buttons = 0;
     emu_encoder_delta = 0;
@@ -656,6 +663,11 @@ int flip_hal_run(void)
 void flip_emu_set_headless(bool headless)
 {
     emu_headless = headless;
+}
+
+void flip_emu_set_flash_persistent(bool persistent)
+{
+    emu_flash_persistent = persistent;
 }
 
 uint32_t flip_emu_lcd_pixel(uint16_t x, uint16_t y)

@@ -22,6 +22,11 @@ void flip_emu_set_headless(bool headless);
 /* Framebuffer probe: converted pixel at (x, y), 0 outside the panel. */
 uint32_t flip_emu_lcd_pixel(uint16_t x, uint16_t y);
 
+/* Keep the NOR flash image across flip_hal_deinit/init (simulated
+ * reboot) instead of the default deterministic erase on init.
+ * Turning it off makes the next init erase again. */
+void flip_emu_set_flash_persistent(bool persistent);
+
 /* Scripted input: set the button mask the HAL reports and queue an
  * encoder delta (accumulates until read), exactly as X11 keys do.
  * Lets headless tests drive the real app input path deterministically. */
