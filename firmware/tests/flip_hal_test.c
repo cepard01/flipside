@@ -334,6 +334,71 @@ int main(void)
     flip_hal_deinit();
     CHECK(flip_hal_run() < 0, "run after deinit rejected");
 
+    /* Front-panel mapping: pure geometry, headless. Window is the
+     * scaled LCD (720x720) plus the panel strip below it. */
+    {
+        const int W = 720, H = 720 + FLIP_EMU_PANEL_HEIGHT;
+        static const uint32_t want_btn[6] = {
+            FLIP_BTN_HOME, FLIP_BTN_PARA, FLIP_BTN_MINUS,
+            FLIP_BTN_PLUS, FLIP_BTN_LEFT, FLIP_BTN_RIGHT
+        };
+        bool regions_ok = true, centers_ok = true, labels_ok = true;
+        for (int i = 0; i < FLIP_EMU_PANEL_REGIONS; i++) {
+            flip_emu_panel_region_t r;
+            if (flip_emu_panel_region(i, W, H, &r) != 0) {
+                regions_ok = false;
+                continue;
+            }
+            if (!r.label || r.label[0] == '\0') labels_ok = false;
+            if (r.x < 0 || r.y < 720 || r.x + r.w > W ||
+                r.y + r.h > H || r.w <= 0 || r.h <= 0)
+                regions_ok = false;
+            if (i < 6 && (r.button != want_btn[i] || r.detents != 0))
+                regions_ok = false;
+            if (i == 6 && (r.button != 0 || r.detents != -1))
+                regions_ok = false;
+            if (i == 7 && (r.button != 0 || r.detents != 1))
+                regions_ok = false;
+            const flip_emu_panel_region_t *hit =
+                flip_emu_panel_hit(r.x + r.w / 2, r.y + r.h / 2, W, H);
+            if (!hit || hit->button != r.button ||
+                hit->detents != r.detents ||
+                strcmp(hit->label, r.label) != 0)
+                centers_ok = false;
+            /* Corners are inside; one pixel past the right edge is
+             * gap or the next region, never this one. */
+            if (!flip_emu_panel_hit(r.x, r.y, W, H) ||
+                !flip_emu_panel_hit(r.x + r.w - 1, r.y + r.h - 1, W, H))
+                centers_ok = false;
+        }
+        CHECK(regions_ok, "panel regions: 6 buttons + ENC-/ENC+ in strip");
+        CHECK(labels_ok, "panel regions all labeled");
+        CHECK(centers_ok, "panel hit at region centers/corners exact");
+        CHECK(flip_emu_panel_hit(W / 2, 360, W, H) == NULL,
+              "panel hit on LCD area is none");
+        CHECK(flip_emu_panel_hit(2, H - FLIP_EMU_PANEL_HEIGHT / 2,
+                                 W, H) == NULL,
+              "panel hit in gap between regions is none");
+        CHECK(flip_emu_panel_hit(-1, H - 10, W, H) == NULL &&
+              flip_emu_panel_hit(W, H - 10, W, H) == NULL &&
+              flip_emu_panel_hit(10, -1, W, H) == NULL &&
+              flip_emu_panel_hit(10, H, W, H) == NULL,
+              "panel hit outside window is none");
+        flip_emu_panel_region_t r;
+        CHECK(flip_emu_panel_region(-1, W, H, &r) < 0 &&
+              flip_emu_panel_region(FLIP_EMU_PANEL_REGIONS, W, H, &r) < 0 &&
+              flip_emu_panel_region(0, W, H, NULL) < 0 &&
+              flip_emu_panel_region(0, 0, H, &r) < 0 &&
+              flip_emu_panel_region(0, W, FLIP_EMU_PANEL_HEIGHT, &r) < 0,
+              "panel region rejects bad idx/size/NULL");
+        /* Geometry scales with the window, order preserved. */
+        const flip_emu_panel_region_t *small =
+            flip_emu_panel_hit(67, 360 + FLIP_EMU_PANEL_HEIGHT / 2,
+                               360, 360 + FLIP_EMU_PANEL_HEIGHT);
+        CHECK(small && small->button == FLIP_BTN_PARA,
+              "panel mapping scales with window size");
+    }
+
     if (failures) {
         printf("RESULT: %d HAL CONTRACT FAILURES\n", failures);
         return 1;

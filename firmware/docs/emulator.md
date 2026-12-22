@@ -41,6 +41,20 @@ The scripted-input suite mirrors the hold/tap frame schedules into
 the control plane to prove PRESS + one LONG_PRESS for a hold and
 no LONG_PRESS for a tap.
 
+## Front panel (X11)
+
+The window carries a labeled panel strip below the LCD: HOME,
+PARA, VOL-, VOL+, LEFT, RIGHT, ENC-, ENC+. Clicking a button holds
+it until mouse release (wherever the pointer ends up); clicking an
+encoder zone steps one detent. Held buttons invert. Keyboard input
+(h/p/-/=, arrows, ESC) works as before and shares the same state.
+The geometry is a pure function (`flip_emu_panel_region/hit` in
+`emu/flip_emu.h`, no X11 dependency): the headless contract suite
+pins region order, labels, centers/corners, gaps, LCD-area and
+out-of-window misses, and scaling with window size. The X11 drawing
+itself is UNVERIFIED without a display in CI; headless mode is
+unaffected.
+
 ## Determinism hooks (tests)
 
 `emu/flip_emu.h`: scripted buttons/encoder (saturating, masked),

@@ -53,6 +53,31 @@ int flip_emu_gesture_tap(uint32_t button);
 int flip_emu_gesture_hold(uint32_t button, uint32_t duration_ms);
 int flip_emu_gesture_encoder(int32_t detents);
 
+/* Front panel (X11 window strip below the LCD): labeled clickable
+ * regions for the six buttons plus encoder -/+ zones. The mapping
+ * is pure integer geometry with no X11 dependency, so headless
+ * tests pin it exactly; the X11 loop only draws what these
+ * functions describe and feeds hits into the same button/encoder
+ * state the keyboard and injection hooks use. Coordinates are
+ * window pixels; the panel occupies the bottom
+ * FLIP_EMU_PANEL_HEIGHT rows. Hits on the LCD area, in the gaps
+ * between regions, or outside the window return NULL. */
+#define FLIP_EMU_PANEL_HEIGHT 96
+#define FLIP_EMU_PANEL_REGIONS 8
+typedef struct {
+    const char *label;  /* "HOME", "PARA", ..., "ENC-", "ENC+" */
+    uint32_t button;    /* FLIP_BTN_* bit, 0 for encoder zones */
+    int32_t detents;    /* encoder step on click, 0 for buttons */
+    int x, y, w, h;     /* window-pixel rectangle for this window */
+} flip_emu_panel_region_t;
+/* Region idx (0..FLIP_EMU_PANEL_REGIONS-1) for a win_w x win_h
+ * window. Returns 0 and fills *out, or -1 on bad idx/size/NULL. */
+int flip_emu_panel_region(int idx, int win_w, int win_h,
+                          flip_emu_panel_region_t *out);
+/* Region containing window point (x, y), or NULL. */
+const flip_emu_panel_region_t *flip_emu_panel_hit(int x, int y,
+                                                  int win_w, int win_h);
+
 /* FNV-1a hash of the whole framebuffer: frame identity for
  * determinism assertions without dumping pixels. */
 uint32_t flip_emu_frame_hash(void);

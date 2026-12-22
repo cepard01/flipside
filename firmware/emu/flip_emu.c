@@ -115,6 +115,7 @@ static inline unsigned long rgb565_to_xpixel(uint16_t c565)
 #define EMU_BTN_KNOWN (FLIP_BTN_HOME | FLIP_BTN_PARA | FLIP_BTN_MINUS | \
                        FLIP_BTN_PLUS | FLIP_BTN_LEFT | FLIP_BTN_RIGHT)
 static uint32_t emu_buttons = 0;
+static uint32_t emu_mouse_button = 0; /* panel button held by mouse */
 static int32_t  emu_encoder_delta = 0;
 
 /* Saturating accumulate: injected/X11 deltas must never overflow
@@ -156,6 +157,7 @@ int flip_hal_init(void)
     emu_flash_valid = true;
     memset(emu_xpix, 0, sizeof(emu_xpix));
     emu_buttons = 0;
+    emu_mouse_button = 0;
     emu_encoder_delta = 0;
     emu_volume_pct = 1000;
     for (int i = 0; i < 4; i++) emu_adc[i] = 2048;
@@ -194,14 +196,15 @@ int flip_hal_init(void)
     Window root = RootWindow(emu_dpy, screen);
 
     int win_w = FLIP_LCD_WIDTH * emu_scale;
-    int win_h = FLIP_LCD_HEIGHT * emu_scale;
+    int win_h = FLIP_LCD_HEIGHT * emu_scale + FLIP_EMU_PANEL_HEIGHT;
 
     emu_win = XCreateSimpleWindow(emu_dpy, root, 0, 0, win_w, win_h, 0,
                                   BlackPixel(emu_dpy, screen),
                                   WhitePixel(emu_dpy, screen));
     XStoreName(emu_dpy, emu_win, "Flipside — Pocket AMP Emulator");
     XSelectInput(emu_dpy, emu_win,
-                 ExposureMask | KeyPressMask | KeyReleaseMask);
+                 ExposureMask | KeyPressMask | KeyReleaseMask |
+                 ButtonPressMask | ButtonReleaseMask);
 
     emu_gc = XCreateGC(emu_dpy, emu_win, 0, NULL);
     if (!emu_gc) {
@@ -651,8 +654,50 @@ static void emu_handle_key(KeySym keysym, bool pressed)
     }
 }
 
+/* Draw the labeled front panel below the LCD from the same pure
+ * geometry the hit test uses; held buttons invert. */
+static void emu_draw_panel(void)
+{
+    if (!emu_dpy || !emu_win || !emu_gc) return;
+    int win_w = FLIP_LCD_WIDTH * emu_scale;
+    int win_h = FLIP_LCD_HEIGHT * emu_scale + FLIP_EMU_PANEL_HEIGHT;
+    int screen = DefaultScreen(emu_dpy);
+    XSetForeground(emu_dpy, emu_gc, BlackPixel(emu_dpy, screen));
+    XFillRectangle(emu_dpy, emu_win, emu_gc, 0,
+                   FLIP_LCD_HEIGHT * emu_scale,
+                   (unsigned)win_w, FLIP_EMU_PANEL_HEIGHT);
+    for (int i = 0; i < FLIP_EMU_PANEL_REGIONS; i++) {
+        flip_emu_panel_region_t r;
+        if (flip_emu_panel_region(i, win_w, win_h, &r) != 0) continue;
+        bool held = r.button != 0 && (emu_buttons & r.button) != 0;
+        XSetForeground(emu_dpy, emu_gc,
+                       held ? WhitePixel(emu_dpy, screen)
+                            : BlackPixel(emu_dpy, screen));
+        XFillRectangle(emu_dpy, emu_win, emu_gc, r.x, r.y,
+                       (unsigned)r.w, (unsigned)r.h);
+        XSetForeground(emu_dpy, emu_gc,
+                       held ? BlackPixel(emu_dpy, screen)
+                            : WhitePixel(emu_dpy, screen));
+        XDrawRectangle(emu_dpy, emu_win, emu_gc, r.x, r.y,
+                       (unsigned)(r.w - 1), (unsigned)(r.h - 1));
+        static int char_w = 0; /* default font, queried once */
+        if (char_w == 0) {
+            XFontStruct *fs =
+                XQueryFont(emu_dpy, XGContextFromGC(emu_gc));
+            char_w = fs ? XTextWidth(fs, "M", 1) : 6;
+            if (fs) XFreeFontInfo(NULL, fs, 1);
+        }
+        int tw = char_w * (int)strlen(r.label);
+        XDrawString(emu_dpy, emu_win, emu_gc,
+                    r.x + (r.w - tw) / 2, r.y + r.h / 2 + 4,
+                    r.label, (int)strlen(r.label));
+    }
+}
+
 static void emu_pump_events(void)
 {
+    int win_w = FLIP_LCD_WIDTH * emu_scale;
+    int win_h = FLIP_LCD_HEIGHT * emu_scale + FLIP_EMU_PANEL_HEIGHT;
     while (XPending(emu_dpy)) {
         XEvent ev;
         XNextEvent(emu_dpy, &ev);
@@ -662,6 +707,24 @@ static void emu_pump_events(void)
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
                 emu_handle_key(ks, ev.type == KeyPress);
             } break;
+            case ButtonPress: {
+                const flip_emu_panel_region_t *r =
+                    flip_emu_panel_hit(ev.xbutton.x, ev.xbutton.y,
+                                       win_w, win_h);
+                if (r && r->button != 0) {
+                    emu_mouse_button = r->button;
+                    emu_buttons |= r->button;
+                } else if (r) {
+                    emu_encoder_add(r->detents); /* click = 1 detent */
+                }
+            } break;
+            case ButtonRelease:
+                /* Release clears the mouse-held button wherever the
+                 * pointer ended up; a stuck panel button is worse
+                 * than releasing a keyboard-held one. */
+                emu_buttons &= ~emu_mouse_button;
+                emu_mouse_button = 0;
+                break;
             case ClientMessage:
                 emu_running = false;
                 break;
@@ -724,6 +787,7 @@ int flip_hal_run(void)
             if (emu_dpy && emu_ximg && emu_win) {
                 XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
                           0, 0, 0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT);
+                emu_draw_panel();
                 XFlush(emu_dpy);
             }
         }
@@ -841,6 +905,52 @@ int flip_emu_gesture_encoder(int32_t detents)
             rc = -1;
     }
     return rc;
+}
+
+/* Front-panel geometry (see flip_emu.h): eight equal cells across
+ * the strip below the LCD, inset so gaps between regions are dead
+ * zones. Pure function of window size; no X11 types involved. */
+static const struct { const char *label; uint32_t button; int32_t detents; }
+emu_panel_controls[FLIP_EMU_PANEL_REGIONS] = {
+    { "HOME", FLIP_BTN_HOME, 0 },  { "PARA", FLIP_BTN_PARA, 0 },
+    { "VOL-", FLIP_BTN_MINUS, 0 }, { "VOL+", FLIP_BTN_PLUS, 0 },
+    { "LEFT", FLIP_BTN_LEFT, 0 },  { "RIGHT", FLIP_BTN_RIGHT, 0 },
+    { "ENC-", 0, -1 },             { "ENC+", 0, 1 },
+};
+
+int flip_emu_panel_region(int idx, int win_w, int win_h,
+                          flip_emu_panel_region_t *out)
+{
+    if (!out || idx < 0 || idx >= FLIP_EMU_PANEL_REGIONS ||
+        win_w < FLIP_EMU_PANEL_REGIONS * 16 ||
+        win_h <= FLIP_EMU_PANEL_HEIGHT)
+        return -1;
+    int cell = win_w / FLIP_EMU_PANEL_REGIONS;
+    out->label = emu_panel_controls[idx].label;
+    out->button = emu_panel_controls[idx].button;
+    out->detents = emu_panel_controls[idx].detents;
+    out->x = idx * cell + 6;
+    out->y = win_h - FLIP_EMU_PANEL_HEIGHT + 12;
+    out->w = cell - 12;
+    out->h = FLIP_EMU_PANEL_HEIGHT - 24;
+    return 0;
+}
+
+const flip_emu_panel_region_t *flip_emu_panel_hit(int x, int y,
+                                                  int win_w, int win_h)
+{
+    /* Single-threaded emulator: one scratch region, valid until
+     * the next hit/region call. Callers copy what they keep. */
+    static flip_emu_panel_region_t hit;
+    if (x < 0 || y < 0 || x >= win_w || y >= win_h) return NULL;
+    for (int i = 0; i < FLIP_EMU_PANEL_REGIONS; i++) {
+        if (flip_emu_panel_region(i, win_w, win_h, &hit) != 0)
+            return NULL;
+        if (x >= hit.x && x < hit.x + hit.w &&
+            y >= hit.y && y < hit.y + hit.h)
+            return &hit;
+    }
+    return NULL; /* LCD area or gap between regions */
 }
 
 /* Pump exactly n silent/headless blocks (test hook): the same code
