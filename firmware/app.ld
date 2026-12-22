@@ -46,8 +46,10 @@ SECTIONS
         _etext = .;
     } > xip
 
-    /* Code copied to SRAM at boot (flash-busy safe). Empty today;
-     * flip_cstart copies it when it gains occupants. */
+    /* Code copied to SRAM at boot (flash-busy safe): the SPI NOR
+     * driver (fl_*_ram), which runs with XIP off. flip_cstart
+     * copies it before flip_hal_init; tools/check_ramtext.py
+     * verifies placement + no branches back into XIP. */
     .ram_text : {
         _rt_start = .;
         KEEP(*(.ram_text*))
@@ -105,6 +107,9 @@ SECTIONS
 ASSERT(_ebss <= ORIGIN(ram) + LENGTH(ram), ".bss overflows RAM region")
 ASSERT(_epool <= ORIGIN(pool) + LENGTH(pool), ".pool overflows POOL region")
 ASSERT(_epool <= _guard0, ".pool reaches stack guard band")
+ASSERT(_rt_end <= ORIGIN(ramtext) + LENGTH(ramtext), ".ram_text overflows RAMTEXT region")
+ASSERT(LOADADDR(.ram_text) + SIZEOF(.ram_text) <= ORIGIN(xip) + LENGTH(xip),
+       ".ram_text load image overflows XIP app area")
 ASSERT(_etext <= ORIGIN(xip) + LENGTH(xip), ".text overflows XIP app area")
 ASSERT(LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(xip) + LENGTH(xip),
        ".data load image overflows XIP app area")

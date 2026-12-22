@@ -16,7 +16,16 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   at +0/+4/+8/+0xC/+0x10/+0x14 per pendel-bsp fm1_gpio.h; the
   earlier 0x20-stride map addressed wrong registers), ALNK0 audio double-buffer + IRQ 11 ISR,
   SFC/SPI0 NOR flash (JEDEC, erase/program/read, XIP off/on),
-  `flip_flash_*` wrappers with bounds + 256 B NOR page rule.
+  `flip_flash_*` wrappers with bounds + 256 B NOR page rule. The
+  driver entry points (`fl_jedec/erase4k/prog/read_ram`, 2,412 B)
+  execute from `.ram_text` in SRAM (copied by flip_cstart), called
+  from XIP through FL_FAR pointers (23-bit direct-call range);
+  helpers are always_inline, program data is staged to RAM first
+  (source may be .rodata), read destinations in the XIP window are
+  rejected, IRQs stay off for the whole operation (erase can block
+  audio up to its 500 ms timeout). `tools/check_ramtext.py` gates
+  every cross build: entry points inside .ram_text, no XIP
+  references in its disassembly. UNVERIFIED on hardware.
 - P33 mailbox + watchdog arm/feed/stop (PA-MOD `fm1_sys.h`).
 - SARADC (PA-MOD `fm1_adc.h`): CON 0x13100 / RES 0x13104 — note
   0x13E00 is the P33 mailbox, not the ADC. Volume PA10 ch2,
@@ -46,9 +55,6 @@ register protocols marked PA-MOD are adapted from pendel-bsp
 
 ## Not implemented / blocked
 
-- **RAM-text flash driver**: `.ram_text` region exists and crt0
-  copies it, but flash program/erase still runs from XIP; moving
-  the SFC driver into RAMTEXT is pending (flash-busy safety).
 - **Boot**: crt0 + real memory map landed (see `memory-map.md`:
   SRAM 512 KiB partitioned, framebuffer + DSP chain in the 368 KiB
   POOL, linker ASSERTs on every region), but nothing has booted on

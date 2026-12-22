@@ -30,7 +30,7 @@ stacks, NOINIT and the reserved boot area.
 | Region  | Origin       | Size    | Contents |
 |---------|--------------|---------|----------|
 | xip     | `0x02000120` | 640 KiB | `.text`/`.rodata`, load images |
-| ramtext | `0x01C00000` | 24 KiB  | `.ram_text` (flash-busy code; empty today) |
+| ramtext | `0x01C00000` | 24 KiB  | `.ram_text` (flash-busy code: SPI NOR driver, 2,412 B) |
 | (gap)   | `0x01C06000` | 8 KiB   | unused; debug STATUS at `0x01C07F00` |
 | ram     | `0x01C08000` | 72 KiB  | `.data`, `.bss` |
 | pool    | `0x01C1A000` | 368 KiB | `.pool` big zeroed buffers |

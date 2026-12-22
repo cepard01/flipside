@@ -325,26 +325,52 @@ static void lcd_init_sequence(void)
 
 /* ========================================================================
  *  Flash (SPI NOR) - adapted from fm1_flash.h (PA-MOD)
+ *
+ *  RAMTEXT RULE: fl_enter() turns XIP off (SFC_CON = 0), so from that
+ *  instruction until fl_exit() restores it, NOTHING may execute or be
+ *  read from flash: no XIP code, no .rodata, no libc. The four
+ *  fl_*_ram entry points therefore live in .ram_text (copied to SRAM
+ *  at 0x01C00000 by flip_cstart before any flash call), every helper
+ *  they use is always_inline into them, and they touch only registers,
+ *  immediates and RAM buffers. tools/check_ramtext.py enforces this
+ *  on the cross ELF: the fl_*_ram symbols must sit inside .ram_text
+ *  and their disassembly must not call/branch into the XIP window.
+ *  Callers (XIP wrappers below) stage program data into RAM first,
+ *  because a source buffer may itself live in XIP (.rodata).
+ *  IRQs are off for the whole operation, so audio ISRs (XIP) cannot
+ *  fire mid-erase; a 4 KiB erase can block audio for its duration
+ *  (bounded by the 500 ms wait-ready timeout). UNVERIFIED on
+ *  hardware; flashing remains blocked (docs/flash-safety.md).
  * ======================================================================== */
+
+#define FL_RAMTEXT __attribute__((section(".ram_text"), noinline, used))
+#define FL_INLINE  static inline __attribute__((always_inline))
+/* XIP (0x02xxxxxx) -> RAMTEXT (0x01C0xxxx) is beyond the 23-bit
+ * direct-call range (link fails: R_PI32V2_LONG_JUMP_23M2 truncated),
+ * so RAM code is called through a pointer the compiler cannot fold
+ * back into a direct call. PA-MOD: pendel-bsp fm1_flash.h FL_FAR
+ * (MPL-2.0). */
+static inline void *fl_far(void *p) { void *volatile q = p; return q; }
+#define FL_FAR(fn) ((__typeof__(&fn))fl_far((void *)&fn))
 
 #define FLASH_SECTOR_SIZE  4096u
 #define FLASH_PAGE_SIZE    256u
 
 typedef struct { uint32_t sfc_con, spi_con; } fl_saved_t;
 
-static inline void fl_csync(void) { FM1_CSYNC(); }
-static inline void fl_cache_idle(void) { while (!(CACHE_CON & 0x4000u)) ; }
+FL_INLINE void fl_csync(void) { FM1_CSYNC(); }
+FL_INLINE void fl_cache_idle(void) { while (!(CACHE_CON & 0x4000u)) ; }
 
-static inline void fl_delay(uint32_t n) { volatile uint32_t i = n; while (i--) ; }
+FL_INLINE void fl_delay(uint32_t n) { volatile uint32_t i = n; while (i--) ; }
 
-static inline void fl_cs(int high)
+FL_INLINE void fl_cs(int high)
 {
     PORTD_DIR &= ~1u;
     if (high) PORTD_OUT |= 1u; else PORTD_OUT &= ~1u;
     fl_delay(10);
 }
 
-static inline int fl_spi_wait(void)
+FL_INLINE int fl_spi_wait(void)
 {
     uint32_t n = 50000000u;
     fl_csync();
@@ -354,14 +380,14 @@ static inline int fl_spi_wait(void)
     return n ? 0 : -1;
 }
 
-static inline void fl_tx(uint8_t b)
+FL_INLINE void fl_tx(uint8_t b)
 {
     SPI0_CON |= 8u; SPI0_CON &= ~0x1000u;
     SPI0_BUF = b; fl_spi_wait();
     SPI0_CON &= ~8u;
 }
 
-static inline uint8_t fl_rx(void)
+FL_INLINE uint8_t fl_rx(void)
 {
     uint8_t v;
     SPI0_CON |= 8u; SPI0_CON |= 0x1000u;
@@ -371,11 +397,11 @@ static inline uint8_t fl_rx(void)
     return v;
 }
 
-static inline void fl_addr(uint32_t a) { fl_tx((uint8_t)(a >> 16)); fl_tx((uint8_t)(a >> 8)); fl_tx((uint8_t)a); }
-static inline uint8_t fl_rdsr(uint8_t cmd) { uint8_t v; fl_cs(0); fl_tx(cmd); v = fl_rx(); fl_cs(1); return v; }
-static inline void fl_wren(void) { fl_cs(0); fl_tx(0x06); fl_cs(1); }
+FL_INLINE void fl_addr(uint32_t a) { fl_tx((uint8_t)(a >> 16)); fl_tx((uint8_t)(a >> 8)); fl_tx((uint8_t)a); }
+FL_INLINE uint8_t fl_rdsr(uint8_t cmd) { uint8_t v; fl_cs(0); fl_tx(cmd); v = fl_rx(); fl_cs(1); return v; }
+FL_INLINE void fl_wren(void) { fl_cs(0); fl_tx(0x06); fl_cs(1); }
 
-static inline int fl_enter(fl_saved_t *s)
+FL_INLINE int fl_enter(fl_saved_t *s)
 {
     uint32_t mode;
     /* Check access - simplified for flipside */
@@ -395,7 +421,7 @@ static inline int fl_enter(fl_saved_t *s)
     return 0;
 }
 
-static inline void fl_exit(const fl_saved_t *s)
+FL_INLINE void fl_exit(const fl_saved_t *s)
 {
     SPI0_CON = s->spi_con;
     IOMAP_CON0 |= 0x20u;
@@ -405,7 +431,7 @@ static inline void fl_exit(const fl_saved_t *s)
     fl_csync();
 }
 
-static inline void fl_inval(uint32_t off, uint32_t len)
+FL_INLINE void fl_inval(uint32_t off, uint32_t len)
 {
     uint32_t a, e;
     if (off >= FM1_FLASH_XIP_SIZE) return;
@@ -420,7 +446,7 @@ static inline void fl_inval(uint32_t off, uint32_t len)
     }
 }
 
-static inline int fl_wait_ready(uint32_t max_us, uint32_t *took_us)
+FL_INLINE int fl_wait_ready(uint32_t max_us, uint32_t *took_us)
 {
     uint32_t t0 = FM1_T4_CNT, dt;
     for (;;) {
@@ -430,8 +456,8 @@ static inline int fl_wait_ready(uint32_t max_us, uint32_t *took_us)
     }
 }
 
-static inline void fl_reset_busy(void) __attribute__((unused));
-static inline void fl_reset_busy(void)
+FL_INLINE void fl_reset_busy(void) __attribute__((unused));
+FL_INLINE void fl_reset_busy(void)
 {
     uint32_t t0;
     volatile uint8_t cmd = 0x66;
@@ -450,6 +476,7 @@ static inline void fl_reset_busy(void)
 
 /* ---- entry points: IRQs OFF, args/buffers in RAM ---- */
 
+FL_RAMTEXT
 static int fl_jedec_ram(void)
 {
     fl_saved_t s; uint32_t id;
@@ -461,6 +488,7 @@ static int fl_jedec_ram(void)
     return id;
 }
 
+FL_RAMTEXT
 static int fl_erase4k_ram(uint32_t off, uint32_t *took_us)
 {
     fl_saved_t s; int rc;
@@ -479,6 +507,7 @@ static int fl_erase4k_ram(uint32_t off, uint32_t *took_us)
     return rc;
 }
 
+FL_RAMTEXT
 static int fl_prog_ram(uint32_t off, const uint8_t *src, uint32_t n, uint32_t *took_us)
 {
     fl_saved_t s; int rc; uint32_t i;
@@ -498,6 +527,7 @@ static int fl_prog_ram(uint32_t off, const uint8_t *src, uint32_t n, uint32_t *t
     return rc;
 }
 
+FL_RAMTEXT
 static int fl_read_ram(uint32_t off, uint8_t *dst, uint32_t n)
 {
     fl_saved_t s; uint32_t i;
@@ -514,7 +544,7 @@ static int fl_read_ram(uint32_t off, uint8_t *dst, uint32_t n)
 
 static uint32_t fl_jedec(void)
 {
-    uint32_t f = irq_save(), id = fl_jedec_ram();
+    uint32_t f = irq_save(), id = FL_FAR(fl_jedec_ram)();
     irq_restore(f);
     return id;
 }
@@ -522,30 +552,32 @@ static uint32_t fl_jedec(void)
 static int fl_erase4k(uint32_t off, uint32_t *took_us)
 {
     uint32_t f = irq_save();
-    int rc = fl_erase4k_ram(off, took_us);
+    int rc = FL_FAR(fl_erase4k_ram)(off, took_us);
     irq_restore(f);
     return rc;
 }
 
-static int fl_write(uint32_t off, const uint8_t *src_ram, uint32_t n)
+/* Program-data staging: src may be .rodata in XIP, unreadable while
+ * XIP is off, so each page chunk is copied to RAM (XIP still on)
+ * before entering the RAMTEXT driver. Single-threaded, IRQs off
+ * inside; flip_flash_write is not reentrant. */
+static uint8_t fl_stage[FLASH_PAGE_SIZE];
+
+static int fl_write(uint32_t off, const uint8_t *src, uint32_t n)
 {
-    uint32_t took, o, left;
+    uint32_t took;
     if (!n) return 0;
-    if (!src_ram) return -3;
-    for (o = off, left = n; left; ) {
-        uint32_t chunk = 256u - (o & 0xFFu);
-        if (chunk > left) chunk = left;
-        o += chunk; left -= chunk;
-    }
+    if (!src) return -3;
     while (n) {
         uint32_t chunk = 256u - (off & 0xFFu), f;
         int rc;
         if (chunk > n) chunk = n;
+        memcpy(fl_stage, src, chunk);
         f = irq_save();
-        rc = fl_prog_ram(off, src_ram, chunk, &took);
+        rc = FL_FAR(fl_prog_ram)(off, fl_stage, chunk, &took);
         irq_restore(f);
         if (rc) return rc;
-        off += chunk; src_ram += chunk; n -= chunk;
+        off += chunk; src += chunk; n -= chunk;
     }
     return 0;
 }
@@ -554,9 +586,14 @@ static int fl_read(uint32_t off, uint8_t *dst_ram, uint32_t n)
 {
     if (!n) return 0;
     if (!dst_ram) return -3;
+    /* dst must be RAM: writes to the XIP window while XIP is off
+     * would go nowhere (or fault). Reject instead of corrupting. */
+    if ((uint32_t)(uintptr_t)dst_ram >= FM1_FLASH_XIP_BASE &&
+        (uint32_t)(uintptr_t)dst_ram < FM1_FLASH_XIP_BASE + FM1_FLASH_XIP_SIZE)
+        return -3;
     while (n) {
         uint32_t chunk = n > 256u ? 256u : n, f = irq_save();
-        int rc = fl_read_ram(off, dst_ram, chunk);
+        int rc = FL_FAR(fl_read_ram)(off, dst_ram, chunk);
         irq_restore(f);
         if (rc) return rc;
         off += chunk; dst_ram += chunk; n -= chunk;

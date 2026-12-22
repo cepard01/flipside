@@ -136,6 +136,7 @@ cross: $(CROSS_BIN)
 # Load image: .text (XIP) followed by .ram_text/.data load images at
 # their LMAs; objcopy pads any alignment gap with zeros.
 $(CROSS_BIN): $(CROSS_ELF)
+	python3 tools/check_ramtext.py $< $(dir $(PI32_OC))
 	$(PI32_OC) -O binary -j .text $< $@.text
 	$(PI32_OC) -O binary -j .ram_text $< $@.ram_text
 	$(PI32_OC) -O binary -j .data $< $@.data
