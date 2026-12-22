@@ -30,11 +30,19 @@ COMMON_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow \
 
 # ---------- Host (emulator) build ----------
 HOST_CFLAGS  := $(COMMON_CFLAGS) -O2 -g -DFLIP_HOST_SIM -D_POSIX_C_SOURCE=199309L
-HOST_LDFLAGS := -lX11 -lasound -lpthread -lm
+# ALSA is optional: detected at build time, graceful no-audio fallback.
+HAVE_ALSA := $(shell test -f /usr/include/alsa/asoundlib.h && echo 1)
+ifeq ($(HAVE_ALSA),1)
+  HOST_CFLAGS  += -DFLIP_HAVE_ALSA
+  HOST_LDFLAGS := -lX11 -lasound -lm
+else
+  HOST_LDFLAGS := -lX11 -lm
+endif
 
 HOST_SRCS := \
 	$(APPDIR)/flip_app.c \
 	$(DSPDIR)/flip_dsp.c \
+	$(DSPDIR)/flip_fx.c \
 	$(EMUDIR)/flip_emu.c
 
 HOST_OBJS := $(patsubst %.c,$(BUILDDIR)/host/%.o,$(HOST_SRCS))
@@ -61,13 +69,14 @@ PI32_LDFLAGS := -T app.ld -nostdlib -lc -lm -lcompiler_rt
 
 CROSS_SRCS := \
 	$(APPDIR)/flip_app.c \
-	$(DSPDIR)/flip_dsp.c
+	$(DSPDIR)/flip_dsp.c \
+	$(DSPDIR)/flip_fx.c
 
 CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS))
 CROSS_ELF  := $(BUILDDIR)/flipside.elf
 CROSS_BIN  := $(BUILDDIR)/flipside.bin
 
-.PHONY: all emu cross clean run help
+.PHONY: all emu cross clean run help test
 
 all: emu
 
@@ -101,6 +110,19 @@ $(CROSS_ELF): $(CROSS_OBJS) app.ld
 $(BUILDDIR)/cross/%.o: %.c
 	@$(MKDIR) $(dir $@)
 	$(PI32_CC) $(PI32_CFLAGS) -c $< -o $@
+
+# ---------- Offline test (no X11/ALSA needed) ----------
+TEST_BIN := $(BUILDDIR)/flip_test
+TEST_SRCS := $(APPDIR)/flip_app.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
+             tests/flip_test.c
+
+$(TEST_BIN): $(TEST_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(TEST_SRCS) -lm
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+	python3 tools/test_make_fwsc.py
 
 # ---------- Clean ----------
 clean:

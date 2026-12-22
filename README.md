@@ -60,13 +60,14 @@ make            # builds flipside_emu
 make run        # builds and runs the emulator
 ```
 
-Emulator keys:
-- `h` / `H` — HOME button
-- `p` / `P` — PARA button
-- `-` / `=` — VOL- / VOL+
-- `↑` / `↓` — encoder
-- `←` / `→` — LEFT / RIGHT buttons
-- `Esc` — quit
+Emulator keys: `h`/`p` previous/next preset, `←`/`→` select parameter,
+`↑`/`↓` encoder edits it, `-`/`=` master volume, `Esc` quit.
+
+The firmware now has a complete first effects chain (gate, compressor,
+clean/crunch/high-gain drive, tone stack, 3-band EQ, FIR cab, tap-tempo
+delay, reverb, limiter), 4 factory presets with editing UI, optional
+single-threaded ALSA audio with silent fallback, a headless mode, and
+offline tests (`cd firmware && make test`).
 
 ### 2. Cross-compile for the real chip
 
@@ -94,9 +95,10 @@ python3 firmware/tools/make_fwsc.py firmware/build/flipside.bin flipside.fwsc
 
 ## Safety
 
-Flashing firmware writes to SPI flash on the real device. **Always back up your device's
-full flash (1 MiB) before flashing anything.** A bad flash can brick the unit; recovery
-requires the JieLi mask-ROM download mode (`jl-uboot-tool`) or an external RP2040
-transporter dongle.
+Read [`firmware/docs/flash-safety.md`](firmware/docs/flash-safety.md) first.
+**Always back up your device's full flash (1 MiB, twice, byte-compared)
+before flashing anything.** Current `.fwsc` packager output is not yet
+verified installable on real hardware (SFC encryption pending) and must
+not be flashed yet.
 
 Not affiliated with M-VAVE or Donner.

@@ -12,7 +12,9 @@ can develop and test everything on your PC before flashing the real device.
 |-----------|----------|
 | `include/` | Public headers: `flip_hal.h` (hardware abstraction), `flip_dsp.h` (fixed-point Q21 DSP) |
 | `app/` | Application base: main loop, audio block processing, state |
-| `dsp/` | DSP primitives: biquads, DC blocker, soft ceiling, gain |
+| `dsp/` | DSP primitives (`flip_dsp.c`) + full effects chain (`flip_fx.c`) |
+| `tests/` | Offline verification (`make test`, no sound card/X11 needed) |
+| `docs/` | Flash-safety guide and hardware notes |
 | `emu/` | **1:1 hardware emulator** (X11 display + ALSA audio) |
 | `tools/` | Firmware packaging tools (`.fwsc` builder) |
 | `build/` | Build output (gitignored) |
@@ -42,12 +44,24 @@ make run        # builds and runs the emulator
 ```
 
 Emulator keys:
-- `h` / `H` — HOME button
-- `p` / `P` — PARA button
-- `-` / `=` — VOL- / VOL+
-- `↑` / `↓` — encoder (left/right)
-- `←` / `→` — LEFT / RIGHT buttons
+- `h` / `H` — HOME button (previous preset)
+- `p` / `P` — PARA button (next preset)
+- `-` / `=` — VOL- / VOL+ (master volume)
+- `↑` / `↓` — encoder (edit selected parameter)
+- `←` / `→` — LEFT / RIGHT buttons (select parameter)
 - `Esc` — quit
+
+Headless / CI usage:
+
+```bash
+./build/flipside_emu --headless --frames 120 --tone --dump-frame frame.ppm
+make test   # offline DSP/UI/input tests + .fwsc packager tests
+```
+
+Audio is optional: ALSA is detected at build time and pumped
+single-threaded from the main loop; without ALSA or a sound device the
+emulator runs silent instead of crashing. `--tone` feeds a synthetic DI
+riff into the chain.
 
 ### Cross-compile for the chip (JieLi pi32v2)
 
@@ -66,13 +80,22 @@ the tools in `tools/`.
 
 - [x] HAL interface (`flip_hal.h`)
 - [x] DSP primitives (biquad, DC blocker, soft ceiling, Q21/Q15)
-- [x] Application base (main loop, audio processing, input)
-- [x] 1:1 emulator (X11 display + ALSA audio)
-- [ ] Effects chain (drive, filter, delay, reverb...)
-- [ ] Amplifier models + tone stack
-- [ ] Presets / settings storage
-- [ ] `.fwsc` packaging tool
-- [ ] Flash layout matching the Pocket AMP (app `0x4000`, staging `0xB8000`, etc.)
+- [x] Effects chain (`flip_fx.c`): gate, compressor, clean/crunch/
+      high-gain drive, Bass/Mid/Treble tone stack, 3-band parametric EQ,
+      FIR cab simulation, tap-tempo delay, Schroeder reverb, master,
+      soft-ceiling limiter, TPDF dither — first complete implementation,
+      verified offline, not yet tuned on real hardware
+- [x] 4 factory presets (Clean, Crunch, High Gain, Lead) with
+      navigation + parameter editing and a real UI (meters, effect
+      indicators, parameter bar)
+- [x] 1:1 emulator (X11 display, optional single-threaded ALSA audio,
+      headless mode, NOR flash model)
+- [x] `.fwsc` packager with manifest/checksums + NOR install simulation
+      (**not yet installable on real hardware**: SFC encryption is not
+      implemented/verified — see `docs/flash-safety.md`, do not flash)
+- [ ] Preset storage in flash
+- [ ] Cross-build verified with the JieLi pi32v2 toolchain
+- [ ] On-hardware bring-up (BSP, LCD init, audio ISR)
 
 ## License
 
@@ -80,7 +103,9 @@ GPL-3.0-only. See `LICENSE`.
 
 ## Safety
 
-This firmware writes to SPI flash on the real device. **Always back up your
-device's full flash (1 MiB) before flashing anything.** A bad flash can brick
-the unit; recovery requires the JieLi mask-ROM download mode (`jl-uboot-tool`)
-or an external RP2040 transporter dongle.
+Read [`docs/flash-safety.md`](docs/flash-safety.md) before touching real
+hardware. **Always back up your device's full flash (1 MiB, twice,
+byte-compared) before flashing anything.** A bad flash can brick the unit;
+recovery requires the JieLi mask-ROM download mode (`jl-uboot-tool`) or an
+external RP2040 transporter dongle. Current `.fwsc` output must not be
+flashed yet (see the guide).

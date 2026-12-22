@@ -1,0 +1,472 @@
+/*
+ * flip_fx.c — FLIPSIDE effects chain (original implementation)
+ * Open-source firmware for M-VAVE / Donner Pocket AMP (JieLi AC791N / pi32v2)
+ *
+ * First complete chain: gate, compressor, three drive models, tone stack,
+ * 3-band parametric EQ, FIR cab simulation, tap-tempo delay, Schroeder
+ * reverb, master volume, soft ceiling and optional TPDF dither.
+ * Coefficients are computed with double math at init/parameter-change time
+ * only; the per-sample path is pure Q21 fixed point with headroom.
+ *
+ * License: GPL-3.0-only (see LICENSE)
+ */
+
+#include "flip_fx.h"
+#include <string.h>
+#include <math.h>
+
+#define FS 44118.0
+#define WIDE_MAX (32 << 21)          /* Q21 headroom clamp: +/-32.0 */
+#define CAB_TAPS 48
+
+/* ------------------------------------------------------------------ */
+/* Wide Q21 helpers (existing flip_q21_* saturate at +/-1.0, which is */
+/* right for the output stage but not inside a drive chain).          */
+/* ------------------------------------------------------------------ */
+
+static int32_t clamp_wide(int64_t v)
+{
+    if (v > WIDE_MAX) return WIDE_MAX;
+    if (v < -WIDE_MAX) return -WIDE_MAX;
+    return (int32_t)v;
+}
+
+static int32_t mul_wide(int32_t a, int32_t b)
+{
+    return clamp_wide(((int64_t)a * (int64_t)b) >> 21);
+}
+
+static int32_t add_wide(int32_t a, int32_t b)
+{
+    return clamp_wide((int64_t)a + (int64_t)b);
+}
+
+static int32_t abs32(int32_t v) { return v < 0 ? -v : v; }
+
+static int32_t q21_of(double v)
+{
+    double s = v * (double)FLIP_Q21_ONE;
+    if (s > (double)WIDE_MAX) s = (double)WIDE_MAX;
+    if (s < -(double)WIDE_MAX) s = -(double)WIDE_MAX;
+    return (int32_t)(s >= 0 ? s + 0.5 : s - 0.5);
+}
+
+static uint8_t clamp_u8(int v, int lo, int hi)
+{
+    if (v < lo) return (uint8_t)lo;
+    if (v > hi) return (uint8_t)hi;
+    return (uint8_t)v;
+}
+
+/* ------------------------------------------------------------------ */
+/* Biquad design (RBJ cookbook) + wide DF-II transposed processing    */
+/* ------------------------------------------------------------------ */
+
+enum { BQ_LOWSHELF, BQ_HIGHSHELF, BQ_PEAKING, BQ_HIGHPASS };
+
+static void biquad_design(flip_biquad_t *bq, int type, double freq,
+                          double q, double gain_db)
+{
+    double w = 2.0 * 3.141592653589793 * freq / FS;
+    double cw = cos(w), sw = sin(w);
+    double alpha = sw / (2.0 * q);
+    double a = pow(10.0, gain_db / 40.0);
+    double b0, b1, b2, a0, a1, a2;
+
+    switch (type) {
+    case BQ_LOWSHELF: {
+        double t = 2.0 * sqrt(a) * alpha;
+        b0 = a * ((a + 1) - (a - 1) * cw + t);
+        b1 = 2 * a * ((a - 1) - (a + 1) * cw);
+        b2 = a * ((a + 1) - (a - 1) * cw - t);
+        a0 = (a + 1) + (a - 1) * cw + t;
+        a1 = -2 * ((a - 1) + (a + 1) * cw);
+        a2 = (a + 1) + (a - 1) * cw - t;
+        break;
+    }
+    case BQ_HIGHSHELF: {
+        double t = 2.0 * sqrt(a) * alpha;
+        b0 = a * ((a + 1) + (a - 1) * cw + t);
+        b1 = -2 * a * ((a - 1) + (a + 1) * cw);
+        b2 = a * ((a + 1) + (a - 1) * cw - t);
+        a0 = (a + 1) - (a - 1) * cw + t;
+        a1 = 2 * ((a - 1) - (a + 1) * cw);
+        a2 = (a + 1) - (a - 1) * cw - t;
+        break;
+    }
+    case BQ_HIGHPASS:
+        b0 = (1 + cw) / 2; b1 = -(1 + cw); b2 = (1 + cw) / 2;
+        a0 = 1 + alpha; a1 = -2 * cw; a2 = 1 - alpha;
+        break;
+    default: /* peaking */
+        b0 = 1 + alpha * a; b1 = -2 * cw; b2 = 1 - alpha * a;
+        a0 = 1 + alpha / a; a1 = -2 * cw; a2 = 1 - alpha / a;
+        break;
+    }
+    flip_biquad_init(bq, q21_of(b0 / a0), q21_of(b1 / a0), q21_of(b2 / a0),
+                     q21_of(a1 / a0), q21_of(a2 / a0));
+}
+
+static int32_t biquad_wide(flip_biquad_t *bq, int32_t x)
+{
+    int32_t y = add_wide(mul_wide(bq->b0, x), bq->s1);
+    bq->s1 = add_wide(add_wide(mul_wide(bq->b1, x), bq->s2),
+                      -mul_wide(bq->a1, y));
+    bq->s2 = add_wide(mul_wide(bq->b2, x), -mul_wide(bq->a2, y));
+    return y;
+}
+
+/* ------------------------------------------------------------------ */
+/* Coefficient / parameter setup                                      */
+/* ------------------------------------------------------------------ */
+
+static double knob_db(uint8_t v, double range_db)
+{
+    return ((double)v - 50.0) / 50.0 * range_db;
+}
+
+static void design_filters(flip_fx_chain_t *fx)
+{
+    const flip_fx_params_t *p = &fx->params;
+    for (int c = 0; c < 2; c++) {
+        /* Preserve filter state across redesigns to avoid clicks. */
+        int32_t st[8][2];
+        flip_biquad_t *all[8] = { &fx->ch[c].tone[0], &fx->ch[c].tone[1],
+            &fx->ch[c].tone[2], &fx->ch[c].eq[0], &fx->ch[c].eq[1],
+            &fx->ch[c].eq[2], &fx->ch[c].cab_hp, &fx->ch[c].cab_pres };
+        for (int i = 0; i < 8; i++) { st[i][0] = all[i]->s1; st[i][1] = all[i]->s2; }
+
+        biquad_design(&fx->ch[c].tone[0], BQ_LOWSHELF, 180.0, 0.7,
+                      knob_db(p->bass, 12.0));
+        biquad_design(&fx->ch[c].tone[1], BQ_PEAKING, 650.0, 0.8,
+                      knob_db(p->mid, 12.0));
+        biquad_design(&fx->ch[c].tone[2], BQ_HIGHSHELF, 3200.0, 0.7,
+                      knob_db(p->treble, 12.0));
+        biquad_design(&fx->ch[c].eq[0], BQ_LOWSHELF, 120.0, 0.9,
+                      knob_db(p->eq_low, 15.0));
+        biquad_design(&fx->ch[c].eq[1], BQ_PEAKING, 1000.0, 1.0,
+                      knob_db(p->eq_mid, 15.0));
+        biquad_design(&fx->ch[c].eq[2], BQ_HIGHSHELF, 6000.0, 0.9,
+                      knob_db(p->eq_high, 15.0));
+        biquad_design(&fx->ch[c].cab_hp, BQ_HIGHPASS, 85.0, 0.707, 0.0);
+        biquad_design(&fx->ch[c].cab_pres, BQ_PEAKING, 2800.0, 1.1, 3.0);
+
+        for (int i = 0; i < 8; i++) { all[i]->s1 = st[i][0]; all[i]->s2 = st[i][1]; }
+    }
+}
+
+/* Cab FIR: Hamming-windowed sinc low-pass (~5.6 kHz) — the classic guitar
+ * speaker roll-off — normalized to unity DC gain. */
+static void design_cab(flip_fx_chain_t *fx)
+{
+    const double fc = 5600.0 / FS;
+    double sum = 0.0;
+    double taps[CAB_TAPS];
+    for (int i = 0; i < CAB_TAPS; i++) {
+        double n = (double)i - (CAB_TAPS - 1) / 2.0;
+        double sinc = (n == 0.0) ? 2.0 * fc
+                                 : sin(2.0 * 3.141592653589793 * fc * n) /
+                                       (3.141592653589793 * n);
+        double win = 0.54 - 0.46 * cos(2.0 * 3.141592653589793 * i /
+                                       (CAB_TAPS - 1));
+        taps[i] = sinc * win;
+        sum += taps[i];
+    }
+    for (int i = 0; i < CAB_TAPS; i++)
+        fx->cab_taps[i] = q21_of(taps[i] / sum);
+}
+
+void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
+{
+    fx->params = *params;
+    fx->params.drive_model = clamp_u8(params->drive_model, 0,
+                                      FLIP_DRIVE_MODEL_COUNT - 1);
+    fx->params.delay_fb = clamp_u8(params->delay_fb, 0, 95);
+    uint32_t ms = params->delay_ms;
+    if (ms < 30) ms = 30;
+    if (ms > FLIP_FX_DELAY_MAX_MS) ms = FLIP_FX_DELAY_MAX_MS;
+    fx->params.delay_ms = (uint16_t)ms;
+    fx->delay_len = (ms * 44118u) / 1000u;
+    if (fx->delay_len >= FLIP_FX_DELAY_SAMPLES)
+        fx->delay_len = FLIP_FX_DELAY_SAMPLES - 1;
+    design_filters(fx);
+}
+
+void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params)
+{
+    memset(fx, 0, sizeof(*fx));
+    fx->rng = 0x12345678u;
+    for (int c = 0; c < 2; c++) {
+        fx->ch[c].gate_gain = FLIP_Q21_ONE;
+        fx->ch[c].comp_gain = FLIP_Q21_ONE;
+    }
+    design_cab(fx);
+    flip_fx_set_params(fx, params);
+}
+
+void flip_fx_reset_tails(flip_fx_chain_t *fx)
+{
+    memset(fx->delay_buf, 0, sizeof(fx->delay_buf));
+    memset(fx->comb_buf, 0, sizeof(fx->comb_buf));
+    memset(fx->ap_buf, 0, sizeof(fx->ap_buf));
+    for (int i = 0; i < 4; i++) fx->comb_lp[i] = 0;
+}
+
+uint16_t flip_fx_tap_tempo(flip_fx_chain_t *fx, uint32_t now_ms)
+{
+    if (fx->last_tap_ms != 0) {
+        uint32_t interval = now_ms - fx->last_tap_ms;
+        if (interval >= 30 && interval <= 2000) {
+            flip_fx_params_t p = fx->params;
+            p.delay_ms = (uint16_t)(interval > FLIP_FX_DELAY_MAX_MS
+                                        ? FLIP_FX_DELAY_MAX_MS : interval);
+            flip_fx_set_params(fx, &p);
+        }
+    }
+    fx->last_tap_ms = now_ms;
+    return fx->params.delay_ms;
+}
+
+/* ------------------------------------------------------------------ */
+/* Dynamics + drive                                                   */
+/* ------------------------------------------------------------------ */
+
+static int32_t envelope(int32_t env, int32_t x, int attack_shift,
+                        int release_shift)
+{
+    int32_t target = abs32(x);
+    int shift = (target > env) ? attack_shift : release_shift;
+    return env + ((target - env) >> shift);
+}
+
+static int32_t gate_process(flip_fx_chain_t *fx, int c, int32_t x)
+{
+    int32_t thr = q21_of(pow(10.0, (-70.0 + 0.45 * fx->params.gate) / 20.0));
+    fx->ch[c].gate_env = envelope(fx->ch[c].gate_env, x, 4, 11);
+    int32_t target = (fx->ch[c].gate_env > thr) ? FLIP_Q21_ONE : 0;
+    fx->ch[c].gate_gain += (target - fx->ch[c].gate_gain) >> 8;
+    return mul_wide(x, fx->ch[c].gate_gain);
+}
+
+static int32_t comp_process(flip_fx_chain_t *fx, int c, int32_t x)
+{
+    double amt = fx->params.comp / 100.0;
+    int32_t thr = q21_of(pow(10.0, (-30.0 + 24.0 * amt) / 20.0));
+    fx->ch[c].comp_env = envelope(fx->ch[c].comp_env, x, 5, 10);
+    int32_t target = FLIP_Q21_ONE;
+    if (fx->ch[c].comp_env > thr && fx->ch[c].comp_env > 0) {
+        /* Blend toward thr/env by amount: simple soft-knee reduction. */
+        int64_t ratio = ((int64_t)thr << 21) / fx->ch[c].comp_env;
+        if (ratio > FLIP_Q21_ONE) ratio = FLIP_Q21_ONE;
+        target = FLIP_Q21_ONE -
+                 (int32_t)(((int64_t)(FLIP_Q21_ONE - ratio) *
+                            fx->params.comp * 4) / 500);
+    }
+    fx->ch[c].comp_gain += (target - fx->ch[c].comp_gain) >> 7;
+    int32_t makeup = q21_of(1.0 + amt * 0.5);
+    return mul_wide(mul_wide(x, fx->ch[c].comp_gain), makeup);
+}
+
+/* Rational tanh approximation, input pre-clamped to +/-8. */
+static int32_t soft_shape(int32_t x)
+{
+    const int32_t lim = 8 << 21;
+    if (x > lim) x = lim;
+    if (x < -lim) x = -lim;
+    int32_t x2 = mul_wide(x, x);                       /* 0..64 */
+    int32_t num = mul_wide(x, (27 << 21) + x2);
+    int32_t den = (27 << 21) + mul_wide(x2, 9 << 21);
+    /* num/den in Q21 */
+    return clamp_wide(((int64_t)num << 21) / den);
+}
+
+static int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
+{
+    const flip_fx_params_t *p = &fx->params;
+    double t = p->drive / 100.0;
+    double gain, bias, post_lp, level;
+    switch (p->drive_model) {
+    case FLIP_DRIVE_CRUNCH:
+        gain = 2.0 * pow(9.0, t);      /* 2x .. 18x */
+        bias = 0.08; post_lp = 0.45; level = 0.58;
+        break;
+    case FLIP_DRIVE_HIGH_GAIN:
+        gain = 6.0 * pow(10.0, t);     /* 6x .. 60x */
+        bias = 0.12; post_lp = 0.32; level = 0.52;
+        break;
+    default:                            /* clean: gentle saturation */
+        gain = 0.8 * pow(3.75, t);     /* 0.8x .. 3x */
+        bias = 0.0; post_lp = 0.8; level = 1.0;
+        break;
+    }
+    int32_t y = mul_wide(x, q21_of(gain));
+    y = add_wide(y, q21_of(bias));
+    y = soft_shape(y);
+    y = add_wide(y, -q21_of(bias * 0.6));
+    /* Post-drive one-pole low-pass (fizz control). */
+    int32_t a = q21_of(post_lp);
+    fx->ch[c].drive_lp = add_wide(fx->ch[c].drive_lp,
+                                  mul_wide(y - fx->ch[c].drive_lp, a));
+    return mul_wide(fx->ch[c].drive_lp, q21_of(level));
+}
+
+/* ------------------------------------------------------------------ */
+/* Cab, delay, reverb                                                 */
+/* ------------------------------------------------------------------ */
+
+static int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
+{
+    x = biquad_wide(&fx->ch[c].cab_hp, x);
+    fx->ch[c].cab_hist[fx->ch[c].cab_pos] = x;
+    int64_t acc = 0;
+    for (int i = 0; i < CAB_TAPS; i++) {
+        uint32_t idx = (fx->ch[c].cab_pos + CAB_TAPS - (uint32_t)i) % CAB_TAPS;
+        acc += ((int64_t)fx->cab_taps[i] * fx->ch[c].cab_hist[idx]) >> 21;
+    }
+    fx->ch[c].cab_pos = (fx->ch[c].cab_pos + 1) % CAB_TAPS;
+    return biquad_wide(&fx->ch[c].cab_pres, clamp_wide(acc));
+}
+
+static const uint16_t comb_len[4] = { 1557, 1617, 1491, 1422 };
+static const uint16_t ap_len[2] = { 556, 441 };
+
+static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
+{
+    double decay = 0.70 + 0.22 * (fx->params.reverb_decay / 100.0);
+    int32_t fb = q21_of(decay);
+    int64_t sum = 0;
+    for (int i = 0; i < 4; i++) {
+        uint32_t pos = fx->comb_pos[i];
+        int32_t out = flip_q15_to_q21(fx->comb_buf[i][pos]);
+        /* Damped feedback (one-pole in the loop). */
+        fx->comb_lp[i] = add_wide(fx->comb_lp[i],
+                                  mul_wide(out - fx->comb_lp[i],
+                                           q21_of(0.35)));
+        if (channel == 0) {
+            int32_t write = add_wide(mul_wide(in, q21_of(0.25)),
+                                     mul_wide(fx->comb_lp[i], fb));
+            fx->comb_buf[i][pos] = flip_q21_to_q15(
+                flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
+        }
+        if (channel == 0) {
+            fx->comb_pos[i] = (pos + 1) % comb_len[i];
+            if ((i & 1) == 0) sum += out;
+        } else {
+            if ((i & 1) == 1) sum += out;
+        }
+    }
+    int32_t y = clamp_wide(sum / 2);
+    for (int i = 0; i < 2; i++) {
+        uint32_t pos = fx->ap_pos[i];
+        int32_t buf = flip_q15_to_q21(fx->ap_buf[i][pos]);
+        int32_t out = add_wide(-y, buf);
+        int32_t write = add_wide(y, mul_wide(buf, q21_of(0.5)));
+        if (channel == 0) {
+            fx->ap_buf[i][pos] = flip_q21_to_q15(
+                flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
+            fx->ap_pos[i] = (pos + 1) % ap_len[i];
+        }
+        y = out;
+    }
+    return y;
+}
+
+/* ------------------------------------------------------------------ */
+/* Main block processing                                              */
+/* ------------------------------------------------------------------ */
+
+static int32_t dc_block(int32_t *x_prev, int32_t *y_prev, int32_t x)
+{
+    int32_t y = add_wide(add_wide(x, -*x_prev),
+                         mul_wide(*y_prev, 2092558)); /* r = 0.9978 */
+    *x_prev = x;
+    *y_prev = y;
+    return y;
+}
+
+static int32_t dither_tpdf(flip_fx_chain_t *fx)
+{
+    fx->rng = fx->rng * 1664525u + 1013904223u;
+    int32_t a = (int32_t)((fx->rng >> 16) & 0x7F) - 64;
+    fx->rng = fx->rng * 1664525u + 1013904223u;
+    int32_t b = (int32_t)((fx->rng >> 16) & 0x7F) - 64;
+    return (a + b) / 2;   /* Q21 units; 64 = 1 LSB of Q15 */
+}
+
+void flip_fx_process(flip_fx_chain_t *fx,
+                     const int16_t *in_l, const int16_t *in_r,
+                     int16_t *out_l, int16_t *out_r,
+                     uint32_t nframes)
+{
+    const flip_fx_params_t *p = &fx->params;
+    int32_t in_gain = q21_of(pow(2.0, ((double)p->input_gain - 50.0) / 25.0));
+    double mv = p->master / 100.0;
+    int32_t master = q21_of(mv * mv * 1.4);
+    int32_t dly_mix = q21_of(p->delay_mix / 100.0 * 0.8);
+    int32_t dly_fb = q21_of(p->delay_fb / 100.0);
+    int32_t rev_mix = q21_of(p->reverb_mix / 100.0 * 0.9);
+
+    for (uint32_t i = 0; i < nframes; i++) {
+        int32_t wet[2];
+        for (int c = 0; c < 2; c++) {
+            const int16_t *in = (c == 0) ? in_l : in_r;
+            int32_t x = in ? flip_q15_to_q21(in[i]) : 0;
+            if (abs32(x) > fx->peak_in) fx->peak_in = abs32(x);
+
+            x = mul_wide(x, in_gain);
+            x = dc_block(&fx->ch[c].dc_in_x, &fx->ch[c].dc_in_y, x);
+            if (p->enabled & FLIP_FX_GATE)  x = gate_process(fx, c, x);
+            if (p->enabled & FLIP_FX_COMP)  x = comp_process(fx, c, x);
+            if (p->enabled & FLIP_FX_DRIVE) x = drive_process(fx, c, x);
+            if (p->enabled & FLIP_FX_TONE) {
+                x = biquad_wide(&fx->ch[c].tone[0], x);
+                x = biquad_wide(&fx->ch[c].tone[1], x);
+                x = biquad_wide(&fx->ch[c].tone[2], x);
+            }
+            if (p->enabled & FLIP_FX_EQ) {
+                x = biquad_wide(&fx->ch[c].eq[0], x);
+                x = biquad_wide(&fx->ch[c].eq[1], x);
+                x = biquad_wide(&fx->ch[c].eq[2], x);
+            }
+            if (p->enabled & FLIP_FX_CAB) x = cab_process(fx, c, x);
+            wet[c] = x;
+        }
+
+        /* Stereo delay from a mono line (ping-pong taps). */
+        if (p->enabled & FLIP_FX_DELAY) {
+            uint32_t read = (fx->delay_pos + FLIP_FX_DELAY_SAMPLES -
+                             fx->delay_len) % FLIP_FX_DELAY_SAMPLES;
+            uint32_t read_half = (fx->delay_pos + FLIP_FX_DELAY_SAMPLES -
+                                  fx->delay_len / 2) % FLIP_FX_DELAY_SAMPLES;
+            int32_t d = flip_q15_to_q21(fx->delay_buf[read]);
+            int32_t d_half = flip_q15_to_q21(fx->delay_buf[read_half]);
+            int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) / 2);
+            int32_t write = add_wide(mono, mul_wide(d, dly_fb));
+            fx->delay_buf[fx->delay_pos] = flip_q21_to_q15(
+                flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
+            fx->delay_pos = (fx->delay_pos + 1) % FLIP_FX_DELAY_SAMPLES;
+            wet[0] = add_wide(wet[0], mul_wide(d, dly_mix));
+            wet[1] = add_wide(wet[1],
+                              mul_wide(d_half, mul_wide(dly_mix, q21_of(0.7))));
+        }
+
+        /* Stereo reverb. */
+        if (p->enabled & FLIP_FX_REVERB) {
+            int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) / 2);
+            int32_t rl = reverb_process(fx, mono, 0);
+            int32_t rr = reverb_process(fx, mono, 1);
+            wet[0] = add_wide(wet[0], mul_wide(rl, rev_mix));
+            wet[1] = add_wide(wet[1], mul_wide(rr, rev_mix));
+        }
+
+        for (int c = 0; c < 2; c++) {
+            int32_t x = mul_wide(wet[c], master);
+            x = flip_soft_ceiling(x, q21_of(0.85), FLIP_Q21_ONE - 1);
+            x = dc_block(&fx->ch[c].dc_out_x, &fx->ch[c].dc_out_y, x);
+            if (abs32(x) > fx->peak_out) fx->peak_out = abs32(x);
+            if (p->dither) x = add_wide(x, dither_tpdf(fx));
+            int16_t s = flip_q21_to_q15(x);
+            if (c == 0) out_l[i] = s; else out_r[i] = s;
+        }
+    }
+}
