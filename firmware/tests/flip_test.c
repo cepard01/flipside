@@ -16,6 +16,7 @@
 #include "flip_bank.h"
 #include "flip_control.h"
 #include "flip_proto.h"
+#include "../hal/flip_lcd_init.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -236,6 +237,58 @@ int main(void)
               == 8192, "alnk round trip positive");
     CHECK(flip_alnk_rx_to_q15((uint32_t)flip_alnk_q15_to_tx(-16384) & 0xFFFFFFu)
               == -8192, "alnk round trip negative");
+
+    /* LCD init vs stock trace (docs/stock-emulation-feasibility.md):
+     * pin exactly the observed values -- CASET 0..239, RASET
+     * 40..279, MADCTL 0x60, COLMOD 0x55, INVON present after
+     * COLMOD -- plus the window encoder's 16-bit row encoding
+     * (row end 279 must not truncate to a byte). Gamma/porch/
+     * power entries are UNVERIFIED and deliberately not pinned
+     * as stock facts. */
+    {
+        const flip_lcd_init_entry_t *caset = NULL, *raset = NULL;
+        const flip_lcd_init_entry_t *madctl = NULL, *colmod = NULL;
+        int invon_at = -1, colmod_at = -1;
+        bool lens_ok = true;
+        for (size_t i = 0; i < FLIP_LCD_INIT_COUNT; i++) {
+            const flip_lcd_init_entry_t *e = &flip_lcd_init_seq[i];
+            if (e->cmd != FLIP_LCD_DELAY_CMD && e->len > 14)
+                lens_ok = false;
+            if (e->cmd == 0x2A) caset = e;
+            if (e->cmd == 0x2B) raset = e;
+            if (e->cmd == 0x36) madctl = e;
+            if (e->cmd == 0x3A) { colmod = e; colmod_at = (int)i; }
+            if (e->cmd == 0x21) invon_at = (int)i;
+        }
+        CHECK(lens_ok, "lcd init table entry lengths bounded");
+        CHECK(caset && caset->len == 4 && caset->data[0] == 0x00 &&
+              caset->data[1] == 0x00 && caset->data[2] == 0x00 &&
+              caset->data[3] == 0xEF,
+              "lcd CASET 0..239 matches stock trace");
+        CHECK(raset && raset->len == 4 && raset->data[0] == 0x00 &&
+              raset->data[1] == 40 && raset->data[2] == 0x01 &&
+              raset->data[3] == 0x17,
+              "lcd RASET 40..279 matches stock trace");
+        CHECK(madctl && madctl->len == 1 && madctl->data[0] == 0x60,
+              "lcd MADCTL 0x60 matches stock trace");
+        CHECK(colmod && colmod->len == 1 && colmod->data[0] == 0x55,
+              "lcd COLMOD 0x55 RGB565 matches stock trace");
+        CHECK(invon_at > colmod_at && colmod_at >= 0,
+              "lcd INVON present after COLMOD (stock)");
+        uint8_t cb[4], rb[4];
+        flip_lcd_window_bytes(0, 0, 240, 240, cb, rb);
+        CHECK(cb[0] == 0 && cb[1] == 0 && cb[2] == 0 && cb[3] == 239 &&
+              rb[0] == 0 && rb[1] == 40 && rb[2] == 0x01 &&
+              rb[3] == 0x17,
+              "lcd full-frame window = CASET 0..239 RASET 40..279");
+        flip_lcd_window_bytes(10, 230, 20, 10, cb, rb);
+        CHECK(cb[1] == 10 && cb[3] == 29 && rb[0] == 0x01 &&
+              rb[1] == 0x0E && rb[2] == 0x01 && rb[3] == 0x17,
+              "lcd bottom window rows 270..279 encode 16-bit");
+        flip_lcd_window_bytes(239, 239, 1, 1, cb, rb);
+        CHECK(cb[3] == 239 && rb[2] == 0x01 && rb[3] == 0x17,
+              "lcd last pixel window encodes exactly");
+    }
 
     flip_app_init();
     CHECK(flip_app_preset_count() == FLIP_USER_PRESET_COUNT,

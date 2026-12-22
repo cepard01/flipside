@@ -36,6 +36,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "flip_app.h"
+#include "flip_lcd_init.h"
 
 /* ========================================================================
  *  JieLi pi32v2 register definitions (from pendel-bsp fm1_cc.h, fm1_gpio.h, etc.)
@@ -278,35 +279,9 @@ static void lcd_write_pixels(const flip_color_t *pixels, uint32_t count,
     }
 }
 
-/* LCD init sequence from pa_lcd_init.h (PA-MOD: adapted for flipside HAL) */
-static const struct {
-    uint8_t cmd;
-    uint8_t len;
-    uint8_t data[14];
-} lcd_init_seq[] = {
-    { 0x28, 0, { 0 } },                                     /* display off */
-    { 0x11, 0, { 0 } },                                     /* sleep out */
-    { 0xFF, 120, { 0 } },                                   /* delay 120ms (cmd=0xFF special) */
-    { 0x2A, 4, { 0x00, 0x00, 0x00, 0xEF } },                /* CASET: 0-239 */
-    { 0x2B, 4, { 0x00, 0x28, 0x01, 0x17 } },                /* RASET: 40-279 (PA-MOD: verified offset) */
-    { 0xB2, 5, { 0x0C, 0x0C, 0x0C, 0x00, 0x33 } },
-    { 0x20, 0, { 0 } },                                     /* inversion off */
-    { 0xB7, 1, { 0x56 } },
-    { 0xBB, 1, { 0x18 } },
-    { 0xC0, 1, { 0x2C } },
-    { 0xC2, 1, { 0x01 } },
-    { 0xC3, 1, { 0x1F } },
-    { 0xC4, 1, { 0x20 } },
-    { 0xC6, 1, { 0x0F } },
-    { 0xD0, 2, { 0xA6, 0xA1 } },
-    { 0xE0, 14, { 0xD0, 0x0D, 0x14, 0x0B, 0x0B, 0x07, 0x3A, 0x44, 0x50, 0x08, 0x13, 0x13, 0x2D, 0x32 } },
-    { 0xE1, 14, { 0xD0, 0x0D, 0x14, 0x0B, 0x0B, 0x07, 0x3A, 0x44, 0x50, 0x08, 0x13, 0x13, 0x2D, 0x32 } },
-    { 0x36, 1, { 0x60 } },                                  /* MADCTL: quarter turn */
-    { 0x3A, 1, { 0x55 } },                                  /* RGB565 */
-    { 0xE7, 1, { 0x00 } },
-    { 0x51, 1, { 0xFF } },                                  /* brightness max */
-    { 0x21, 0, { 0 } },                                     /* inversion on */
-};
+/* LCD init table lives in flip_lcd_init.h as host-testable data:
+ * stock-proven entries (CASET/RASET/MADCTL/COLMOD/INVON) are
+ * pinned by the host test; gamma/porch/power stay UNVERIFIED. */
 
 static void lcd_delay_ms(uint32_t ms)
 {
@@ -314,21 +289,21 @@ static void lcd_delay_ms(uint32_t ms)
     while (FM1_T4_CNT - t0 < ms * 24000u) { }
 }
 
-static void lcd_init_sequence(void)
+static void flip_lcd_init_sequence(void)
 {
     /* Wrapper per pendel-bsp pa caller: 50 ms, SWRESET, 150 ms, table.
      * Table itself UNVERIFIED (see docs/hal-status.md). */
     lcd_delay_ms(50);
     lcd_write_cmd(0x01);
     lcd_delay_ms(150);
-    for (size_t i = 0; i < sizeof(lcd_init_seq) / sizeof(lcd_init_seq[0]); i++) {
-        if (lcd_init_seq[i].cmd == 0xFF) {
+    for (size_t i = 0; i < sizeof(flip_lcd_init_seq) / sizeof(flip_lcd_init_seq[0]); i++) {
+        if (flip_lcd_init_seq[i].cmd == FLIP_LCD_DELAY_CMD) {
             /* Delay special command */
-            lcd_delay_ms(lcd_init_seq[i].len);
+            lcd_delay_ms(flip_lcd_init_seq[i].len);
         } else {
-            lcd_write_cmd(lcd_init_seq[i].cmd);
-            if (lcd_init_seq[i].len > 0) {
-                lcd_write_data(lcd_init_seq[i].data, lcd_init_seq[i].len);
+            lcd_write_cmd(flip_lcd_init_seq[i].cmd);
+            if (flip_lcd_init_seq[i].len > 0) {
+                lcd_write_data(flip_lcd_init_seq[i].data, flip_lcd_init_seq[i].len);
             }
         }
     }
@@ -722,7 +697,7 @@ int flip_hal_init(void)
 
     /* Initialize SPI1 for LCD */
     spi1_init();
-    lcd_init_sequence();
+    flip_lcd_init_sequence();
 
     /* Zero audio buffers */
     for (int h = 0; h < 2; h++) {
@@ -918,12 +893,11 @@ int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const fli
     if (y + h > FLIP_LCD_HEIGHT) h = FLIP_LCD_HEIGHT - y;
     if (w == 0 || h == 0) return 0;
 
+    uint8_t caset[4], raset[4];
+    flip_lcd_window_bytes(x, y, w, h, caset, raset);
     lcd_write_cmd(0x2A);
-    uint8_t caset[4] = {0x00, (uint8_t)x, 0x00, (uint8_t)(x + w - 1)};
     lcd_write_data(caset, 4);
-
     lcd_write_cmd(0x2B);
-    uint8_t raset[4] = {0x00, (uint8_t)(y + 40), 0x00, (uint8_t)(y + h - 1 + 40)};
     lcd_write_data(raset, 4);
 
     lcd_write_cmd(0x2C);
@@ -933,11 +907,12 @@ int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const fli
 
 int flip_lcd_clear(flip_color_t color)
 {
+    uint8_t caset[4], raset[4];
+    flip_lcd_window_bytes(0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT,
+                          caset, raset);
     lcd_write_cmd(0x2A);
-    uint8_t caset[4] = {0x00, 0, 0x00, 239};
     lcd_write_data(caset, 4);
     lcd_write_cmd(0x2B);
-    uint8_t raset[4] = {0x00, 40, 0x01, 0x17};
     lcd_write_data(raset, 4);
     lcd_write_cmd(0x2C);
     for (uint32_t i = 0; i < 240; i++) {

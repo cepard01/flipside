@@ -44,12 +44,18 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   row staging, init args staged to RAM (DMA cannot read XIP),
   SWRESET + 50/150 ms wrapper delays. `FLIP_LCD_BITBANG` keeps the
   GPIO fallback (PB3/PB2 pins UNVERIFIED; real bus is PB6/PB7).
-  The ST7789-class init table is explicitly UNVERIFIED in its
-  bsp source and gamma provenance unknown. Stock-firmware
-  emulation (2026-12-22, see `stock-emulation-feasibility.md`)
-  confirms from the stock SPI1 trace: D/C on PB5, CASET 0..239,
-  RASET 40..279, MADCTL 0x60, COLMOD 0x55, INVON + DISPON — so
-  the +40 row offset and ST7789-class assumption match stock;
+  The ST7789-class init table lives in `hal/flip_lcd_init.h` as
+  host-testable data (PA-MOD pendel-bsp, MPL-2.0); gamma/porch/
+  power entries remain UNVERIFIED. Stock-firmware emulation
+  (2026-12-22, see `stock-emulation-feasibility.md`) confirms
+  from the stock SPI1 trace: D/C on PB5, CASET 0..239, RASET
+  40..279, MADCTL 0x60, COLMOD 0x55, INVON + DISPON — exactly
+  those values are pinned by the host test against the table
+  and the CASET/RASET window encoder, so the +40 row offset and
+  ST7789-class assumption match stock. That comparison also
+  caught a real bug: `flip_lcd_draw_rect` truncated the RASET
+  row end to a byte (279 -> 23) for windows ending below row
+  216; both draw paths now share the 16-bit encoder.
   ALNK TX channel 0 / RX channel 1 (ADR0/ADR1, LEN 128) likewise
   matches the HAL. Emulator consistency, not hardware proof.
   Follow-up input/DI spike (same doc): stock responds to all six

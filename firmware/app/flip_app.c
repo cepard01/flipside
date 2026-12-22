@@ -76,7 +76,7 @@ static flip_fx_params_t base_params(void)
 
 static void make_factory_preset(uint8_t slot)
 {
-    flip_fx_params_t p;
+    flip_fx_params_t p = base_params(); /* default voicing */
     const char *name = "CLEAN";
     switch (slot % FLIP_FACTORY_PRESET_COUNT) {
     case 0:
