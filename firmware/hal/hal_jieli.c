@@ -33,6 +33,16 @@
 #include <stdio.h>
 #include "flip_app.h"
 #include "flip_hal.h"
+/* Vendored from felucca-bsp (MPL-2.0): chip + Pocket AMP board layer */
+#include "fm1_cc.h"
+#include "fm1_gpio.h"
+#include "fm1_irq.h"
+#include "fm1_time.h"
+#include "pa_audio.h"
+#include "pa_input.h"
+#include "pa_lcd_hw.h"
+#include "pa_lcd_init.h"
+
 
 /* ========================================================================
  *  JieLi pi32v2 register definitions (from pendel-bsp fm1_cc.h, fm1_gpio.h, etc.)
@@ -42,45 +52,19 @@
 #define REG16(a)        (*(volatile uint16_t *)(a))
 #define REG8(a)         (*(volatile uint8_t *)(a))
 
-/* GPIO port base addresses (FM1) */
-/* GPIO: one 0x40 block per port at 0x50000 + p*0x40 (PA-MOD:
- * pendel-bsp fm1_gpio.h, MPL-2.0). An earlier 0x20-stride map here
- * addressed the wrong registers for every port except PA. */
-#define FM1_PA          0x50000u
-#define FM1_PB          0x50040u
-#define FM1_PC          0x50080u
-#define FM1_PH          0x501C0u
-
-#define FM1_OUT         0x00u
-#define FM1_IN          0x04u
-#define FM1_DIR         0x08u
-#define FM1_DIE         0x0Cu
-#define FM1_PU          0x10u
-#define FM1_PD          0x14u
-
-#define FM1_PR(port, reg)   REG32((port) + (reg))
 
 /* System / Clock */
 #define FM1_SYS_CON     REG32(0x10000u)          /* PWR_CON also at 0x10000 */
 #define FM1_CLK_CON0    REG32(0x10004u)
 #define FM1_CLK_CON1    REG32(0x10008u)
 #define FM1_CLK_CON2    REG32(0x1000Cu)
-#define FM1_T4_CNT      REG32(0x10804u)          /* TIMER4, 24 MHz free-running */
 
-/* ALNK0 (audio link) */
-#define PA_ALNK         0x12E00u
-#define PA_ALNK_CON0    REG16(PA_ALNK + 0x00u)
-#define PA_ALNK_CON1    REG16(PA_ALNK + 0x04u)
-#define PA_ALNK_CON2    REG8(PA_ALNK + 0x08u)
-#define PA_ALNK_CON3    REG8(PA_ALNK + 0x0Cu)
-#define PA_ALNK_ADR0    REG32(PA_ALNK + 0x10u)
-#define PA_ALNK_ADR1    REG32(PA_ALNK + 0x14u)
-#define PA_ALNK_LEN     REG16(PA_ALNK + 0x20u)
+
 
 #define PA_AUDIO_OUT    0x10u                    /* channel 0 (out) half done */
 #define PA_AUDIO_IN     0x20u                    /* channel 1 (in) half done */
 
-#define PA_IOMAP_CON5   REG32(0x51030u)
+
 
 /* SPI1 (LCD) - actual base from SDK */
 #define SPI1_BASE       0x11D00u
@@ -96,10 +80,10 @@
 #define SARADC_CH_BATTERY 9u  /* PC10 */
 
 /* Interrupts (from fm1_irq.h) */
-#define FM1_VEC         ((volatile uint32_t *)0x01C7FE00u)
-#define FM1_ICFG(n)     REG32(0x1EEF100u + 4u * ((n) >> 3))
-#define FM1_ILAT_CLR    REG32(0x1EEF1A4u)
-#define FM1_IRQ_ALNK0   11u
+
+
+
+
 
 #define FM1_IRQ_OFF()   __asm__ volatile("cli" ::: "memory")
 #define FM1_IRQ_ON()    __asm__ volatile("csync\n\tsti" ::: "memory")

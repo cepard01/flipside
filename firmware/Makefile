@@ -88,6 +88,7 @@ PI32_CFLAGS := $(COMMON_CFLAGS) -Os -ffreestanding -fno-builtin \
                -target pi32v2 -mcpu=r3 \
                -isystem $(JIELI_TC)/pi32v2/include \
                -I$(INCDIR) -I$(APPDIR) -I$(DSPDIR) \
+               -Ichip -Iboards/pocketamp \
                -DFLIP_CHIP_JIELI
 
 PI32_LDFLAGS := -Wl,-T,app.ld \
