@@ -3,9 +3,9 @@
  * Open-source firmware for M-VAVE / Donner Pocket AMP
  *
  * Simulates:
- *   - SPI NOR flash 1 MiB
+ *   - SPI NOR flash 1 MiB (faithful NOR semantics: 1->0 only, sector erase)
  *   - SRAM / POOL memory map
- *   - ST7789 display 240x240 RGB565 (X11 window, XPutImage)
+ *   - ST7789 display 240x240 RGB565 (X11 window)
  *   - ALNK0 I2S audio (ALSA playback, 44118 Hz, 32-frame blocks)
  *   - GPIO buttons, encoder, ADC pots (keyboard mapping)
  *   - Watchdog, timers, millis/micros
@@ -17,8 +17,10 @@
  */
 
 #define FLIP_HOST_SIM 1
-
 #define _GNU_SOURCE
+#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
 #include "flip_hal.h"
 #include "flip_app.h"
 
@@ -38,7 +40,7 @@
 #include <alsa/asoundlib.h>
 
 /* ========================================================================
- *  Emulated memory map (mirrors the chip SRAM layout)
+ *  Emulated memory map
  * ======================================================================== */
 
 static uint8_t  emu_flash[FLIP_FLASH_SIZE];
@@ -57,9 +59,17 @@ static Display   *emu_dpy = NULL;
 static Window     emu_win = 0;
 static GC         emu_gc  = 0;
 static XImage    *emu_ximg = NULL;
-static uint32_t   emu_xpix[FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT]; /* X11 pixels */
-static uint16_t   emu_fb[FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT];   /* RGB565 framebuffer */
+static uint32_t   emu_xpix[FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT];
 static int        emu_scale = 3;
+
+/* Convert RGB565 to a 24-bit X11 pixel value */
+static inline unsigned long rgb565_to_xpixel(uint16_t c565)
+{
+    int r = ((c565 >> 11) & 0x1F) * 255 / 31;
+    int g = ((c565 >>  5) & 0x3F) * 255 / 63;
+    int b = ((c565 >>  0) & 0x1F) * 255 / 31;
+    return (unsigned long)((r << 16) | (g << 8) | b);
+}
 
 /* ========================================================================
  *  Audio (ALSA)
@@ -169,7 +179,7 @@ int flip_hal_init(void)
 
     emu_gc = XCreateGC(emu_dpy, emu_win, 0, NULL);
 
-    /* XImage: 24-bit RGB, one XImage pixel per LCD pixel (scaled at display time) */
+    /* XImage: 24-bit RGB, one pixel per LCD pixel */
     emu_ximg = XCreateImage(emu_dpy, CopyFromParent, 24, ZPixmap, 0,
                             (char *)emu_xpix,
                             FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT, 8, 0);
@@ -275,14 +285,7 @@ int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     for (uint16_t row = 0; row < h; row++) {
         for (uint16_t col = 0; col < w; col++) {
             uint16_t c565 = pixels[row * w + col];
-            emu_fb[(y + row) * FLIP_LCD_WIDTH + (x + col)] = c565;
-
-            /* Convert RGB565 to X11 RGB pixel */
-            int r = ((c565 >> 11) & 0x1F) * 255 / 31;
-            int g = ((c565 >>  5) & 0x3F) * 255 / 63;
-            int b = ((c565 >>  0) & 0x1F) * 255 / 31;
-            emu_xpix[(y + row) * FLIP_LCD_WIDTH + (x + col)] =
-                (unsigned long)((r << 16) | (g << 8) | b);
+            emu_xpix[(y + row) * FLIP_LCD_WIDTH + (x + col)] = rgb565_to_xpixel(c565);
         }
     }
     return 0;
@@ -291,12 +294,9 @@ int flip_lcd_draw_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
 int flip_lcd_clear(flip_color_t color)
 {
     uint32_t total = FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT;
+    unsigned long xp = rgb565_to_xpixel(color);
     for (uint32_t i = 0; i < total; i++) {
-        emu_fb[i] = color;
-        int r = ((color >> 11) & 0x1F) * 255 / 31;
-        int g = ((color >>  5) & 0x3F) * 255 / 63;
-        int b = ((color >>  0) & 0x1F) * 255 / 31;
-        emu_xpix[i] = (unsigned long)((r << 16) | (g << 8) | b);
+        emu_xpix[i] = xp;
     }
     return 0;
 }
@@ -318,7 +318,6 @@ int flip_flash_read(uint32_t addr, uint8_t *buf, uint32_t len)
 int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
 {
     if (addr + len > FLIP_FLASH_SIZE) return -1;
-    /* NOR flash: can only clear bits (1 -> 0) */
     for (uint32_t i = 0; i < len; i++) {
         emu_flash[addr + i] &= buf[i];
     }
@@ -445,6 +444,7 @@ int main(int argc, char **argv)
 
     flip_log("emu: running. Keys: h/home p/para -/+=vol arrows=encoder ESC=quit\n");
 
+    /* Main loop: run app iterations at ~60 Hz */
     uint32_t last_ms = flip_hal_ms();
     while (emu_running) {
         emu_pump_events();
@@ -453,18 +453,14 @@ int main(int argc, char **argv)
         if (now_ms - last_ms >= 16) { /* ~60 fps UI */
             last_ms = now_ms;
 
+            flip_app_main_iter();
+
             /* Render framebuffer to screen with scaling */
-            if (emu_dpy && emu_ximg) {
+            if (emu_dpy && emu_ximg && emu_win) {
                 XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
                           0, 0, 0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT);
-                /* Scale: stretch the image to the window */
-                XDrawRectangle(emu_dpy, emu_win, emu_gc, 0, 0,
-                               FLIP_LCD_WIDTH * emu_scale - 1,
-                               FLIP_LCD_HEIGHT * emu_scale - 1);
                 XFlush(emu_dpy);
             }
-
-            flip_app_main_iter();
         }
 
         usleep(1000);
