@@ -49,8 +49,15 @@ int flip_lcd_clear(flip_color_t color)
     return 0;
 }
 int flip_lcd_backlight(uint32_t pct) { (void)pct; return 0; }
-uint32_t flip_hal_read_buttons(void) { return 0; }
-int32_t flip_hal_read_encoder_delta(void) { return 0; }
+static uint32_t stub_buttons;
+static int32_t stub_encoder;
+uint32_t flip_hal_read_buttons(void) { return stub_buttons; }
+int32_t flip_hal_read_encoder_delta(void)
+{
+    int32_t d = stub_encoder;
+    stub_encoder = 0;
+    return d;
+}
 uint32_t flip_hal_read_adc(uint32_t channel) { (void)channel; return 2048; }
 uint32_t flip_hal_read_volume_pct(void) { return 800; }
 uint32_t flip_hal_ms(void) { return 0; }
@@ -65,11 +72,49 @@ int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
 { (void)cb; (void)user_data; (void)sample_rate; (void)block_size; return 0; }
 int flip_audio_start(void) { return 0; }
 void flip_audio_stop(void) {}
+/* NOR flash stub with real 1->0 programming semantics, so the
+ * preset bank save/load paths run for real in this suite too. */
+static uint8_t stub_flash[FLIP_FLASH_SIZE];
+static bool stub_flash_ready;
+static bool stub_flash_fail_writes; /* fault injection */
+static void stub_flash_ensure(void)
+{
+    if (!stub_flash_ready) {
+        memset(stub_flash, 0xFF, sizeof(stub_flash));
+        stub_flash_ready = true;
+    }
+}
+static void stub_flash_reset(void)
+{
+    memset(stub_flash, 0xFF, sizeof(stub_flash));
+    stub_flash_ready = true;
+}
 int flip_flash_read(uint32_t addr, uint8_t *buf, uint32_t len)
-{ (void)addr; memset(buf, 0xFF, len); return 0; }
+{
+    stub_flash_ensure();
+    if (!buf || addr > FLIP_FLASH_SIZE || len > FLIP_FLASH_SIZE - addr)
+        return -1;
+    memcpy(buf, stub_flash + addr, len);
+    return 0;
+}
 int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
-{ (void)addr; (void)buf; (void)len; return 0; }
-int flip_flash_erase_sector(uint32_t addr) { (void)addr; return 0; }
+{
+    stub_flash_ensure();
+    if (stub_flash_fail_writes) return -1;
+    if (!buf || addr > FLIP_FLASH_SIZE || len > FLIP_FLASH_SIZE - addr)
+        return -1;
+    for (uint32_t i = 0; i < len; i++) stub_flash[addr + i] &= buf[i];
+    return 0;
+}
+int flip_flash_erase_sector(uint32_t addr)
+{
+    stub_flash_ensure();
+    if (addr % FLIP_FLASH_SECTOR != 0 ||
+        addr > FLIP_FLASH_SIZE - FLIP_FLASH_SECTOR)
+        return -1;
+    memset(stub_flash + addr, 0xFF, FLIP_FLASH_SECTOR);
+    return 0;
+}
 
 /* ---------------- test helpers ---------------- */
 
@@ -204,6 +249,127 @@ int main(void)
     flip_app_tap_tempo(10500);
     CHECK(flip_app_param_value(FLIP_PARAM_DELAY_MS) == 500,
           "tap tempo sets delay time");
+
+    /* Every parameter is named and readable; invalid ids are safe. */
+    {
+        bool params_ok = true;
+        for (uint8_t p = 0; p < FLIP_PARAM_COUNT; p++) {
+            const char *name = flip_app_param_name(p);
+            int v = flip_app_param_value(p);
+            if (!name || name[0] == '\0' || v < 0 ||
+                v > (p == FLIP_PARAM_DELAY_MS ? 900 : 100))
+                params_ok = false;
+        }
+        CHECK(params_ok, "all params named, values in range");
+        CHECK(strcmp(flip_app_param_name(FLIP_PARAM_COUNT), "?") == 0 &&
+              flip_app_param_value(FLIP_PARAM_COUNT) == 0,
+              "invalid param id is safe");
+    }
+
+    /* DELAY_MS editing: 10 ms per detent, clamped 30..900. */
+    flip_app_load_preset(0);
+    while (flip_app_selected_param() != FLIP_PARAM_DELAY_MS) {
+        flip_app_handle_input(FLIP_BTN_RIGHT, 0);
+        flip_app_handle_input(0, 0);
+    }
+    {
+        int ms0 = flip_app_param_value(FLIP_PARAM_DELAY_MS);
+        flip_app_handle_input(0, 2);
+        CHECK(flip_app_param_value(FLIP_PARAM_DELAY_MS) == ms0 + 20,
+              "delay ms edits 10 ms per detent");
+        flip_app_handle_input(0, -1000);
+        CHECK(flip_app_param_value(FLIP_PARAM_DELAY_MS) == 30,
+              "delay ms clamps at 30");
+        flip_app_handle_input(0, 1000);
+        CHECK(flip_app_param_value(FLIP_PARAM_DELAY_MS) == 900,
+              "delay ms clamps at 900");
+        flip_app_render_ui(); /* dirty marker + delay bar render */
+    }
+
+    /* PLUS/MINUS edit master without moving the selection. */
+    {
+        uint8_t sel = flip_app_selected_param();
+        uint32_t vol0 = flip_master_volume;
+        flip_app_handle_input(FLIP_BTN_PLUS, 0);
+        flip_app_handle_input(0, 0);
+        CHECK(flip_master_volume == vol0 + 50 &&
+              flip_app_selected_param() == sel,
+              "PLUS raises master, selection kept");
+        flip_app_handle_input(FLIP_BTN_MINUS, 0);
+        flip_app_handle_input(0, 0);
+        CHECK(flip_master_volume == vol0, "MINUS lowers master back");
+        flip_app_handle_input(FLIP_BTN_LEFT, 0);
+        flip_app_handle_input(0, 0);
+        CHECK(flip_app_selected_param() ==
+                  (uint8_t)((sel + FLIP_PARAM_COUNT - 1) %
+                            FLIP_PARAM_COUNT),
+              "LEFT selects previous parameter");
+    }
+
+    /* Save chord + bank load: edit, chord-save, navigate away and
+     * back, reboot; the stored value must survive all three. */
+    stub_flash_reset();
+    flip_app_init();
+    flip_app_load_preset(0);
+    while (flip_app_selected_param() != FLIP_PARAM_DRIVE) {
+        flip_app_handle_input(FLIP_BTN_RIGHT, 0);
+        flip_app_handle_input(0, 0);
+    }
+    flip_app_handle_input(0, 11); /* drive 25 -> 36, dirty */
+    CHECK(flip_app_preset_dirty() &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 36,
+          "edit before chord save");
+    flip_app_handle_input(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
+    flip_app_handle_input(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
+    flip_app_handle_input(0, 0);
+    CHECK(!flip_app_preset_dirty(), "LEFT+RIGHT chord saves once");
+    flip_app_handle_input(FLIP_BTN_PARA, 0);
+    flip_app_handle_input(0, 0);
+    flip_app_handle_input(FLIP_BTN_HOME, 0);
+    flip_app_handle_input(0, 0);
+    CHECK(flip_preset_slot == 0 &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 36,
+          "navigation reloads stored preset from bank");
+    flip_app_handle_input(0, 4); /* drive 40 */
+    stub_flash_fail_writes = true;
+    CHECK(flip_app_save_preset() < 0 && flip_app_preset_dirty(),
+          "flash write failure: save fails, edit kept dirty");
+    stub_flash_fail_writes = false;
+    CHECK(flip_app_save_preset() == 0, "direct save succeeds");
+    flip_app_init(); /* simulated reboot, flash persists */
+    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 40,
+          "stored preset survives reboot");
+
+    /* Corrupt bank region: closed, factory only, saves fail and
+     * nothing is erased. */
+    memset(stub_flash + FLIP_BANK_REGION_BASE, 0x00,
+           2u * FLIP_BANK_HALF_SECTORS * FLIP_FLASH_SECTOR);
+    flip_app_init();
+    CHECK(flip_app_bank() == NULL, "corrupt bank stays closed");
+    flip_app_handle_input(0, 3);
+    CHECK(flip_app_save_preset() < 0 && flip_app_preset_dirty(),
+          "save with closed bank fails, edit kept dirty");
+    flip_app_handle_input(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
+    flip_app_handle_input(0, 0);
+    CHECK(flip_preset_slot == 0, "chord with closed bank is safe");
+    stub_flash_reset();
+    flip_app_init();
+    CHECK(flip_app_bank() != NULL &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 25,
+          "blank flash formats bank, factory preset back");
+
+    /* Main iteration through the HAL stubs: buttons + encoder. */
+    stub_buttons = FLIP_BTN_PARA;
+    stub_encoder = 0;
+    CHECK(flip_app_main_iter() == 0 && flip_preset_slot == 1,
+          "main_iter navigates from HAL buttons");
+    stub_buttons = 0;
+    (void)flip_app_main_iter();
+    stub_encoder = 6;
+    (void)flip_app_main_iter();
+    CHECK(flip_app_param_value(flip_app_selected_param()) == 61,
+          "main_iter edits from HAL encoder");
+    flip_app_load_preset(0);
 
     /* ---- Base hardening: extremes must saturate, never UB ---- */
     {
