@@ -3,63 +3,101 @@
 <head>
 <meta charset="utf-8">
 <title>Flipside Pocket AMP — UI Mockup</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Righteous&display=swap" rel="stylesheet">
 <style>
   :root {
     --bg:#0F0F23; --panel:#1B1B30; --fg:#F8FAFC; --muted:#94A3B8;
     --primary:#1E1B4B; --secondary:#4338CA; --border:#312E81;
     --accent:#22C55E; --accent-fg:#0F172A;
-    --warn:#F59E0B; --destructive:#EF4444; --cyan:#07FF; --orange:#FC60;
-    --font:'Courier New', monospace;
+    --warn:#F59E0B; --destructive:#EF4444;
+    --cyan:#06B6D4; --orange:#F97316;
+    --font:'Poppins',system-ui,sans-serif; --display:'Righteous',sans-serif;
   }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{background:#0a0a14;color:var(--fg);font-family:var(--font);padding:24px}
-  h1{font-size:20px;margin-bottom:16px;color:var(--accent)}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,240px);gap:20px}
+  body{background:radial-gradient(ellipse at top,#1a1a2e 0%,#0a0a14 100%);
+    color:var(--fg);font-family:var(--font);padding:32px;min-height:100vh}
+  h1{font-family:var(--display);font-size:26px;margin-bottom:6px;
+    background:linear-gradient(90deg,var(--accent),var(--cyan));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:24px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,260px);gap:28px;justify-content:center}
   .screen{width:240px;height:240px;background:var(--bg);border:1px solid var(--border);
-    border-radius:8px;overflow:hidden;position:relative;font-size:10px;line-height:1.1}
-  .bar{height:40px;background:var(--panel);padding:6px 8px;display:flex;justify-content:space-between;align-items:flex-start}
-  .brand{color:var(--cyan);font-weight:bold;font-size:12px}
-  .brand2{color:var(--orange);font-weight:bold;font-size:12px;margin-left:4px}
-  .idx{color:var(--fg);font-size:11px}
-  .title{color:var(--fg);font-size:9px;margin-top:2px}
-  .body{padding:8px}
-  .preset{font-size:22px;font-weight:bold;color:var(--fg);margin:4px 0}
-  .dirty{color:var(--warn)}
-  .fxgrid{display:grid;grid-template-columns:repeat(4,52px);gap:6px;margin:8px 0}
-  .fx{height:15px;border-radius:2px;display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:bold}
-  .on{background:var(--cyan);color:var(--bg)}
-  .off{background:var(--muted);color:var(--fg);opacity:.5}
-  .param{color:var(--orange);font-size:12px;font-weight:bold;margin:6px 0}
-  .barrow{height:12px;background:var(--muted);border-radius:2px;overflow:hidden;margin:4px 0}
-  .barfill{height:100%;background:var(--orange)}
-  .meter{height:9px;background:var(--muted);border-radius:2px;overflow:hidden;margin:2px 0}
-  .meterfill{height:100%}
-  .foot{position:absolute;bottom:4px;left:8px;right:8px;font-size:8px;color:var(--muted)}
-  .row{padding:6px 8px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;font-size:10px}
-  .sel{background:var(--secondary);color:var(--fg)}
-  .big{font-size:28px;font-weight:bold;text-align:center;margin:12px 0}
-  .label{font-size:9px;color:var(--muted);text-align:center}
-  .leds{display:flex;gap:8px;justify-content:center;margin:8px 0}
-  .led{width:12px;height:12px;border-radius:50%;background:var(--muted)}
-  .led.on{background:var(--accent)}
-  .screen h2{position:absolute;top:4px;left:8px;font-size:11px;color:var(--accent)}
-  .stage .big{font-size:36px;color:var(--accent)}
-  .wave{height:30px;background:var(--muted);border-radius:2px;margin:8px 0;position:relative;overflow:hidden}
-  .wavefill{position:absolute;left:0;top:0;bottom:0;width:40%;background:var(--accent);opacity:.6}
-  .list{padding:4px 0}
-  .list .row{font-size:9px}
+    border-radius:14px;overflow:hidden;position:relative;font-size:11px;
+    box-shadow:0 0 0 1px rgba(67,56,202,.25), 0 12px 40px rgba(0,0,0,.6),
+               inset 0 0 60px rgba(30,27,75,.15);
+    transition:transform .2s ease, box-shadow .2s ease}
+  .screen:hover{transform:translateY(-4px);box-shadow:0 0 0 1px var(--accent),0 16px 50px rgba(34,197,94,.15)}
+  .bar{height:44px;background:linear-gradient(180deg,var(--panel),#14142a);
+    padding:8px 12px;display:flex;justify-content:space-between;align-items:flex-start;
+    border-bottom:1px solid var(--border)}
+  .brand{font-family:var(--display);font-size:15px;letter-spacing:.5px;
+    text-shadow:0 0 10px rgba(34,197,94,.6)}
+  .brand .f{color:var(--cyan)} .brand .s{color:var(--orange)}
+  .idx{font-size:10px;color:var(--muted);text-align:right}
+  .idx b{color:var(--fg)}
+  .body{padding:10px 12px}
+  .preset{font-family:var(--display);font-size:26px;font-weight:400;color:var(--fg);
+    margin:2px 0 8px;letter-spacing:1px;text-shadow:0 0 12px rgba(248,250,252,.15)}
+  .dirty{color:var(--warn);text-shadow:0 0 8px rgba(245,158,11,.6)}
+  .fxgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0}
+  .fx{height:22px;border-radius:6px;display:flex;align-items:center;justify-content:center;
+    font-size:8px;font-weight:600;letter-spacing:.5px;transition:all .2s}
+  .fx.on{background:linear-gradient(135deg,var(--secondary),var(--primary));
+    color:var(--fg);box-shadow:0 0 8px rgba(67,56,202,.5),inset 0 1px 0 rgba(255,255,255,.1)}
+  .fx.off{background:var(--muted);color:var(--muted-fg);opacity:.45}
+  .param{font-size:13px;font-weight:600;color:var(--orange);margin:8px 0 4px;
+    text-shadow:0 0 8px rgba(249,115,22,.4)}
+  .barrow{height:10px;background:var(--muted);border-radius:5px;overflow:hidden;margin:4px 0;
+    box-shadow:inset 0 1px 3px rgba(0,0,0,.4)}
+  .barfill{height:100%;background:linear-gradient(90deg,var(--orange),#fb923c);
+    box-shadow:0 0 8px rgba(249,115,22,.5)}
+  .meterrow{display:flex;align-items:center;gap:6px;font-size:9px;color:var(--muted);margin:3px 0}
+  .meter{flex:1;height:8px;background:var(--muted);border-radius:4px;overflow:hidden}
+  .meterfill{height:100%;border-radius:4px}
+  .foot{position:absolute;bottom:6px;left:12px;right:12px;font-size:8px;color:var(--muted);
+    text-align:center;letter-spacing:.3px}
+  .row{padding:7px 12px;border-bottom:1px solid rgba(49,46,129,.4);
+    display:flex;justify-content:space-between;font-size:10px;align-items:center}
+  .row.sel{background:linear-gradient(90deg,var(--secondary),transparent);color:var(--fg);
+    box-shadow:inset 3px 0 0 var(--accent)}
+  .row .tag{font-size:9px;font-weight:600;padding:2px 6px;border-radius:4px}
+  .tag.on{background:rgba(34,197,94,.15);color:var(--accent)}
+  .tag.off{background:rgba(148,163,184,.15);color:var(--muted)}
+  .big{font-family:var(--display);font-size:34px;text-align:center;margin:6px 0;
+    text-shadow:0 0 16px rgba(34,197,94,.5);letter-spacing:2px}
+  .label{font-size:9px;color:var(--muted);text-align:center;letter-spacing:1px;text-transform:uppercase}
+  .leds{display:flex;gap:10px;justify-content:center;margin:10px 0}
+  .led{width:14px;height:14px;border-radius:50%;background:var(--muted);
+    box-shadow:inset 0 1px 2px rgba(0,0,0,.5);transition:all .2s}
+  .led.on{background:var(--accent);box-shadow:0 0 12px var(--accent),inset 0 1px 2px rgba(0,0,0,.3)}
+  .wave{height:34px;background:var(--muted);border-radius:6px;margin:10px 0;position:relative;overflow:hidden}
+  .wavefill{position:absolute;left:0;top:0;bottom:0;width:42%;background:linear-gradient(90deg,var(--accent),transparent);opacity:.7}
+  .chip{display:inline-block;padding:3px 8px;border-radius:6px;font-size:8px;font-weight:600;margin:2px}
+  .chip.rec{background:rgba(239,68,68,.2);color:var(--destructive);border:1px solid var(--destructive)}
+  .chip.idle{background:var(--muted);color:var(--muted-fg)}
+  .stage .big{font-size:42px;color:var(--accent);text-shadow:0 0 24px rgba(34,197,94,.7)}
+  .stage .sub2{font-size:16px;color:var(--secondary);text-align:center;margin:2px 0}
+  .meterbar{height:8px;background:var(--muted);border-radius:4px;overflow:hidden;margin:4px 0;width:70%;display:inline-block;vertical-align:middle}
+  .meterbar .f{height:100%;background:linear-gradient(90deg,var(--cyan),#22d3ee)}
+  .meterbar.o .f{background:linear-gradient(90deg,var(--orange),#fdba74)}
+  .topbar-title{font-size:10px;color:var(--muted);margin-top:2px;letter-spacing:.5px}
+  .screen h2{position:absolute;top:4px;left:12px;font-size:11px;color:var(--accent);font-weight:600}
+  .list{padding:2px 0}
   .settings .row{font-size:9px}
+  .glow{text-shadow:0 0 10px currentColor}
 </style>
 </head>
 <body>
-<h1>Flipside Pocket AMP — UI Mockup (240×240, dark OLED)</h1>
+<h1>Flipside Pocket AMP — UI Mockup</h1>
+<p class="sub">Dark OLED design system · 240×240 · Righteous/Poppins · 9 screens</p>
 <div class="grid">
 
 <!-- HOME -->
 <div class="screen">
   <div class="bar">
-    <div><span class="brand">FLIP</span><span class="brand2">SIDE</span><div class="title">POCKET AMP</div></div>
-    <div class="idx">01/04 <span style="color:var(--accent)">BAT 78%</span></div>
+    <div><div class="brand"><span class="f">FLIP</span> <span class="s">SIDE</span></div><div class="topbar-title">POCKET AMP</div></div>
+    <div class="idx"><b>01</b>/04<br><span style="color:var(--accent)">BAT 78%</span></div>
   </div>
   <div class="body">
     <div class="preset">CLEAN <span class="dirty">*</span></div>
@@ -69,55 +107,55 @@
     </div>
     <div class="param">BASS 42</div>
     <div class="barrow"><div class="barfill" style="width:42%"></div></div>
-    <div style="display:flex;align-items:center;gap:4px;font-size:8px">IN<div class="meter" style="flex:1"><div class="meterfill" style="width:60%;background:var(--cyan)"></div></div></div>
-    <div style="display:flex;align-items:center;gap:4px;font-size:8px">OUT<div class="meter" style="flex:1"><div class="meterfill" style="width:75%;background:var(--orange)"></div></div></div>
+    <div class="meterrow">IN <div class="meter"><div class="meterfill" style="width:60%;background:var(--cyan)"></div></div></div>
+    <div class="meterrow">OUT <div class="meter"><div class="meterfill" style="width:75%;background:var(--orange)"></div></div></div>
   </div>
-  <div class="foot">H/P PRESET  L+R SAVE  ENC EDIT</div>
+  <div class="foot">H/P PRESET · L+R SAVE · ENC EDIT</div>
 </div>
 
 <!-- CHAIN -->
 <div class="screen">
-  <div class="bar"><div><span class="brand">CHAIN</span></div><div class="idx">01 CLEAN</div></div>
+  <div class="bar"><div><div class="brand">CHAIN</div></div><div class="idx"><b>01</b> CLEAN</div></div>
   <div class="list">
-    <div class="row sel"><span>&gt; FX  Noise Gate</span><span style="color:var(--accent)">ON</span></div>
-    <div class="row"><span>AMP Clean</span><span style="color:var(--accent)">ON</span></div>
-    <div class="row"><span>CAB 1x12 Open</span><span style="color:var(--accent)">ON</span></div>
-    <div class="row"><span>MOD (empty)</span><span style="color:var(--muted)">OFF</span></div>
-    <div class="row"><span>DLY Analog</span><span style="color:var(--accent)">ON</span></div>
-    <div class="row"><span>REV Room</span><span style="color:var(--accent)">ON</span></div>
+    <div class="row sel"><span>&gt; FX  Noise Gate</span><span class="tag on">ON</span></div>
+    <div class="row"><span>AMP Clean</span><span class="tag on">ON</span></div>
+    <div class="row"><span>CAB 1×12 Open</span><span class="tag on">ON</span></div>
+    <div class="row"><span>MOD (empty)</span><span class="tag off">OFF</span></div>
+    <div class="row"><span>DLY Analog</span><span class="tag on">ON</span></div>
+    <div class="row"><span>REV Room</span><span class="tag on">ON</span></div>
   </div>
-  <div class="foot">ENC scroll  PUSH edit  HOLD reorder</div>
+  <div class="foot">ENC scroll · PUSH edit · HOLD reorder</div>
 </div>
 
 <!-- PARAM EDIT -->
 <div class="screen">
-  <div class="bar"><div><span class="brand">PARAM EDIT</span></div><div class="idx">DRIVE GAIN</div></div>
-  <div class="body" style="text-align:center">
+  <div class="bar"><div><div class="brand">PARAM EDIT</div></div><div class="idx">DRIVE GAIN</div></div>
+  <div class="body" style="text-align:center;padding-top:14px">
     <div class="big">62</div>
     <div class="barrow"><div class="barfill" style="width:62%"></div></div>
-    <div style="font-size:9px;color:var(--muted);margin-top:8px">related: DRIVE TONE, DRV LEVEL</div>
-    <div style="font-size:9px;color:var(--muted)">curve: log   range 0..100</div>
+    <div style="font-size:9px;color:var(--muted);margin-top:12px">related: DRIVE TONE · DRV LEVEL</div>
+    <div style="font-size:9px;color:var(--muted)">curve: log · range 0–100</div>
   </div>
-  <div class="foot">ENC change   HOME exit   L+R save</div>
+  <div class="foot">ENC change · HOME exit · L+R save</div>
 </div>
 
 <!-- TUNER -->
 <div class="screen">
-  <div class="bar"><div><span class="brand">TUNER</span></div><div class="idx">ref 440 Hz</div></div>
-  <div class="body" style="text-align:center">
+  <div class="bar"><div><div class="brand">TUNER</div></div><div class="idx">ref 440 Hz</div></div>
+  <div class="body" style="text-align:center;padding-top:10px">
     <div class="big" style="color:var(--accent)">E2</div>
-    <div style="display:flex;align-items:center;gap:4px;font-size:8px;margin:8px 0">
+    <div style="display:flex;align-items:center;gap:6px;font-size:9px;color:var(--muted);margin:10px 0">
       <span>-50</span><div class="barrow" style="flex:1"><div class="barfill" style="width:50%;background:var(--cyan)"></div></div><span>+50</span>
     </div>
-    <div style="font-size:9px;color:var(--muted)">input: DI (pre-gate)   mute: ON</div>
+    <div style="font-size:9px;color:var(--muted)">input: DI (pre-gate) · mute: ON</div>
   </div>
-  <div class="foot">ENC push: tap ref   HOME exit</div>
+  <div class="foot">ENC push: tap ref · HOME exit</div>
 </div>
 
 <!-- METRONOME -->
 <div class="screen">
-  <div class="bar"><div><span class="brand">METRONOME</span></div><div class="idx">4/4  accent ON</div></div>
-  <div class="body" style="text-align:center">
+  <div class="bar"><div><div class="brand">METRONOME</div></div><div class="idx">4/4 · accent ON</div></div>
+  <div class="body" style="text-align:center;padding-top:8px">
     <div class="big">120</div>
     <div class="label">BPM</div>
     <div class="leds">
@@ -125,45 +163,41 @@
     </div>
     <div style="font-size:9px;color:var(--muted)">beat 1</div>
   </div>
-  <div class="foot">tap: ENC push   +/- : BPM   HOME exit</div>
+  <div class="foot">tap: ENC push · +/- : BPM · HOME exit</div>
 </div>
 
 <!-- LOOPER -->
 <div class="screen">
-  <div class="bar"><div><span class="brand">LOOPER</span></div><div class="idx">len 0:08.2  sync</div></div>
+  <div class="bar"><div><div class="brand">LOOPER</div></div><div class="idx">len 0:08.2 · sync</div></div>
   <div class="body">
     <div class="wave"><div class="wavefill"></div></div>
-    <div style="font-size:10px;color:var(--destructive);font-weight:bold;margin:4px 0">state: RECORDING</div>
-    <div style="display:flex;gap:4px;flex-wrap:wrap;margin:6px 0">
-      <span style="background:var(--accent);color:var(--bg);padding:2px 6px;border-radius:2px;font-size:8px;font-weight:bold">REC</span>
-      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">PLAY</span>
-      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">OVERDUB</span>
-      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">STOP</span>
-      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">UNDO</span>
-      <span style="background:var(--muted);padding:2px 6px;border-radius:2px;font-size:8px">CLR</span>
+    <div style="font-size:11px;color:var(--destructive);font-weight:600;margin:6px 0">state: RECORDING</div>
+    <div style="display:flex;gap:5px;flex-wrap:wrap;margin:8px 0">
+      <span class="chip rec">REC</span><span class="chip idle">PLAY</span><span class="chip idle">OVERDUB</span>
+      <span class="chip idle">STOP</span><span class="chip idle">UNDO</span><span class="chip idle">CLR</span>
     </div>
-    <div style="font-size:9px;color:var(--muted)">1/2 speed: OFF   reverse: OFF</div>
+    <div style="font-size:9px;color:var(--muted)">½ speed: OFF · reverse: OFF</div>
   </div>
   <div class="foot">HOME exit</div>
 </div>
 
 <!-- SCENE SELECT -->
 <div class="screen">
-  <div class="bar"><div><span class="brand">SCENES</span></div><div class="idx">preset 01 CLEAN</div></div>
+  <div class="bar"><div><div class="brand">SCENES</div></div><div class="idx">preset 01 CLEAN</div></div>
   <div class="list">
     <div class="row sel"><span>&gt; A  Clean (default)</span></div>
     <div class="row"><span>B  Lead burst</span></div>
     <div class="row"><span>C  Ambient</span></div>
     <div class="row"><span>D  (empty)</span></div>
   </div>
-  <div class="foot">ENC scroll  PUSH load  HOLD save  L+R morph</div>
+  <div class="foot">ENC scroll · PUSH load · HOLD save · L+R morph</div>
 </div>
 
 <!-- SETTINGS -->
 <div class="screen">
-  <div class="bar"><div><span class="brand">SETTINGS</span></div></div>
+  <div class="bar"><div><div class="brand">SETTINGS</div></div></div>
   <div class="list settings">
-    <div class="row sel"><span>&gt; Audio: input gain</span><span>+6 dB</span></div>
+    <div class="row sel"><span>&gt; Audio: input gain</span><span style="color:var(--accent)">+6 dB</span></div>
     <div class="row"><span>Audio: output level</span><span>80%</span></div>
     <div class="row"><span>Audio: noise gate</span><span>-40 dB</span></div>
     <div class="row"><span>Audio: load IR...</span><span></span></div>
@@ -171,21 +205,21 @@
     <div class="row"><span>Control: MIDI ch</span><span>1</span></div>
     <div class="row"><span>System: brightness</span><span>80%</span></div>
     <div class="row"><span>System: battery</span><span>78%</span></div>
-    <div class="row"><span>System: firmware</span><span>70d5a8f</span></div>
+    <div class="row"><span>System: firmware</span><span style="color:var(--muted)">70d5a8f</span></div>
   </div>
-  <div class="foot">ENC scroll  PUSH edit  HOME back</div>
+  <div class="foot">ENC scroll · PUSH edit · HOME back</div>
 </div>
 
 <!-- STAGE -->
 <div class="screen stage">
-  <div class="body" style="text-align:center;padding-top:40px">
+  <div style="padding:18px 12px;text-align:center">
     <div class="big">LEAD</div>
-    <div style="font-size:14px;color:var(--accent);margin:4px 0">SCENE B</div>
-    <div style="display:flex;gap:8px;justify-content:center;margin:12px 0;font-size:9px">
-      <span>IN <span style="display:inline-block;width:60px;height:8px;background:var(--muted);vertical-align:middle"><span style="display:block;width:50%;height:100%;background:var(--cyan)"></span></span></span>
-      <span>OUT <span style="display:inline-block;width:60px;height:8px;background:var(--muted);vertical-align:middle"><span style="display:block;width:70%;height:100%;background:var(--orange)"></span></span></span>
+    <div class="sub2">SCENE B</div>
+    <div style="margin:14px 0;font-size:9px;color:var(--muted)">
+      IN <span class="meterbar"><span class="f" style="width:50%"></span></span>
+      OUT <span class="meterbar o"><span class="f" style="width:70%"></span></span>
     </div>
-    <div style="font-size:10px;color:var(--muted);margin-top:8px">BPM 120   TUNER: E2 +3c</div>
+    <div style="font-size:10px;color:var(--muted);margin-top:10px">BPM 120 · TUNER: E2 +3c</div>
     <div style="font-size:9px;color:var(--muted);margin-top:4px">battery 78%</div>
   </div>
 </div>
