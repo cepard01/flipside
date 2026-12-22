@@ -214,6 +214,44 @@ int main(void)
               "q21_mul saturates");
         CHECK(flip_soft_ceiling(INT32_MIN, 1000, FLIP_Q21_ONE - 1) < 0,
               "soft_ceiling(INT32_MIN) bounded negative");
+        /* q21_sub saturates both rails, exact inside range. */
+        CHECK(flip_q21_sub(FLIP_Q21_ONE, -FLIP_Q21_ONE) == FLIP_Q21_ONE,
+              "q21_sub saturates high");
+        CHECK(flip_q21_sub(-FLIP_Q21_ONE, FLIP_Q21_ONE) == -FLIP_Q21_ONE,
+              "q21_sub saturates low");
+        CHECK(flip_q21_sub(INT32_MAX, INT32_MIN) == FLIP_Q21_ONE,
+              "q21_sub extreme inputs saturate, no overflow");
+        CHECK(flip_q21_sub(1000, 250) == 750, "q21_sub exact in range");
+        /* soft_ceiling: linear below knee, bounded/monotonic above,
+         * degenerate knee>=ceil clamps to ceil. */
+        {
+            int32_t knee = FLIP_Q21_ONE * 85 / 100;
+            int32_t ceil = FLIP_Q21_ONE - 1;
+            CHECK(flip_soft_ceiling(knee, knee, ceil) == knee,
+                  "soft_ceiling linear at knee");
+            CHECK(flip_soft_ceiling(-knee / 2, knee, ceil) == -knee / 2,
+                  "soft_ceiling linear below knee");
+            int32_t prev = knee;
+            bool mono = true, bounded = true;
+            for (int32_t x = knee; x < FLIP_Q21_ONE * 2; x += 65536) {
+                int32_t y = flip_soft_ceiling(x, knee, ceil);
+                if (y < prev) mono = false;
+                if (y > ceil) bounded = false;
+                prev = y;
+            }
+            CHECK(mono, "soft_ceiling monotonic above knee");
+            CHECK(bounded, "soft_ceiling never exceeds ceil");
+            CHECK(flip_soft_ceiling(FLIP_Q21_ONE, ceil, ceil) == ceil,
+                  "soft_ceiling degenerate range clamps to ceil");
+            CHECK(flip_soft_ceiling(-FLIP_Q21_ONE, ceil, ceil) == -ceil,
+                  "soft_ceiling degenerate range clamps negative");
+        }
+        flip_dc_blocker_t dc;
+        flip_dc_blocker_init(NULL, 0);                 /* must not crash */
+        flip_dc_blocker_init(&dc, FLIP_Q21_ONE - 1000);
+        CHECK(dc.x_prev == 0 && dc.y_prev == 0 &&
+              dc.r == FLIP_Q21_ONE - 1000,
+              "dc_blocker_init resets state, keeps r");
         flip_biquad_t bq;
         flip_biquad_init(NULL, 0, 0, 0, 0, 0);          /* must not crash */
         CHECK(flip_biquad_process(NULL, 12345) == 0, "biquad NULL guard");
