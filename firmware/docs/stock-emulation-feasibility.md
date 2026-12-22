@@ -197,7 +197,10 @@ halves / 7600 ms = LEN 128 words = 64 stereo frames per half,
 ~1.45 ms). Silence before injection is exact digital zero, so the
 stock chain adds no dither/noise floor in emulation.
 
-HAL discrepancies found by comparison (fix queued, not done here):
+HAL discrepancies found by comparison (fixed 2026-12-22, see
+hal-status.md: LEN 128 words/64-frame half with two 32-frame app
+blocks per half, sign-extended RX conversion unit-tested, PC5/PC9
+defaulting to stock levels, battery ch9 marked UNVERIFIED):
 our ALNK `LEN` is set to 32 while stock uses 128 words/half and
 our half buffer holds 64 words — LEN, buffer size and the ISR's
 32-frame block disagree with each other and with stock; the ISR

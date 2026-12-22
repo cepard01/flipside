@@ -160,6 +160,30 @@ static void render_di(double seconds, double *rms_out, int *peak_out,
 int main(void)
 {
     printf("flipside offline test\n");
+
+    /* ALNK wire conversion: 24-bit right-aligned, RX not
+     * sign-extended (bit 23 = sign, bits 31..24 zero). Negative
+     * samples must stay negative, not wrap to large positives. */
+    CHECK(flip_alnk_rx_to_q15(0x000000u) == 0, "alnk rx zero");
+    CHECK(flip_alnk_rx_to_q15(0x7FFFFFu) == 32767, "alnk rx +full scale");
+    CHECK(flip_alnk_rx_to_q15(0x800000u) == -32768, "alnk rx -full scale");
+    CHECK(flip_alnk_rx_to_q15(0xFFFFFFu) == -1, "alnk rx -1 LSB24 -> -1");
+    CHECK(flip_alnk_rx_to_q15(0xC00000u) == -16384, "alnk rx -half scale");
+    CHECK(flip_alnk_rx_to_q15(0x400000u) == 16384, "alnk rx +half scale");
+    CHECK(flip_alnk_rx_to_q15(0x000100u) == 1, "alnk rx small positive");
+    CHECK(flip_alnk_rx_to_q15(0xFFFF00u) == -1, "alnk rx small negative");
+    /* TX: Q15 << 7 (-6 dBFS headroom in the 24-bit range). */
+    CHECK(flip_alnk_q15_to_tx(0) == 0, "alnk tx zero");
+    CHECK(flip_alnk_q15_to_tx(32767) == 0x3FFF80, "alnk tx +full scale");
+    CHECK(flip_alnk_q15_to_tx(-32768) == -0x400000, "alnk tx -full scale");
+    CHECK(flip_alnk_q15_to_tx(-1) == -128, "alnk tx -1");
+    /* Round trip Q15 -> TX word -> RX conversion halves amplitude
+     * (the -6 dBFS headroom), sign preserved both ways. */
+    CHECK(flip_alnk_rx_to_q15((uint32_t)flip_alnk_q15_to_tx(16384) & 0xFFFFFFu)
+              == 8192, "alnk round trip positive");
+    CHECK(flip_alnk_rx_to_q15((uint32_t)flip_alnk_q15_to_tx(-16384) & 0xFFFFFFu)
+              == -8192, "alnk round trip negative");
+
     flip_app_init();
     CHECK(flip_app_preset_count() >= 4, "at least 4 factory presets");
 

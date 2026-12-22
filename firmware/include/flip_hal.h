@@ -24,11 +24,33 @@
 /* Native sample rate of the hardware (44118 Hz on the real Pocket AMP) */
 #define FLIP_SAMPLE_RATE      44118u
 
-/* Audio block size (frames per channel) */
+/* Audio block size (frames per channel). The chip ALNK DMA half is
+ * 64 frames (LEN 128 words, as stock); the HAL ISR runs two of
+ * these blocks per half, so host and chip share this contract. */
 #define FLIP_BLOCK_SIZE       32u
 
 /* Audio sample: Q15 fixed-point in host pipeline, Q21 internally in DSP */
 typedef int16_t flip_sample_t;
+
+/* ALNK wire format (chip HAL only; kept here so host tests cover it):
+ * samples are 24-bit, right-aligned in int32. RX arrives NOT
+ * sign-extended (bits 31..24 zero, bit 23 is the sign) — verified on
+ * a unit by pendel-bsp (MPL-2.0, pa_audio.h) and consistent with the
+ * stock-firmware DI spike (docs/stock-emulation-feasibility.md).
+ * Shifting the raw word right without sign extension turns negative
+ * samples into large positives, so sign-extend from bit 23 first,
+ * then drop the low 8 bits to reach Q15. TX is Q15 << 7: full-scale
+ * Q15 lands at -6 dBFS of the 24-bit range, deliberate headroom
+ * (same convention as pendel-bsp). */
+static inline int16_t flip_alnk_rx_to_q15(uint32_t raw)
+{
+    return (int16_t)((int32_t)(raw << 8) >> 16);
+}
+
+static inline int32_t flip_alnk_q15_to_tx(int16_t sample)
+{
+    return (int32_t)sample * 128;   /* << 7 without shifting negatives */
+}
 
 /* ========================================================================
  *  Audio callbacks (implemented by the app)

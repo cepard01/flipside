@@ -28,10 +28,13 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   references in its disassembly. UNVERIFIED on hardware.
 - P33 mailbox + watchdog arm/feed/stop (PA-MOD `fm1_sys.h`).
 - SARADC (PA-MOD `fm1_adc.h`): CON 0x13100 / RES 0x13104 — note
-  0x13E00 is the P33 mailbox, not the ADC. Volume PA10 ch2,
-  battery PC10 ch9, SDK divider/delay, 10-bit, timeout keeps the
-  last value, analog pins with DIE/pulls off. Battery scaling is
-  provisional (RE notes: thresholds uncalibrated).
+  0x13E00 is the P33 mailbox, not the ADC. Volume PA10 ch2
+  (confirmed vs stock: ch2 sweep moved the stock volume overlay),
+  battery PC10 ch9 **UNVERIFIED** (RE notes only; driving ch9 in
+  the stock spike changed nothing visible — cached/thresholded or
+  wrong channel), SDK divider/delay, 10-bit, timeout keeps the
+  last value, analog pins with DIE/pulls off. Battery channel and
+  scaling are provisional until hardware confirms them.
 - SPI1 hardware + DMA LCD (PA-MOD `pa_lcd_hw.h`, verified on unit
   there): CON 0x4021, BAUD 1, cmd via BUF, data via ADR/CNT DMA,
   done bit15 / clear bit14, timeout counter, RGB565 byte-swapped

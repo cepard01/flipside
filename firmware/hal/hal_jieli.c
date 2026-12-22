@@ -7,13 +7,15 @@
  *   Flash: 1 MiB SPI NOR (Puya P25Q80, JEDEC 0x856014), 3-byte addressing
  *   Audio: ALNK0 I2S-like on Port A
  *     PA4 MCLK, PA5 SCLK, PA6 LRCK, PA7 DAT0 (out), PA8 DAT1 (in)
- *     24-bit samples, 44118 Hz, 32-frame half-buffers (64 frames double-buffered)
+ *     24-bit samples, 44118 Hz, 64-frame half-buffers (128 words/half,
+ *     LEN=128, matching stock; ISR runs 2x FLIP_BLOCK_SIZE per half)
  *     IRQ 11 (FM1_IRQ_ALNK0)
  *   Display: ST7789 240x240 RGB565, SPI1
  *     CS PB1, DC PB5, Backlight PA9 (active-low)
  *     MADCTL 0x60, RASET rows 40-279
  *   Controls: 6 buttons (PH6, PH8, PH9, PA0, PA1, PA3 active-low)
- *     Encoder PC0/PC1, Volume pot PA10 (SARADC ch2), Battery PC10 (SARADC ch9)
+ *     Encoder PC0/PC1, Volume pot PA10 (SARADC ch2, confirmed vs stock),
+ *     Battery PC10 (SARADC ch9, UNVERIFIED: stock UI did not confirm it)
  *   USB Device FS: MIDI EP1, CDC EP2/3, UAC EP4
  *   Watchdog: P33 (FM1_P3_WDT_CON=0x80, clear key 0x5A)
  *   System clock: 24 MHz crystal, stock ~360 MHz (PLL1 540 MHz * 2/3)
@@ -92,7 +94,7 @@
 #define SARADC_RES      REG32(0x13104u)
 #define FM1_WLA_CON0    REG32(0x11900u)
 #define SARADC_CH_VOLUME 2u   /* PA10 */
-#define SARADC_CH_BATTERY 9u  /* PC10 */
+#define SARADC_CH_BATTERY 9u  /* PC10, UNVERIFIED (see SARADC note below) */
 
 /* Interrupts (from fm1_irq.h) */
 #define FM1_VEC         ((volatile uint32_t *)0x01C7FE00u)
@@ -133,13 +135,22 @@ static void saradc_poll(void);
 static void fm1_wdt_stop(void);
 
 /* ========================================================================
- *  Audio double-buffer (32-frame half, 2 halves = 64 frames, stereo int32)
+ *  Audio double-buffer: 64-frame half (128 stereo int32 words), 2 halves.
+ *  Stock trace (docs/stock-emulation-feasibility.md) and pendel-bsp
+ *  (44118/64*2 IRQ/s) agree: ALNK LEN is in words per half = 128.
+ *  The app/host contract stays FLIP_BLOCK_SIZE (32) frames; the ISR
+ *  runs the callback twice per half, so emulator and chip see the
+ *  same block geometry and only the DMA half (~1.45 ms) matches stock.
  * ======================================================================== */
-#define AUDIO_HALF_FRAMES  32u
-#define AUDIO_BUF_WORDS    (AUDIO_HALF_FRAMES * 2u * 2u)  /* stereo int32 per half */
+#define AUDIO_HALF_FRAMES  64u
+#define AUDIO_HALF_WORDS   (AUDIO_HALF_FRAMES * 2u)  /* stereo int32 words */
+_Static_assert(AUDIO_HALF_FRAMES % FLIP_BLOCK_SIZE == 0,
+               "ALNK half must hold whole app blocks");
+_Static_assert(AUDIO_HALF_WORDS == 128u,
+               "ALNK LEN must match stock 128 words/half");
 
-static int32_t audio_out_buf[2][AUDIO_BUF_WORDS / 2];
-static int32_t audio_in_buf[2][AUDIO_BUF_WORDS / 2];
+static int32_t audio_out_buf[2][AUDIO_HALF_WORDS];
+static int32_t audio_in_buf[2][AUDIO_HALF_WORDS];
 
 static flip_audio_cb_t audio_cb = NULL;
 static void *audio_user_data = NULL;
@@ -628,23 +639,33 @@ static void audio_isr(void)
         PA_ALNK_CON2 |= 1u << 0;
         half = ((PA_ALNK_CON0 >> 12) & 1u) ^ 1u;
         if (audio_cb && audio_user_data) {
-            int16_t in_l[AUDIO_HALF_FRAMES];
-            int16_t in_r[AUDIO_HALF_FRAMES];
-            int16_t out_l[AUDIO_HALF_FRAMES];
-            int16_t out_r[AUDIO_HALF_FRAMES];
+            /* One 64-frame DMA half = whole FLIP_BLOCK_SIZE blocks,
+             * the same contract the emulator pumps. */
+            for (uint32_t base = 0; base < AUDIO_HALF_FRAMES;
+                 base += FLIP_BLOCK_SIZE) {
+                int16_t in_l[FLIP_BLOCK_SIZE];
+                int16_t in_r[FLIP_BLOCK_SIZE];
+                int16_t out_l[FLIP_BLOCK_SIZE];
+                int16_t out_r[FLIP_BLOCK_SIZE];
 
-            for (uint32_t i = 0; i < AUDIO_HALF_FRAMES; i++) {
-                int32_t sample = audio_in_buf[half][i * 2];
-                in_l[i] = (int16_t)((sample >> 9) & 0xFFFF);
-                sample = audio_in_buf[half][i * 2 + 1];
-                in_r[i] = (int16_t)((sample >> 9) & 0xFFFF);
-            }
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                    uint32_t f = base + i;
+                    in_l[i] = flip_alnk_rx_to_q15(
+                        (uint32_t)audio_in_buf[half][f * 2]);
+                    in_r[i] = flip_alnk_rx_to_q15(
+                        (uint32_t)audio_in_buf[half][f * 2 + 1]);
+                }
 
-            audio_cb(in_l, in_r, out_l, out_r, AUDIO_HALF_FRAMES, audio_user_data);
+                audio_cb(in_l, in_r, out_l, out_r, FLIP_BLOCK_SIZE,
+                         audio_user_data);
 
-            for (uint32_t i = 0; i < AUDIO_HALF_FRAMES; i++) {
-                audio_out_buf[half][i * 2] = ((int32_t)out_l[i]) << 7;
-                audio_out_buf[half][i * 2 + 1] = ((int32_t)out_r[i]) << 7;
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                    uint32_t f = base + i;
+                    audio_out_buf[half][f * 2] =
+                        flip_alnk_q15_to_tx(out_l[i]);
+                    audio_out_buf[half][f * 2 + 1] =
+                        flip_alnk_q15_to_tx(out_r[i]);
+                }
             }
         }
     }
@@ -685,18 +706,28 @@ int flip_hal_init(void)
 
     /* Zero audio buffers */
     for (int h = 0; h < 2; h++) {
-        for (uint32_t i = 0; i < AUDIO_BUF_WORDS / 2; i++) {
+        for (uint32_t i = 0; i < AUDIO_HALF_WORDS; i++) {
             audio_out_buf[h][i] = 0;
             audio_in_buf[h][i] = 0;
         }
     }
 
-    /* Power enables (PC5..PC9 high) */
+    /* PC5..PC9 outputs at the stock levels: PC OUT 0x1C0 (PC6/PC7/PC8
+     * high, PC5/PC9 low) in the stock trace. pendel-bsp drives all
+     * five high as UNVERIFIED "enables" (probably button LEDs);
+     * driving undocumented enables high on faith is exactly what the
+     * stock comparison refuted for PC5/PC9, so default to stock.
+     * FLIP_PC5_PC9_HIGH restores the all-high variant for a bench
+     * test once hardware + backup exist; never the default. */
     for (int b = 5; b <= 9; b++) {
         FM1_PR(FM1_PC, FM1_DIE) |= (1u << b);
-        FM1_PR(FM1_PC, FM1_OUT) |= (1u << b);
         FM1_PR(FM1_PC, FM1_DIR) &= ~(1u << b);
     }
+    FM1_PR(FM1_PC, FM1_OUT) =
+        (FM1_PR(FM1_PC, FM1_OUT) & ~(0x1Fu << 5)) | (0x7u << 6);
+#ifdef FLIP_PC5_PC9_HIGH
+    FM1_PR(FM1_PC, FM1_OUT) |= (1u << 5) | (1u << 9);
+#endif
 
     /* PA2 low during link start */
     FM1_PR(FM1_PA, FM1_DIR) &= ~(1u << 2);
@@ -722,7 +753,7 @@ int flip_hal_init(void)
     PA_ALNK_CON0 |= 0x100u;
     PA_ALNK_CON0 |= 0x80u;
     PA_ALNK_CON0 &= ~0x40u;
-    PA_ALNK_LEN = AUDIO_HALF_FRAMES;
+    PA_ALNK_LEN = AUDIO_HALF_WORDS;  /* words/half, stock = 128 */
     PA_ALNK_CON0 &= ~0x400u;
     PA_ALNK_CON0 &= ~0x200u;
     FM1_CLK_CON2 &= 0xFFFFF0FFu;
@@ -1204,8 +1235,13 @@ uint32_t flip_hal_ms(void)
  * (MPL-2.0). CON bits: [2:0] clock divider (SDK: 6), bit3 set,
  * bit4 enable, bit6 start/clear, bit7 pending, [11:8] channel,
  * [15:12] start delay (SDK: 15). 10-bit result in RES[9:0].
- * Channels: volume pot PA10 = ch2, battery PC10 = ch9 (RE notes).
- * UNVERIFIED on flipside hardware; battery scaling provisional. */
+ * Channels: volume pot PA10 = ch2 (CONFIRMED against stock: ch2
+ * sweep moved the stock master-volume overlay, 2026-12-22 spike).
+ * Battery PC10 = ch9 is UNVERIFIED: RE notes only, and driving ch9
+ * in the stock spike produced no visible battery-icon change (may
+ * be cached/thresholded, or the channel differs). Treat
+ * adc_values[3] as provisional until hardware confirms it; battery
+ * scaling is likewise provisional. */
 static int32_t saradc_read(uint32_t ch)
 {
     uint32_t con = 6u | 8u | (15u << 12);   /* SDK divider/delay */
@@ -1229,9 +1265,10 @@ static int32_t saradc_read(uint32_t ch)
 }
 
 /* Poll volume + battery into adc_values (scaled 10-bit -> 12-bit to
- * match flip_hal_read_volume_pct's /4095). adc_values[2] = volume,
- * adc_values[3] = battery. Called from flip_hal_run's loop; a failed
- * conversion keeps the previous value. */
+ * match flip_hal_read_volume_pct's /4095). adc_values[2] = volume
+ * (ch2 confirmed), adc_values[3] = battery (ch9 UNVERIFIED, see
+ * above). Called from flip_hal_run's loop; a failed conversion
+ * keeps the previous value. */
 static void saradc_poll(void)
 {
     int32_t v = saradc_read(SARADC_CH_VOLUME);
