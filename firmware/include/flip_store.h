@@ -23,16 +23,38 @@ extern "C" {
 #define FLIP_STORE_MAX_RECORDS 16
 #define FLIP_STORE_MAX_PAYLOAD 1024
 
+/* Flash backend: read/program/erase one sector. program() must
+ * implement NOR 1->0 semantics and may reject writes crossing a
+ * hardware page boundary (the HAL backend chunks at 256 B). All
+ * return 0 on success, <0 on error; a program error mid-record is
+ * treated exactly like power loss (old record stays readable). */
 typedef struct {
-    uint8_t *flash;          /* caller-owned NOR image */
+    int (*read)(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len);
+    int (*program)(void *ctx, uint32_t addr, const uint8_t *buf,
+                   uint32_t len);
+    int (*erase_sector)(void *ctx, uint32_t addr);
+    void *ctx;
+} flip_store_backend_t;
+
+typedef struct {
+    flip_store_backend_t backend;
+    uint8_t *flash;          /* RAM-image backend state (init only) */
     uint32_t flash_size;
     uint32_t region_base;    /* user-data region start */
     uint32_t fault_after;    /* fault injection: bytes until power loss,
                                 UINT32_MAX = no fault (tests only) */
 } flip_store_t;
 
+/* RAM NOR image backend (tests / simulated flash). */
 int flip_store_init(flip_store_t *s, uint8_t *flash, uint32_t flash_size,
                     uint32_t region_base);
+/* Caller backend (real HAL flash, fault wrappers, ...). flash_size
+ * is the backend address space size used for bounds checks. */
+int flip_store_init_backend(flip_store_t *s,
+                            const flip_store_backend_t *backend,
+                            uint32_t flash_size, uint32_t region_base);
+/* HAL flash backend (flip_flash_*), page-chunked programming. */
+int flip_store_init_hal(flip_store_t *s, uint32_t region_base);
 /* Write payload as record id (0..15). Atomic vs power loss. 0 ok. */
 int flip_store_write(flip_store_t *s, uint8_t id,
                      const uint8_t *payload, uint32_t len);

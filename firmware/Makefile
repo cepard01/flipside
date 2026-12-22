@@ -52,6 +52,7 @@ endif
 HOST_SRCS := \
 	$(APPDIR)/flip_app.c \
 	$(APPDIR)/flip_store.c \
+	$(APPDIR)/flip_store_hal.c \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
@@ -84,6 +85,7 @@ PI32_LDFLAGS := -T app.ld -nostdlib -lc -lm -lcompiler_rt
 CROSS_SRCS := \
 	$(APPDIR)/flip_app.c \
 	$(APPDIR)/flip_store.c \
+	$(APPDIR)/flip_store_hal.c \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
@@ -132,6 +134,7 @@ $(BUILDDIR)/cross/%.o: %.c
 # ---------- Offline test (no X11/ALSA needed) ----------
 TEST_BIN := $(BUILDDIR)/flip_test
 TEST_SRCS := $(APPDIR)/flip_app.c $(APPDIR)/flip_store.c \
+             $(APPDIR)/flip_store_hal.c \
              $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
              $(DSPDIR)/flip_param.c \
              tests/flip_test.c
@@ -151,9 +154,21 @@ $(HAL_TEST_BIN): $(HAL_TEST_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(HAL_TEST_SRCS) \
 	    $(HOST_LDFLAGS)
 
-test: $(TEST_BIN) $(HAL_TEST_BIN)
+# Store-over-HAL integration: atomic records through the real
+# emulator flash backend, power loss at every programmed byte.
+STORE_HAL_BIN := $(BUILDDIR)/flip_store_hal_test
+STORE_HAL_SRCS := $(EMUDIR)/flip_emu.c $(APPDIR)/flip_store.c \
+                  $(APPDIR)/flip_store_hal.c $(DSPDIR)/flip_param.c \
+                  tests/flip_store_hal_test.c
+$(STORE_HAL_BIN): $(STORE_HAL_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(STORE_HAL_SRCS) \
+	    $(HOST_LDFLAGS)
+
+test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN)
 	./$(TEST_BIN)
 	./$(HAL_TEST_BIN)
+	./$(STORE_HAL_BIN)
 	python3 tools/test_make_fwsc.py
 
 # Sanitizers: ASan+UBSan host test (memory safety / UB gate).
@@ -169,9 +184,16 @@ $(HAL_SAN_BIN): $(HAL_TEST_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(HAL_TEST_SRCS) $(HOST_LDFLAGS)
-test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN)
+STORE_HAL_SAN_BIN := $(BUILDDIR)/flip_store_hal_test_san
+$(STORE_HAL_SAN_BIN): $(STORE_HAL_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(STORE_HAL_SRCS) $(HOST_LDFLAGS)
+test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN)
 	./$(SAN_BIN)
 	./$(HAL_SAN_BIN)
+	./$(STORE_HAL_SAN_BIN)
 
 # Coverage (gcov): builds instrumented test, prints line coverage.
 coverage: $(TEST_SRCS)
@@ -196,7 +218,7 @@ analyze:
 	if echo 'int main(void){return 0;}' | \
 	    $(CC) -fanalyzer -x c - -c -o /dev/null >/dev/null 2>&1; then \
 	    echo "analyze: gcc -fanalyzer over portable + emu + tests"; \
-	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c; do \
+	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c; do \
 	        $(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -fanalyzer -Werror \
 	            -c $$f -o /dev/null || exit 1; \
 	    done; \
