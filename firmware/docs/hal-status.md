@@ -61,11 +61,11 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   Follow-up input/DI spike (same doc): stock responds to all six
   buttons + encoder + volume pot ch2 on exactly the HAL pins
   (GPIO DIR/DIE/PU trace matches), DI sine on RX reaches TX within
-  ~1-2 halves. Queued HAL fixes from that comparison: ALNK LEN 32
-  vs stock 128 words/half (and our 64-word half buffer / 32-frame
-  ISR block), RX sample conversion vs the not-sign-extended 24-bit
-  format, PC5/PC9 driven high here but low in stock (PC OUT 0x1C0),
-  battery ch9 unconfirmed.
+  ~1-2 halves. The HAL discrepancies from that comparison are
+  fixed: ALNK LEN 128 words/half with 64-frame half buffers (ISR
+  runs 2x 32-frame app blocks), RX conversion sign-extends bit 23,
+  PC5/PC9 default to stock levels (PC OUT 0x1C0). Battery SARADC
+  ch9 remains UNVERIFIED (stock UI did not confirm it).
 - `flip_hal_ms/us` from TIMER4 (24 MHz) with a 64-bit epoch
   accumulated in `flip_hal_run` and on every read, so the raw
   ~179 s counter wrap never reaches callers (only the documented

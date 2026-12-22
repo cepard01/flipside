@@ -59,8 +59,10 @@ Symbol audit of that `.bss`:
 
 After: `fb` and `flip_fx` are placed in `.pool` (section attribute,
 chip build only; host is a no-op), reverb buffers are exact-length
-flat arrays (-1,992 B), `.data/.bss` sit in the 72 KiB RAM window
-with >70 KiB free, and POOL keeps ~158 KiB free for future IR,
+flat arrays (-1,992 B). Measured cross ELF 2026-12-22 (main
+0400eb3): `.text` 37,908 B, `.ram_text` 2,412 B, `.data` 24 B,
+`.bss` 5,020 B in the 72 KiB RAM window, `.pool` 210,048 B of
+368 KiB — 166,784 B pool free for future IR,
 looper or morph state. The 900 ms delay maximum and the full
 framebuffer are kept: both fit honestly, so no musical or UI
 tradeoff was needed. If POOL pressure appears later, the documented

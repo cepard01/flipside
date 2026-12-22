@@ -28,7 +28,7 @@ bring-up to prove).
 | Scenes/snapshots | interface | Scene = parameter snapshot set inside preset schema; tails preserved by graph design. |
 | Backup/restore | interface | Storage base: CRC + version + atomic update + rollback on simulated NOR, corruption-tested. |
 | Battery / power states | research | HAL hooks reserved; real fuel-gauge/sleep behavior needs hardware facts. |
-| Firmware update (.fwsc) | research | Packager + verifier + NOR simulation base-ready; SFC encryption unknown — flashing blocked, see flash-safety.md. |
+| Firmware update (.fwsc) | research | Packager + verifier + NOR simulation base-ready; SFC codec implemented opt-in (`--encrypt`, documented formula) but unproven — no captured vector, container is not vendor UFW, flashing blocked, see flash-safety.md / sfc-research-notes.md. |
 
 ## Panel behavior vs the stock trace
 
@@ -64,13 +64,20 @@ suite, in FLIPSIDE's own UI language — not a stock-UI clone.
   full chain + 60 s long-run test in ~1 s wall (host CPU, not chip).
   Chip CPU per block is **unmeasured** until pi32v2 cross-build +
   hardware; no feature may assume it.
-- RAM: `flip_fx_chain_t` a few tens of KiB static (delay 900 ms int16
-  = ~79 KiB is the largest single buffer). Preset bank in RAM: schema
-  v1 preset <= 256 B, 128 presets = 32 KiB if fully resident (or
-  load-on-demand from flash).
-- Flash 1 MiB: head 16 KiB, app image <= 0x61000 (ends before the
-  preset bank at `[0x65000,0xA5000)`), OTA staging 0xB8000. No IR
-  region yet: the VM area is too small for the bank, let alone IRs.
+- RAM (cross ELF measured 2026-12-22, main 0400eb3): SRAM 512 KiB
+  partitioned (docs/memory-map.md). `.pool` 210,048 B of 368 KiB
+  (framebuffer 115,200 + DSP chain, delay 900 ms int16 = 79,412 B
+  largest single buffer), 166,784 B pool free; `.data` 24 B +
+  `.bss` 5,020 B in the 72 KiB RAM window; `.ram_text` 2,412 B of
+  24 KiB. Presets are load-on-demand: only the current preset is
+  resident, serialized schema v1 record 768 B, bank index ~1 KiB.
+  Portable host proxy (check_base gate): text 35,552 / 36,864 B,
+  data 968 / 1,536 B, BSS 212,270 / 327,680 B.
+- Flash 1 MiB: head 16 KiB, app area `[0x4000,0xA5000)` =
+  659,456 B, load image gate 397,312 B (must end before the preset
+  bank at `[0x65000,0xA5000)`), cross binary measured 40,344 B
+  (`.text` 37,908 B), OTA staging 0xB8000. No IR region yet: the
+  VM area is too small for the bank, let alone IRs.
 - Latency: ~1.45 ms block in/out + codec; graph crossfades <= 5 ms.
 
 ## Honest limits

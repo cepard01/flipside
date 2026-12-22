@@ -14,16 +14,19 @@ Background and where the numbers below come from:
 
 The current `.fwsc` packager (`firmware/tools/make_fwsc.py`) produces a
 package that is **NOT yet verified installable on real hardware**. In
-particular, **SFC encryption is not implemented/verified** in it: the app
-area on a real unit is SFC-encrypted with chip key `0x980F` (see layout
-below), and until the packager's output has been proven to match what the
-boot ROM / loader expects, its `.fwsc` files are for inspection and
+particular, the **SFC codec is implemented opt-in (`--encrypt`,
+documented formula) but unproven**: no captured vector proves it
+byte-for-byte and the container is not vendor UFW
+(`sfc-research-notes.md`). The app area on a real unit is
+SFC-encrypted with chip key `0x980F` (see layout below), and until
+the packager's output has been proven to match what the boot ROM /
+loader expects, its `.fwsc` files are for inspection and
 emulator/host testing only.
 
 **Do not flash `make_fwsc.py` output to a real Pocket AMP yet.** This
-warning stays until SFC encryption is implemented and the resulting package
-is verified installable — and even then, only with the full backup and
-checklist below.
+warning stays until the SFC codec is proven against a captured
+vector and the resulting package is verified installable — and
+even then, only with the full backup and checklist below.
 
 ---
 
