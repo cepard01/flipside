@@ -6,6 +6,7 @@
  * License: GPL-3.0-only (see LICENSE)
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "flip_hal.h"
 #include "flip_app.h"
@@ -115,6 +116,21 @@ static snapshot_t run_soak(bool *invariants_ok)
     snap.frame_hash = flip_emu_frame_hash();
     flip_hal_deinit();
     return snap;
+}
+
+/* Golden frame hashes: exact UI regression pins for the key
+ * states. Any intentional UI change must regenerate them:
+ *   FLIP_PRINT_GOLDEN=1 ./build/flip_scripted_input_test | grep golden
+ * then paste the printed values below and say why in the commit.
+ * A hash change without a UI change is a rendering regression. */
+static void check_golden(const char *name, uint32_t expected)
+{
+    uint32_t got = flip_emu_frame_hash();
+    if (getenv("FLIP_PRINT_GOLDEN"))
+        printf("  golden %s 0x%08xu\n", name, got);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "golden frame: %s", name);
+    CHECK(got == expected, msg);
 }
 
 int main(void)
@@ -254,6 +270,28 @@ int main(void)
               "tap schedule: PRESS + RELEASE, no LONG_PRESS");
     }
     flip_emu_set_virtual_clock(false);
+
+    /* Golden frames: each preset, dirty marker, param edit. */
+    flip_emu_set_headless(true);
+    (void)flip_hal_init();
+    flip_app_init();
+    step(0, 0);
+    check_golden("preset0-clean", 0x97fb8df7u);
+    tap(FLIP_BTN_PARA);
+    check_golden("preset1-crunch", 0x2a37c56bu);
+    tap(FLIP_BTN_PARA);
+    check_golden("preset2-highgain", 0x542be068u);
+    tap(FLIP_BTN_PARA);
+    check_golden("preset3-lead", 0x8f7b7cdfu);
+    tap(FLIP_BTN_PARA); /* wraps to preset 0, clean again */
+    check_golden("preset0-wrapped", 0x97fb8df7u);
+    step(0, 1); /* encoder edit: dirty "*" appears */
+    CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
+    check_golden("preset0-dirty", 0x1e3953ffu);
+    tap(FLIP_BTN_RIGHT); /* select BASS */
+    step(0, 5);
+    check_golden("param-edit-bass", 0xed3a47efu);
+    flip_hal_deinit();
 
     bool inv_a = false, inv_b = false;
     snapshot_t soak_a = run_soak(&inv_a);

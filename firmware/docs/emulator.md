@@ -55,6 +55,24 @@ out-of-window misses, and scaling with window size. The X11 drawing
 itself is UNVERIFIED without a display in CI; headless mode is
 unaffected.
 
+## Golden frame hashes
+
+The scripted-input suite pins exact FNV-1a frame hashes for the
+key UI states: each factory preset, the wrapped-around clean
+preset (must equal the first), the dirty `*` marker after an
+encoder edit, and a parameter edit on a non-default selection.
+Rendering is headless and deterministic, so any hash change is a
+UI change or a rendering regression. To regenerate after an
+intentional UI change:
+
+```
+make build/flip_scripted_input_test
+FLIP_PRINT_GOLDEN=1 ./build/flip_scripted_input_test | grep golden
+```
+
+Paste the printed values into `tests/flip_scripted_input_test.c`
+and say why in the commit message.
+
 ## Determinism hooks (tests)
 
 `emu/flip_emu.h`: scripted buttons/encoder (saturating, masked),
