@@ -46,6 +46,8 @@ void flip_emu_advance_ms(uint32_t ms);
 /* Headless audio evidence: FNV-1a hash of every pumped output
  * sample and the pumped block count since init. Without a playback
  * device the pump runs a fixed cadence, so both are deterministic. */
+void flip_emu_inject_volume_pct(uint32_t pct);
+void flip_emu_inject_adc(uint32_t channel, uint32_t value);
 void flip_emu_set_tone(bool enabled);
 uint32_t flip_emu_pump_audio(uint32_t blocks);
 uint32_t flip_emu_audio_hash(void);

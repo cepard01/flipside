@@ -211,13 +211,18 @@ $(BANK_APP_BIN): $(BANK_APP_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(BANK_APP_SRCS) \
 	    $(HOST_LDFLAGS)
 
-test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN)
+test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(HOST_BIN)
 	./$(TEST_BIN)
 	./$(HAL_TEST_BIN)
 	./$(STORE_HAL_BIN)
 	./$(SCRIPT_BIN)
 	./$(BANK_APP_BIN)
 	python3 tools/test_make_fwsc.py
+	@python3 -c "import wave,math,struct; w=wave.open('$(BUILDDIR)/di_test.wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(44100); w.writeframes(b''.join(struct.pack('<h',int(12000*math.sin(2*math.pi*110*i/44100)*math.exp(-i/22050))) for i in range(22050))); w.close()"
+	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render1.wav --preset 1 > $(BUILDDIR)/render1.log
+	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render2.wav --preset 1 > $(BUILDDIR)/render2.log
+	cmp $(BUILDDIR)/render1.wav $(BUILDDIR)/render2.wav
+	grep -q "hash" $(BUILDDIR)/render1.log && echo "ok: DI render deterministic (byte-identical)"
 
 # Sanitizers: ASan+UBSan host test (memory safety / UB gate).
 SAN_BIN := $(BUILDDIR)/flip_test_san

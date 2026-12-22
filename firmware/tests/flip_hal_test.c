@@ -242,6 +242,16 @@ static void test_audio_and_input(void)
     CHECK(flip_hal_read_encoder_delta() == INT32_MIN,
           "encoder accumulation saturates at INT32_MIN");
 
+    /* Pot/ADC injection clamps to hardware ranges. */
+    flip_emu_inject_volume_pct(5000);
+    CHECK(flip_hal_read_volume_pct() == 1000, "volume injection clamps");
+    flip_emu_inject_volume_pct(250);
+    CHECK(flip_hal_read_volume_pct() == 250, "volume injection exact");
+    flip_emu_inject_adc(1, 99999);
+    CHECK(flip_hal_read_adc(1) == 4095, "adc injection clamps to 12 bits");
+    flip_emu_inject_adc(9, 123); /* invalid channel: safe no-op */
+    CHECK(flip_hal_read_adc(9) == 0, "adc invalid channel still 0");
+
     /* Virtual clock: exact, wall-clock independent. */
     flip_emu_set_virtual_clock(true);
     uint32_t v0 = flip_hal_ms();

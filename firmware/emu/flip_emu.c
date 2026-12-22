@@ -778,6 +778,16 @@ void flip_emu_advance_ms(uint32_t ms)
 /* Pump exactly n silent/headless blocks (test hook): the same code
  * path flip_hal_run uses without a playback device. No-op unless
  * audio is set up and running. Returns blocks pumped. */
+void flip_emu_inject_volume_pct(uint32_t pct)
+{
+    emu_volume_pct = pct > 1000 ? 1000 : pct;
+}
+
+void flip_emu_inject_adc(uint32_t channel, uint32_t value)
+{
+    if (channel < 4) emu_adc[channel] = value > 4095 ? 4095 : value;
+}
+
 void flip_emu_set_tone(bool enabled)
 {
     emu_tone = enabled;
@@ -811,11 +821,165 @@ uint32_t flip_emu_frame_hash(void)
     return hash;
 }
 
+
 #ifndef FLIP_EMU_NO_MAIN
+/* ---- DI audition render (original implementation) ----
+ * Feed a DI capture (16-bit PCM WAV, mono or stereo, any rate)
+ * through the real app chain offline and write a stereo WAV.
+ * Deterministic: same input + preset => byte-identical output,
+ * so tone changes can be regression-compared by hash. Linear
+ * resampling to the native rate; 1 s tail for delay/reverb. */
+static uint32_t emu_rd32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t emu_rd16le(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+static void emu_wr32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static void emu_wr16le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+
+static int emu_render_di(const char *in_path, const char *out_path,
+                         int preset)
+{
+    FILE *f = fopen(in_path, "rb");
+    if (!f) { fprintf(stderr, "emu: cannot open DI %s\n", in_path); return 1; }
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize < 44 || fsize > 256L * 1024 * 1024) {
+        fprintf(stderr, "emu: DI file size unreasonable\n");
+        fclose(f); return 1;
+    }
+    uint8_t *raw = malloc((size_t)fsize);
+    if (!raw || fread(raw, 1, (size_t)fsize, f) != (size_t)fsize) {
+        fprintf(stderr, "emu: cannot read DI\n");
+        free(raw); fclose(f); return 1;
+    }
+    fclose(f);
+    if (memcmp(raw, "RIFF", 4) != 0 || memcmp(raw + 8, "WAVE", 4) != 0) {
+        fprintf(stderr, "emu: DI is not a WAV file\n");
+        free(raw); return 1;
+    }
+    uint16_t channels = 0, bits = 0, fmt = 0;
+    uint32_t rate = 0;
+    const uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    for (uint32_t off = 12; off + 8 <= (uint32_t)fsize; ) {
+        uint32_t len = emu_rd32le(raw + off + 4);
+        if (off + 8 + len > (uint32_t)fsize) break;
+        if (memcmp(raw + off, "fmt ", 4) == 0 && len >= 16) {
+            fmt = emu_rd16le(raw + off + 8);
+            channels = emu_rd16le(raw + off + 10);
+            rate = emu_rd32le(raw + off + 12);
+            bits = emu_rd16le(raw + off + 22);
+        } else if (memcmp(raw + off, "data", 4) == 0) {
+            data = raw + off + 8;
+            data_len = len;
+        }
+        off += 8 + len + (len & 1u);
+    }
+    if (fmt != 1 || bits != 16 || (channels != 1 && channels != 2) ||
+        rate < 4000 || rate > 384000 || !data) {
+        fprintf(stderr, "emu: DI must be 16-bit PCM mono/stereo WAV\n");
+        free(raw); return 1;
+    }
+    uint32_t in_frames = data_len / (2u * channels);
+    uint64_t out_frames64 = (uint64_t)in_frames * FLIP_SAMPLE_RATE / rate
+                            + FLIP_SAMPLE_RATE; /* + 1 s tail */
+    if (out_frames64 > 60ull * 60 * FLIP_SAMPLE_RATE) {
+        fprintf(stderr, "emu: DI too long\n");
+        free(raw); return 1;
+    }
+    uint32_t out_frames = (uint32_t)out_frames64;
+    int16_t *out = calloc((size_t)out_frames * 2, sizeof(int16_t));
+    if (!out) { free(raw); return 1; }
+
+    emu_headless = true;
+    if (flip_hal_init() < 0) { free(raw); free(out); return 1; }
+    flip_app_init();
+    if (preset >= 0) flip_app_load_preset((uint8_t)preset);
+
+    uint32_t hash = 2166136261u;
+    int32_t peak = 0;
+    double sumsq = 0.0;
+    for (uint32_t base = 0; base < out_frames; base += FLIP_BLOCK_SIZE) {
+        int16_t in_l[FLIP_BLOCK_SIZE], in_r[FLIP_BLOCK_SIZE];
+        int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+            uint64_t pos = (uint64_t)(base + i) * rate / FLIP_SAMPLE_RATE;
+            int16_t v = 0;
+            if (pos < in_frames) {
+                const uint8_t *sp = data + pos * 2u * channels;
+                v = (int16_t)emu_rd16le(sp);
+                if (channels == 2)
+                    v = (int16_t)(((int32_t)v +
+                                   (int16_t)emu_rd16le(sp + 2)) / 2);
+            }
+            in_l[i] = v;
+            in_r[i] = v;
+        }
+        flip_app_process_block(in_l, in_r, out_l, out_r, FLIP_BLOCK_SIZE);
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE && base + i < out_frames;
+             i++) {
+            out[(base + i) * 2] = out_l[i];
+            out[(base + i) * 2 + 1] = out_r[i];
+            hash ^= (uint16_t)out_l[i]; hash *= 16777619u;
+            hash ^= (uint16_t)out_r[i]; hash *= 16777619u;
+            int32_t a = out_l[i] < 0 ? -(int32_t)out_l[i] : out_l[i];
+            if (a > peak) peak = a;
+            sumsq += (double)out_l[i] * out_l[i];
+        }
+    }
+    flip_hal_deinit();
+    free(raw);
+
+    FILE *o = fopen(out_path, "wb");
+    if (!o) { fprintf(stderr, "emu: cannot write %s\n", out_path);
+              free(out); return 1; }
+    uint8_t hdr[44];
+    uint32_t data_bytes = out_frames * 4u;
+    memcpy(hdr, "RIFF", 4); emu_wr32le(hdr + 4, 36 + data_bytes);
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    emu_wr32le(hdr + 16, 16); emu_wr16le(hdr + 20, 1);
+    emu_wr16le(hdr + 22, 2); emu_wr32le(hdr + 24, FLIP_SAMPLE_RATE);
+    emu_wr32le(hdr + 28, FLIP_SAMPLE_RATE * 4u);
+    emu_wr16le(hdr + 32, 4); emu_wr16le(hdr + 34, 16);
+    memcpy(hdr + 36, "data", 4); emu_wr32le(hdr + 40, data_bytes);
+    bool ok = fwrite(hdr, 1, 44, o) == 44 &&
+              fwrite(out, 2, (size_t)out_frames * 2, o) ==
+                  (size_t)out_frames * 2;
+    if (fclose(o) != 0) ok = false;
+    free(out);
+    if (!ok) { fprintf(stderr, "emu: render write failed\n"); return 1; }
+    double rms = out_frames ? sqrt(sumsq / out_frames) : 0.0;
+    printf("emu: rendered %u frames @%u Hz preset %d peak %d rms %.1f "
+           "hash %08x -> %s\n", out_frames, FLIP_SAMPLE_RATE, preset,
+           peak, rms, hash, out_path);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    const char *di_path = NULL, *render_path = NULL;
+    int render_preset = -1;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--headless") == 0) emu_headless = true;
+        if (strcmp(argv[i], "--di") == 0 && i + 1 < argc)
+            di_path = argv[++i];
+        else if (strcmp(argv[i], "--render") == 0 && i + 1 < argc)
+            render_path = argv[++i];
+        else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc)
+            render_preset = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--headless") == 0) emu_headless = true;
         else if (strcmp(argv[i], "--no-audio") == 0) emu_no_audio = true;
         else if (strcmp(argv[i], "--tone") == 0) emu_tone = true;
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
@@ -824,10 +988,19 @@ int main(int argc, char **argv)
             emu_dump_path = argv[++i];
         else {
             fprintf(stderr, "usage: %s [--headless] [--frames N] "
-                    "[--dump-frame out.ppm] [--tone] [--no-audio]\n",
+                    "[--dump-frame out.ppm] [--tone] [--no-audio] "
+                    "[--di in.wav --render out.wav [--preset N]]\n",
                     argv[0]);
             return 2;
         }
+    }
+
+    if (di_path || render_path) {
+        if (!di_path || !render_path) {
+            fprintf(stderr, "emu: --di and --render go together\n");
+            return 2;
+        }
+        return emu_render_di(di_path, render_path, render_preset);
     }
 
     if (flip_hal_init() < 0) {
