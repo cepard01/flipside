@@ -1,0 +1,69 @@
+{
+  "target": "M-VAVE / Donner Pocket AMP",
+  "firmware_file": "Pocket AMP.fwsc",
+  "analysis_date": "2026-12-22",
+  "chip": {
+    "model": "JieLi AC791N / WL82",
+    "cpu": "pi32v2 (32-bit)",
+    "chip_key": "0x980F",
+    "flash": "1 MiB SPI NOR (Puya P25Q80, JEDEC 0x856014)"
+  },
+  "package": {
+    "format": "UFW + .fwsc wrapper",
+    "size_bytes": 767028,
+    "product_identity": "Pocket AMP_105",
+    "entries": 8
+  },
+  "flash_layout": {
+    "head": "0x000000-0x004000",
+    "spl_uboot_boot": "0x0000A0-0x003938",
+    "isd_config_ini": "0x003938-0x003C2B",
+    "app_area": "0x004000-0x0B5000 (SFC encrypted)",
+    "vm_ota": "0x0B5000-0x0BD000",
+    "btif": "0x0BD000-0x0BE000",
+    "otp": "0x0BE000-0x0BF000",
+    "usr": "0x0BF000-0x0FF000",
+    "key_mac": "0x0FF000-0x100000"
+  },
+  "app_area": {
+    "start": "0x4000",
+    "end": "0xB4FFF",
+    "size_bytes": 724992,
+    "encryption": "SFC block cipher (32-byte blocks, key=0x980F ^ ((addr-0x4000)>>2))",
+    "max_app_size": 724185,
+    "extracted_app_bin": 723060
+  },
+  "extracted_files": {
+    "flash.bin": 741376,
+    "app.bin": 723060,
+    "ota.bin": 19969,
+    "isd_config_packa": 4305,
+    "script.ver": 27,
+    "farg.cfg": 5,
+    "blimit.bin": 144,
+    "tail.bin": 64
+  },
+  "encryption": {
+    "xor_enc": "CRC16-CCITT polynomial 0x1021, self-inverse",
+    "sfc": "Per-block ENC with chip key derivation",
+    "fwsc_marker": "20-byte product marker, (char + i + 1) & 0xFF"
+  },
+  "crcs": {
+    "crc16_ccitt": "init 0, polynomial 0x1021 (JLFS, UFW entries, app area)",
+    "crc32": "zlib (FLIPSIDE manifest only)"
+  },
+  "recovery": {
+    "primary": "jl-uboot-tool (mask-ROM download mode)",
+    "fallback": "RP2040 Transporter dongle (D+/D-)",
+    "soft_key": "SysEx enters UBOOT",
+    "watchdog": "P33, FM1_P3_WDT_CON=0x80, clear key 0x5A",
+    "self_rescue": "5s to main loop, 2 failed boots -> UBOOT"
+  },
+  "legal": {
+    "flipside_license": "GPL-3.0-only",
+    "pendel_bsp": "MPL-2.0 (reusable with attribution, mark PA-MOD)",
+    "pendel_app_dsp": "GPL-3.0-only (copying forces GPL-3.0 on whole work)",
+    "onyx": "GPL-3.0-only",
+    "strategy": "Reimplement app/DSP/UI from scratch, reuse only pendel-bsp"
+  }
+}
