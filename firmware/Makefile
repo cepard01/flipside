@@ -53,6 +53,7 @@ HOST_SRCS := \
 	$(APPDIR)/flip_app.c \
 	$(APPDIR)/flip_store.c \
 	$(APPDIR)/flip_store_hal.c \
+	$(APPDIR)/flip_bank.c \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
@@ -86,6 +87,7 @@ CROSS_SRCS := \
 	$(APPDIR)/flip_app.c \
 	$(APPDIR)/flip_store.c \
 	$(APPDIR)/flip_store_hal.c \
+	$(APPDIR)/flip_bank.c \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
@@ -134,7 +136,7 @@ $(BUILDDIR)/cross/%.o: %.c
 # ---------- Offline test (no X11/ALSA needed) ----------
 TEST_BIN := $(BUILDDIR)/flip_test
 TEST_SRCS := $(APPDIR)/flip_app.c $(APPDIR)/flip_store.c \
-             $(APPDIR)/flip_store_hal.c \
+             $(APPDIR)/flip_store_hal.c $(APPDIR)/flip_bank.c \
              $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
              $(DSPDIR)/flip_param.c \
              tests/flip_test.c

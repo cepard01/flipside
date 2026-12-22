@@ -13,6 +13,7 @@
 #include "flip_app.h"
 #include "flip_param.h"
 #include "flip_store.h"
+#include "flip_bank.h"
 #include "flip_control.h"
 #include "flip_proto.h"
 #include <stdio.h>
@@ -546,6 +547,132 @@ int main(void)
         }
         printf("ui distinct colors (sampled)=%u\n", distinct);
         CHECK(distinct > 4, "UI frame is non-blank (multiple colors)");
+    }
+
+
+    /* ---- Preset bank journal: 128 slots, GC, power loss ---- */
+    {
+        static uint8_t bflash[FLIP_FLASH_SIZE];
+        static flip_bank_t bank;
+        /* RAM NOR backend over bflash */
+        struct { uint8_t *f; } ctx = { bflash };
+        (void)ctx;
+        memset(bflash, 0xFF, sizeof(bflash));
+        /* backend via flip_store RAM image trick: use store backend
+         * by opening a store and copying its backend (ctx = store). */
+        static flip_store_t bstore;
+        flip_store_init(&bstore, bflash, sizeof(bflash), 0);
+        uint32_t half = FLIP_BANK_MIN_HALF_SECTORS;
+        CHECK(flip_bank_init(&bank, &bstore.backend, sizeof(bflash),
+                             0x40000, half) == 0,
+              "bank formats blank region");
+        CHECK(flip_bank_init(&bank, &bstore.backend, sizeof(bflash),
+                             0x40000, half - 1) != 0,
+              "bank rejects half too small for live set");
+        static uint8_t pay[FLIP_PRESET_SERIAL_SIZE];
+        static uint8_t outb[FLIP_PRESET_SERIAL_SIZE];
+        bool all_ok = true;
+        for (int slot = 0; slot < FLIP_BANK_SLOTS; slot++) {
+            memset(pay, slot, sizeof(pay));
+            if (flip_bank_write(&bank, (uint8_t)slot, pay,
+                                sizeof(pay)) != 0) all_ok = false;
+        }
+        CHECK(all_ok, "128 preset slots written");
+        all_ok = true;
+        for (int slot = 0; slot < FLIP_BANK_SLOTS; slot++) {
+            memset(pay, slot, sizeof(pay));
+            if (flip_bank_read(&bank, (uint8_t)slot, outb,
+                               sizeof(outb)) != FLIP_PRESET_SERIAL_SIZE ||
+                memcmp(pay, outb, sizeof(pay)) != 0) all_ok = false;
+        }
+        CHECK(all_ok, "128 preset slots read back");
+        /* Repeated saves of one slot force GC; bank survives, wear
+         * is counted and spread (erases only during GC). */
+        uint32_t erases_before = bank.stat_erases;
+        for (int i = 0; i < 300; i++) {
+            memset(pay, 0xA0 + (i & 0x1F), sizeof(pay));
+            if (flip_bank_write(&bank, 7, pay, sizeof(pay)) != 0)
+                all_ok = false;
+        }
+        CHECK(all_ok && bank.stat_gcs >= 1, "journal GC triggered");
+        CHECK(bank.stat_erases > erases_before,
+              "erase wear counted, only on GC");
+        printf("bank appends=%u gcs=%u erases=%u gen=%u\n",
+               bank.stat_appends, bank.stat_gcs, bank.stat_erases,
+               bank.generation);
+        memset(pay, 0xA0 + (299 & 0x1F), sizeof(pay));
+        CHECK(flip_bank_read(&bank, 7, outb, sizeof(outb)) ==
+              FLIP_PRESET_SERIAL_SIZE &&
+              memcmp(pay, outb, sizeof(pay)) == 0,
+              "newest slot value after GCs");
+        memset(pay, 42, sizeof(pay));
+        CHECK(flip_bank_read(&bank, 42, outb, sizeof(outb)) ==
+              FLIP_PRESET_SERIAL_SIZE &&
+              memcmp(pay, outb, sizeof(pay)) == 0,
+              "untouched slot survives GCs");
+        /* Reopen: index rebuilt from flash alone. */
+        static flip_bank_t bank2;
+        CHECK(flip_bank_init(&bank2, &bstore.backend, sizeof(bflash),
+                             0x40000, half) == 0, "bank reopens");
+        CHECK(flip_bank_read(&bank2, 42, outb, sizeof(outb)) ==
+              FLIP_PRESET_SERIAL_SIZE &&
+              memcmp(pay, outb, sizeof(pay)) == 0,
+              "reopened bank reads live set");
+        /* Corrupt newest record: CRC rejects it, older value wins. */
+        memset(pay, 0x11, sizeof(pay));
+        flip_bank_write(&bank2, 9, pay, sizeof(pay));
+        memset(pay, 0x22, sizeof(pay));
+        flip_bank_write(&bank2, 9, pay, sizeof(pay));
+        uint32_t rec = 0x40000u + (uint32_t)bank2.active_half * half *
+                       FLIP_STORE_SECTOR + FLIP_STORE_SECTOR +
+                       bank2.slot_off[9] + 16u;
+        bflash[rec] ^= 0x01;
+        static flip_bank_t bank3;
+        CHECK(flip_bank_init(&bank3, &bstore.backend, sizeof(bflash),
+                             0x40000, half) == 0, "bank reopens corrupt");
+        memset(pay, 0x11, sizeof(pay));
+        CHECK(flip_bank_read(&bank3, 9, outb, sizeof(outb)) ==
+              FLIP_PRESET_SERIAL_SIZE &&
+              memcmp(pay, outb, sizeof(pay)) == 0,
+              "corrupt newest record falls back via CRC");
+        /* Restore slot 7 newest for the fault loop below. */
+        memset(pay, 0xA0 + (299 & 0x1F), sizeof(pay));
+        flip_bank_write(&bank3, 7, pay, sizeof(pay));
+        /* Power loss at sampled cuts during append and during a
+         * GC-forcing write: slot reads old or new, bank reopens. */
+        bool atomic = true;
+        static uint8_t snap[FLIP_FLASH_SIZE];
+        for (uint32_t cut = 0; cut < 900; cut += 37) {
+            memcpy(snap, bflash, sizeof(snap));
+            static flip_store_t ss;
+            static flip_bank_t bb;
+            flip_store_init(&ss, snap, sizeof(snap), 0);
+            if (flip_bank_init(&bb, &ss.backend, sizeof(snap),
+                               0x40000, half) != 0) { atomic = false; break; }
+            memset(pay, 0x5A, sizeof(pay));
+            flip_bank_inject_fault(&bb, cut);
+            (void)flip_bank_write(&bb, 7, pay, sizeof(pay));
+            static flip_bank_t br;
+            if (flip_bank_init(&br, &ss.backend, sizeof(snap),
+                               0x40000, half) != 0) { atomic = false; break; }
+            int n = flip_bank_read(&br, 7, outb, sizeof(outb));
+            if (n != FLIP_PRESET_SERIAL_SIZE) atomic = false;
+            else {
+                bool is_new = true, is_old = true;
+                for (size_t i = 0; i < sizeof(outb); i++) {
+                    if (outb[i] != 0x5A) is_new = false;
+                    if (outb[i] != (uint8_t)(0xA0 + (299 & 0x1F)))
+                        is_old = false;
+                }
+                if (!is_new && !is_old) atomic = false;
+            }
+            /* untouched slot still there after any cut */
+            memset(pay, 42, sizeof(pay));
+            if (flip_bank_read(&br, 42, outb, sizeof(outb)) !=
+                FLIP_PRESET_SERIAL_SIZE ||
+                memcmp(pay, outb, sizeof(pay)) != 0) atomic = false;
+        }
+        CHECK(atomic, "bank power loss: old or new, bank intact");
     }
 
     printf(failures ? "RESULT: %d FAILURE(S)\n" : "RESULT: ALL PASS\n",
