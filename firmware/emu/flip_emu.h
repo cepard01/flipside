@@ -37,6 +37,20 @@ void flip_emu_inject_encoder(int32_t delta);
  * determinism assertions without dumping pixels. */
 uint32_t flip_emu_frame_hash(void);
 
+/* Virtual clock: when enabled, flip_hal_ms/us read only the
+ * explicitly advanced counter (deterministic tests, no wall-clock
+ * leakage). Disabling returns to the monotonic wall clock. */
+void flip_emu_set_virtual_clock(bool enabled);
+void flip_emu_advance_ms(uint32_t ms);
+
+/* Headless audio evidence: FNV-1a hash of every pumped output
+ * sample and the pumped block count since init. Without a playback
+ * device the pump runs a fixed cadence, so both are deterministic. */
+void flip_emu_set_tone(bool enabled);
+uint32_t flip_emu_pump_audio(uint32_t blocks);
+uint32_t flip_emu_audio_hash(void);
+uint64_t flip_emu_audio_blocks(void);
+
 #ifdef __cplusplus
 }
 #endif

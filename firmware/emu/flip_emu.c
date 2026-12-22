@@ -68,8 +68,8 @@ static bool     emu_flash_valid = false; /* image holds NOR state */
  * stays warning-free in every configuration. */
 #if defined(FLIP_HAVE_ALSA) || !defined(FLIP_EMU_NO_MAIN)
 static bool     emu_no_audio = false;
-static bool     emu_tone = false;
 #endif
+static bool     emu_tone = false;
 static uint32_t emu_max_frames = 0;      /* 0 = run until Esc */
 #ifndef FLIP_EMU_NO_MAIN
 static const char *emu_dump_path = NULL;
@@ -77,6 +77,10 @@ static const char *emu_dump_path = NULL;
 
 /* Monotonic clock base so flip_hal_ms() returns real elapsed time. */
 static uint64_t emu_start_ns = 0;
+/* Virtual clock for deterministic tests: when enabled, ms/us read
+ * only this counter (advanced explicitly), never the wall clock. */
+static bool     emu_virtual_clock = false;
+static uint64_t emu_virtual_ns = 0;
 
 static uint64_t emu_clock_ns(void)
 {
@@ -108,10 +112,26 @@ static inline unsigned long rgb565_to_xpixel(uint16_t c565)
  *  Input state
  * ======================================================================== */
 
+#define EMU_BTN_KNOWN (FLIP_BTN_HOME | FLIP_BTN_PARA | FLIP_BTN_MINUS | \
+                       FLIP_BTN_PLUS | FLIP_BTN_LEFT | FLIP_BTN_RIGHT)
 static uint32_t emu_buttons = 0;
 static int32_t  emu_encoder_delta = 0;
+
+/* Saturating accumulate: injected/X11 deltas must never overflow
+ * into UB or wrap the sign. */
+static void emu_encoder_add(int32_t delta)
+{
+    int64_t v = (int64_t)emu_encoder_delta + delta;
+    if (v > INT32_MAX) v = INT32_MAX;
+    if (v < INT32_MIN) v = INT32_MIN;
+    emu_encoder_delta = (int32_t)v;
+}
 static uint32_t emu_volume_pct = 1000;
 static uint32_t emu_adc[4] = {2048, 2048, 2048, 2048};
+
+static uint64_t emu_tone_n = 0;        /* --tone sample counter */
+static uint32_t emu_audio_hash = 2166136261u; /* FNV of pumped output */
+static uint64_t emu_audio_blocks = 0;
 
 /* Audio state (declared here: init/deinit reset it deterministically). */
 static flip_audio_cb_t emu_audio_cb = NULL;
@@ -140,6 +160,9 @@ int flip_hal_init(void)
     emu_volume_pct = 1000;
     for (int i = 0; i < 4; i++) emu_adc[i] = 2048;
     emu_running = true;
+    emu_tone_n = 0;
+    emu_audio_hash = 2166136261u;
+    emu_audio_blocks = 0;
     emu_audio_cb = NULL;
     emu_audio_user = NULL;
     emu_audio_running = false;
@@ -226,6 +249,7 @@ void flip_hal_deinit(void)
      * starts from deterministic defaults. The monotonic clock base
      * is kept: flip_hal_ms/us never go backwards. */
     flip_audio_stop();
+    emu_tone_n = 0;
     emu_audio_cb = NULL;
     emu_audio_user = NULL;
     emu_running = false;
@@ -339,66 +363,114 @@ static int16_t emu_tone_sample(void)
 {
     static const double notes[] = { 82.4, 82.4, 98.0, 110.0,
                                     82.4, 82.4, 123.5, 146.8 };
-    static uint64_t n = 0;
+    uint64_t n = emu_tone_n;
     uint64_t per_note = FLIP_SAMPLE_RATE / 4;
     double freq = notes[(n / per_note) % 8];
     double t = (double)(n % per_note) / FLIP_SAMPLE_RATE;
     double env = exp(-t * 9.0);
     double v = sin(2.0 * 3.141592653589793 * freq * t) * 0.7 +
                sin(4.0 * 3.141592653589793 * freq * t) * 0.25;
-    n++;
+    emu_tone_n = n + 1;
     return (int16_t)(v * env * 20000.0);
 }
 
-/* Pump audio from the main loop: process 32-frame blocks while the
- * playback device has room. No threads, never blocks. */
-static void emu_audio_pump(void)
+/* One deterministic audio block: capture/tone/silence in, callback,
+ * hash the output. Returns interleaved output in inter[]. */
+static void emu_audio_block(int16_t *inter)
 {
-    if (!emu_audio_cb) return;
+    int16_t in_l[FLIP_BLOCK_SIZE], in_r[FLIP_BLOCK_SIZE];
+    int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
+    bool have_input = false;
 #ifdef FLIP_HAVE_ALSA
-    if (!emu_pcm_play) return;
-    for (int guard = 0; guard < 64; guard++) {
-        snd_pcm_sframes_t avail = snd_pcm_avail_update(emu_pcm_play);
-        if (avail < (snd_pcm_sframes_t)FLIP_BLOCK_SIZE) return;
-        int16_t in_l[FLIP_BLOCK_SIZE], in_r[FLIP_BLOCK_SIZE];
-        int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
-        int16_t inter[FLIP_BLOCK_SIZE * 2];
-        bool have_input = false;
-        if (emu_pcm_cap &&
-            snd_pcm_avail_update(emu_pcm_cap) >= (snd_pcm_sframes_t)FLIP_BLOCK_SIZE) {
-            if (snd_pcm_readi(emu_pcm_cap, inter, FLIP_BLOCK_SIZE) ==
-                (snd_pcm_sframes_t)FLIP_BLOCK_SIZE) {
+    if (emu_pcm_cap) {
+        snd_pcm_sframes_t avail = snd_pcm_avail_update(emu_pcm_cap);
+        if (avail < 0) {
+            /* Overrun/error: recover instead of wedging forever. */
+            if (snd_pcm_recover(emu_pcm_cap, (int)avail, 1) == 0)
+                avail = snd_pcm_avail_update(emu_pcm_cap);
+        }
+        if (avail >= (snd_pcm_sframes_t)FLIP_BLOCK_SIZE) {
+            snd_pcm_sframes_t got = snd_pcm_readi(
+                emu_pcm_cap, inter, FLIP_BLOCK_SIZE);
+            if (got == (snd_pcm_sframes_t)FLIP_BLOCK_SIZE) {
                 for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
                     in_l[i] = inter[i * 2];
                     in_r[i] = inter[i * 2 + 1];
                 }
                 have_input = true;
+            } else if (got < 0 && got != -EAGAIN) {
+                snd_pcm_recover(emu_pcm_cap, (int)got, 1);
             }
+            /* Partial capture is dropped: the block falls back to
+             * tone/silence, never a half-stale buffer. */
         }
-        if (!have_input) {
-            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
-                int16_t s = emu_tone ? emu_tone_sample() : 0;
-                in_l[i] = s;
-                in_r[i] = s;
-            }
-        }
-        emu_audio_cb(in_l, in_r, out_l, out_r, FLIP_BLOCK_SIZE,
-                     emu_audio_user);
-        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
-            inter[i * 2] = out_l[i];
-            inter[i * 2 + 1] = out_r[i];
-        }
-        snd_pcm_sframes_t written =
-            snd_pcm_writei(emu_pcm_play, inter, FLIP_BLOCK_SIZE);
-        if (written == -EPIPE) {
-            snd_pcm_prepare(emu_pcm_play);   /* underrun: recover */
-            return;
-        }
-        if (written < 0) return;             /* -EAGAIN etc.: retry later */
     }
-#else
-    (void)emu_tone_sample;
 #endif
+    if (!have_input) {
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+            int16_t v = emu_tone ? emu_tone_sample() : 0;
+            in_l[i] = v;
+            in_r[i] = v;
+        }
+    }
+    emu_audio_cb(in_l, in_r, out_l, out_r, FLIP_BLOCK_SIZE,
+                 emu_audio_user);
+    for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+        inter[i * 2] = out_l[i];
+        inter[i * 2 + 1] = out_r[i];
+        emu_audio_hash ^= (uint16_t)out_l[i];
+        emu_audio_hash *= 16777619u;
+        emu_audio_hash ^= (uint16_t)out_r[i];
+        emu_audio_hash *= 16777619u;
+    }
+    emu_audio_blocks++;
+}
+
+/* Pump audio from the main loop. With a playback device, process
+ * blocks while it has room (partial writes are completed, underrun
+ * recovered). Without one (headless/no device), pump a fixed number
+ * of blocks per call so headless audio is deterministic and the
+ * callback actually runs. No threads, never blocks. */
+static void emu_audio_pump(void)
+{
+    if (!emu_audio_cb || !emu_audio_running) return;
+#ifdef FLIP_HAVE_ALSA
+    if (emu_pcm_play) {
+        int16_t inter[FLIP_BLOCK_SIZE * 2];
+        for (int guard = 0; guard < 64; guard++) {
+            snd_pcm_sframes_t avail = snd_pcm_avail_update(emu_pcm_play);
+            if (avail < 0) {
+                if (snd_pcm_recover(emu_pcm_play, (int)avail, 1) < 0)
+                    return;
+                continue;
+            }
+            if (avail < (snd_pcm_sframes_t)FLIP_BLOCK_SIZE) return;
+            emu_audio_block(inter);
+            /* Complete partial writes; recover once on underrun. */
+            snd_pcm_uframes_t done = 0;
+            bool recovered = false;
+            while (done < FLIP_BLOCK_SIZE) {
+                snd_pcm_sframes_t w = snd_pcm_writei(
+                    emu_pcm_play, inter + done * 2,
+                    FLIP_BLOCK_SIZE - done);
+                if (w > 0) { done += (snd_pcm_uframes_t)w; continue; }
+                if (w == -EAGAIN) return; /* retry next pump */
+                if (!recovered &&
+                    snd_pcm_recover(emu_pcm_play, (int)w, 1) == 0) {
+                    recovered = true;
+                    continue;
+                }
+                return;
+            }
+        }
+        return;
+    }
+#endif
+    /* Silent/headless: fixed cadence, deterministic. */
+    {
+        int16_t inter[FLIP_BLOCK_SIZE * 2];
+        for (int i = 0; i < 23; i++) emu_audio_block(inter);
+    }
 }
 
 uint32_t flip_hal_read_volume_pct(void)
@@ -500,12 +572,16 @@ int flip_flash_erase_sector(uint32_t addr)
 /* Time */
 uint32_t flip_hal_ms(void)
 {
+    if (emu_virtual_clock)
+        return (uint32_t)(emu_virtual_ns / 1000000ULL);
     if (emu_start_ns == 0) return 0;
     return (uint32_t)((emu_clock_ns() - emu_start_ns) / 1000000ULL);
 }
 
 uint32_t flip_hal_us(void)
 {
+    if (emu_virtual_clock)
+        return (uint32_t)(emu_virtual_ns / 1000ULL);
     if (emu_start_ns == 0) return 0;
     return (uint32_t)((emu_clock_ns() - emu_start_ns) / 1000ULL);
 }
@@ -567,8 +643,10 @@ static void emu_handle_key(KeySym keysym, bool pressed)
         case XK_Right:
                           emu_buttons = pressed ? (emu_buttons | FLIP_BTN_RIGHT)
                                                   : (emu_buttons & ~FLIP_BTN_RIGHT); break;
-        case XK_Up:       emu_encoder_delta += 1; break;
-        case XK_Down:     emu_encoder_delta -= 1; break;
+        /* Encoder keys step on press only: press+release used to
+         * count two steps per tap. */
+        case XK_Up:       if (pressed) emu_encoder_add(1); break;
+        case XK_Down:     if (pressed) emu_encoder_add(-1); break;
         default: break;
     }
 }
@@ -627,6 +705,7 @@ static int emu_dump_ppm(const char *path)
  * (flip_app_main_iter < 0), or the --frames limit is reached. */
 int flip_hal_run(void)
 {
+    if (!emu_initialized) return -1; /* init first: contract */
     uint32_t last_ms = flip_hal_ms();
     uint32_t frames = 0;
     while (emu_running) {
@@ -678,12 +757,48 @@ uint32_t flip_emu_lcd_pixel(uint16_t x, uint16_t y)
 
 void flip_emu_inject_buttons(uint32_t mask)
 {
-    emu_buttons = mask;
+    emu_buttons = mask & EMU_BTN_KNOWN; /* unknown bits never pass */
 }
 
 void flip_emu_inject_encoder(int32_t delta)
 {
-    emu_encoder_delta += delta;
+    emu_encoder_add(delta);
+}
+
+void flip_emu_set_virtual_clock(bool enabled)
+{
+    emu_virtual_clock = enabled;
+}
+
+void flip_emu_advance_ms(uint32_t ms)
+{
+    emu_virtual_ns += (uint64_t)ms * 1000000ULL;
+}
+
+/* Pump exactly n silent/headless blocks (test hook): the same code
+ * path flip_hal_run uses without a playback device. No-op unless
+ * audio is set up and running. Returns blocks pumped. */
+void flip_emu_set_tone(bool enabled)
+{
+    emu_tone = enabled;
+}
+
+uint32_t flip_emu_pump_audio(uint32_t blocks)
+{
+    if (!emu_audio_cb || !emu_audio_running) return 0;
+    int16_t inter[FLIP_BLOCK_SIZE * 2];
+    for (uint32_t i = 0; i < blocks; i++) emu_audio_block(inter);
+    return blocks;
+}
+
+uint32_t flip_emu_audio_hash(void)
+{
+    return emu_audio_hash;
+}
+
+uint64_t flip_emu_audio_blocks(void)
+{
+    return emu_audio_blocks;
 }
 
 uint32_t flip_emu_frame_hash(void)

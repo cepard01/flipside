@@ -58,7 +58,8 @@ void flip_hal_deinit(void);
 
 /* Main loop: pump input/audio and run app iterations until power
  * off (Esc/window close in the emulator, or the app asks to exit).
- * Returns 0. Call after flip_hal_init + flip_app_init. */
+ * Returns 0 on exit, <0 if called before flip_hal_init (or after
+ * deinit). Call after flip_hal_init + flip_app_init. */
 int flip_hal_run(void);
 
 /* ========================================================================

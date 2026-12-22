@@ -36,6 +36,19 @@ static int failures = 0;
     else { printf("  FAIL: %s\n", msg); failures++; } \
 } while (0)
 
+static uint32_t cb_blocks = 0;
+static void counting_cb(const int16_t *in_l, const int16_t *in_r,
+                        int16_t *out_l, int16_t *out_r,
+                        uint32_t nframes, void *user_data)
+{
+    (void)user_data;
+    cb_blocks++;
+    for (uint32_t i = 0; i < nframes; i++) {
+        out_l[i] = in_l ? in_l[i] : 0;
+        out_r[i] = in_r ? in_r[i] : 0;
+    }
+}
+
 static void dummy_cb(const int16_t *in_l, const int16_t *in_r,
                      int16_t *out_l, int16_t *out_r,
                      uint32_t nframes, void *user_data)
@@ -212,6 +225,32 @@ static void test_audio_and_input(void)
     uint32_t us1 = flip_hal_us();
     CHECK(ms1 >= ms0 && us1 >= us0, "ms/us monotonic non-decreasing");
 
+    /* Scripted input hardening: unknown button bits are masked,
+     * encoder accumulation saturates instead of overflowing. */
+    flip_emu_inject_buttons(0xFFFFFFFFu);
+    CHECK(flip_hal_read_buttons() ==
+          (FLIP_BTN_HOME | FLIP_BTN_PARA | FLIP_BTN_MINUS |
+           FLIP_BTN_PLUS | FLIP_BTN_LEFT | FLIP_BTN_RIGHT),
+          "injected unknown button bits masked off");
+    flip_emu_inject_buttons(0);
+    flip_emu_inject_encoder(INT32_MAX);
+    flip_emu_inject_encoder(INT32_MAX);
+    CHECK(flip_hal_read_encoder_delta() == INT32_MAX,
+          "encoder accumulation saturates at INT32_MAX");
+    flip_emu_inject_encoder(INT32_MIN);
+    flip_emu_inject_encoder(-1);
+    CHECK(flip_hal_read_encoder_delta() == INT32_MIN,
+          "encoder accumulation saturates at INT32_MIN");
+
+    /* Virtual clock: exact, wall-clock independent. */
+    flip_emu_set_virtual_clock(true);
+    uint32_t v0 = flip_hal_ms();
+    flip_emu_advance_ms(1500);
+    CHECK(flip_hal_ms() - v0 == 1500, "virtual clock advances exactly");
+    CHECK(flip_hal_us() / 1000u == flip_hal_ms(),
+          "virtual us consistent with ms");
+    flip_emu_set_virtual_clock(false);
+
     flip_log(NULL);            /* must not crash */
     flip_log_hex(NULL, 4);     /* must not crash */
     flip_hal_wdt_feed();
@@ -226,6 +265,7 @@ int main(void)
 
     CHECK(flip_hal_ms() == 0, "ms is 0 before init");
     CHECK(flip_audio_start() < 0, "audio start before setup rejected");
+    CHECK(flip_hal_run() < 0, "run before init rejected");
 
     CHECK(flip_hal_init() == 0, "hal init ok");
     /* Double init must not reset flash or leak/reopen the display. */
@@ -252,7 +292,37 @@ int main(void)
           "re-init input defaults restored");
     CHECK(flip_audio_start() < 0,
           "re-init clears audio setup (start before setup rejected)");
+
+    /* Headless audio pump: callback runs at fixed cadence without a
+     * device, output hash/blocks deterministic across re-init. */
+    uint32_t hash_run[2];
+    for (int run = 0; run < 2; run++) {
+        cb_blocks = 0;
+        flip_emu_set_tone(true);
+        CHECK(flip_audio_setup(counting_cb, NULL, FLIP_SAMPLE_RATE,
+                               FLIP_BLOCK_SIZE) == 0,
+              "headless audio setup ok");
+        CHECK(flip_audio_start() == 0, "headless audio start ok");
+        CHECK(flip_emu_pump_audio(100) == 100,
+              "headless pump runs requested blocks");
+        CHECK(cb_blocks == 100, "callback saw every pumped block");
+        CHECK(flip_emu_audio_blocks() == 100,
+              "pumped block counter exact");
+        flip_audio_stop();
+        CHECK(flip_emu_pump_audio(10) == 0,
+              "pump after stop is a no-op");
+        hash_run[run] = flip_emu_audio_hash();
+        if (run == 0) {
+            flip_hal_deinit();
+            CHECK(flip_hal_init() == 0, "re-init for audio determinism");
+        }
+    }
+    CHECK(hash_run[0] == hash_run[1] &&
+          hash_run[0] != 2166136261u,
+          "headless tone audio hash deterministic across re-init");
+    flip_emu_set_tone(false);
     flip_hal_deinit();
+    CHECK(flip_hal_run() < 0, "run after deinit rejected");
 
     if (failures) {
         printf("RESULT: %d HAL CONTRACT FAILURES\n", failures);
