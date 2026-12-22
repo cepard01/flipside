@@ -124,8 +124,11 @@ int flip_hal_init(void)
     /* X11 display */
     emu_dpy = XOpenDisplay(NULL);
     if (!emu_dpy) {
-        fprintf(stderr, "emu: cannot open X display\n");
-        return -1;
+        /* Missing display is never fatal: degrade to headless. */
+        flip_log("emu: cannot open X display, continuing headless\n");
+        emu_headless = true;
+        emu_start_ns = emu_clock_ns();
+        return 0;
     }
 
     int screen = DefaultScreen(emu_dpy);
