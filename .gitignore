@@ -1,0 +1,23 @@
+# Build outputs
+firmware/build/
+*.o
+*.elf
+*.bin
+*.fwsc
+*.ufw
+*.img
+*.wav
+*.png
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store

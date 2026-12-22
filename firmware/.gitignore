@@ -1,0 +1,15 @@
+build/
+*.o
+*.elf
+*.bin
+*.fwsc
+*.ufw
+*.img
+*.wav
+*.png
+.vscode/
+.idea/
+*.swp
+*~
+__pycache__/
+*.pyc

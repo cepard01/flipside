@@ -1,0 +1,3 @@
+[submodule "reverse-engineering/_repos/Pendel"]
+	path = reverse-engineering/_repos/Pendel
+	url = https://github.com/hugelton/Pendel.git
