@@ -39,9 +39,13 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   SWRESET + 50/150 ms wrapper delays. `FLIP_LCD_BITBANG` keeps the
   GPIO fallback (PB3/PB2 pins UNVERIFIED; real bus is PB6/PB7).
   The ST7789-class init table is explicitly UNVERIFIED in its
-  bsp source, gamma provenance unknown, controller identity
-  disputed (ST7789 vs ST7735S in Onyx notes), and the RASET +40
-  row offset in draw vs init-only in Pendel is unresolved.
+  bsp source and gamma provenance unknown. Stock-firmware
+  emulation (2026-12-22, see `stock-emulation-feasibility.md`)
+  confirms from the stock SPI1 trace: D/C on PB5, CASET 0..239,
+  RASET 40..279, MADCTL 0x60, COLMOD 0x55, INVON + DISPON — so
+  the +40 row offset and ST7789-class assumption match stock;
+  ALNK TX channel 0 / RX channel 1 (ADR0/ADR1, LEN 128) likewise
+  matches the HAL. Emulator consistency, not hardware proof.
 - `flip_hal_ms/us` from TIMER4 (24 MHz), `flip_hal_clock_check()`
   read-only comparison against stock 360 MHz register values
   (CLK_SYS_CON/PLL1/HSB/CLK_MUX) — reports mismatches, never
