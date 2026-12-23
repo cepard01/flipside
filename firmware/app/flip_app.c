@@ -32,6 +32,7 @@ static uint32_t prev_buttons = 0;
 static ui_mode_t ui_mode = UI_HOME;
 static flip_ui_stub_t ui_stub;
 static uint32_t metro_last_tap_ms = 0;
+static void chain_sync_from_param(void); /* stage A lists */
 /* Volume-pot runtime trim + VOL overlay. pot_gain is the accepted
  * trim in permille (1000 = unity until the first main-iteration
  * sample adopts the baseline); pot_last is the most recent raw
@@ -216,6 +217,7 @@ void flip_app_init(void)
     save_chord_latched = false;
     ui_mode = UI_HOME;
     memset(&ui_stub, 0, sizeof(ui_stub));
+    chain_sync_from_param();
     ui_stub.metro_bpm = 120;
     ui_stub.metro_sig = 4;
     ui_stub.looper_speed = 100;
@@ -396,9 +398,12 @@ static uint8_t clamp_u8(int v, int lo, int hi)
     return (uint8_t)(v < lo ? lo : (v > hi ? hi : v));
 }
 
-/* Settings rows: 0 OUTPUT profile (real), 1 DITHER (real),
- * 2 BRIGHTNESS (stub), 3 MASTER (real, mirrors VOL). */
-#define FLIP_SETTINGS_COUNT 4
+/* Settings rows: 0 OUTPUT, 1 DITHER, 2 BRIGHTNESS (stub),
+ * 3 MASTER, 4 INPUT, 5-7 EQ bands, 8 DLY FB, 9 REV DECAY
+ * (all real preset state), 10-12 honest status (BT/USB OFF,
+ * battery --% unverified; not editable). */
+#define FLIP_SETTINGS_COUNT 13
+#define FLIP_SETTINGS_EDITABLE 10
 static void settings_edit(int32_t delta)
 {
     delta = clamp_delta(delta);
@@ -416,6 +421,18 @@ static void settings_edit(int32_t delta)
         ui_stub.brightness = clamp_u8(
             (int)ui_stub.brightness + (int)delta, 0, 100);
         return; /* stub: not preset state, never dirty */
+    case 4: case 5: case 6: case 7: case 8: case 9: {
+        flip_fx_params_t *fx = &current_preset.fx;
+        uint8_t *field = ui_stub.settings_sel == 4 ? &fx->input_gain :
+            ui_stub.settings_sel == 5 ? &fx->eq_low :
+            ui_stub.settings_sel == 6 ? &fx->eq_mid :
+            ui_stub.settings_sel == 7 ? &fx->eq_high :
+            ui_stub.settings_sel == 8 ? &fx->delay_fb :
+                                        &fx->reverb_decay;
+        int hi = ui_stub.settings_sel == 8 ? 95 : 100;
+        *field = clamp_u8((int)*field + (int)delta, 0, hi);
+        break;
+    }
     default: {
         uint8_t saved = selected_param;
         selected_param = FLIP_PARAM_MASTER;
@@ -443,6 +460,107 @@ static void cycle_drive_model(void)
 {
     current_preset.fx.drive_model = (uint8_t)(
         (current_preset.fx.drive_model + 1u) % FLIP_DRIVE_MODEL_COUNT);
+    preset_dirty = true;
+    flip_fx_set_params(&flip_fx, &current_preset.fx);
+}
+
+/* ---- Block table (stage A lists) ----
+ * Module index 0..7 = GATE COMP DRIVE TONE EQ CAB DLY REV, the
+ * real DSP chain (no AMP/MOD in the DSP; never faked). CHAIN rows
+ * follow the preset order for the first six, DLY/REV are the
+ * fixed tails bus, row 8 is MASTER (not a block, no bypass). */
+static const struct {
+    uint8_t bit;
+    const char *label;
+    const char *model;   /* honest descriptor; DRIVE is dynamic */
+    int8_t primary;      /* primary editable param, -1 = none */
+} block_info[8] = {
+    { FLIP_FX_GATE,   "GATE",  "THRESH",  FLIP_PARAM_GATE },
+    { FLIP_FX_COMP,   "COMP",  "LEVEL",   FLIP_PARAM_COMP },
+    { FLIP_FX_DRIVE,  "DRIVE", NULL,      FLIP_PARAM_DRIVE },
+    { FLIP_FX_TONE,   "TONE",  "B\xC2\xB7M\xC2\xB7T", FLIP_PARAM_BASS },
+    { FLIP_FX_EQ,     "EQ",    "3-BAND",  -1 },
+    { FLIP_FX_CAB,    "CAB",   "FIR",     -1 },
+    { FLIP_FX_DELAY,  "DLY",   "DIGITAL", FLIP_PARAM_DELAY_MS },
+    { FLIP_FX_REVERB, "REV",   "STEREO",  FLIP_PARAM_REVERB_MIX },
+};
+#define CHAIN_ROWS 9 /* 8 blocks + MASTER */
+static uint8_t model_block = 2; /* module 0..7, 8 = MASTER */
+
+static void chain_order(uint8_t out[8])
+{
+    const flip_preset_t *preset = flip_app_current_preset();
+    uint32_t cn = 0;
+    for (uint32_t i = 0; i < 8 && cn < 6; i++) {
+        uint8_t m = preset->fx.order[i];
+        bool dup = false;
+        for (uint32_t k = 0; k < cn; k++) dup |= out[k] == m;
+        if (m < 6 && !dup) out[cn++] = m;
+    }
+    for (uint8_t m = 0; m < 6 && cn < 6; m++) {
+        bool dup = false;
+        for (uint32_t k = 0; k < cn; k++) dup |= out[k] == m;
+        if (!dup) out[cn++] = m;
+    }
+    out[6] = 6; out[7] = 7;
+}
+/* Module owning a param (8 = MASTER). */
+static uint8_t param_module(uint8_t param)
+{
+    static const uint8_t map[FLIP_PARAM_COUNT] = {
+        2, 3, 3, 3, 0, 1, 6, 6, 7, 8
+    };
+    return param < FLIP_PARAM_COUNT ? map[param] : 8;
+}
+static uint8_t chain_row_module(uint8_t row)
+{
+    if (row >= 8) return 8;
+    uint8_t order[8];
+    chain_order(order);
+    return order[row];
+}
+static void chain_sync_from_param(void)
+{
+    uint8_t mod = param_module(selected_param);
+    if (mod >= 8) { ui_stub.chain_sel = 8; return; }
+    uint8_t order[8];
+    chain_order(order);
+    for (uint8_t i = 0; i < 8; i++)
+        if (order[i] == mod) ui_stub.chain_sel = i;
+}
+/* Encoder in CHAIN moves the block row (mockup semantics);
+ * selected_param follows the block primary when it has one.
+ * EQ/CAB have no editable param yet: selection stays, PUSH
+ * opens their MODEL screen instead of PARAM. */
+static void chain_move(int32_t steps)
+{
+    steps = clamp_delta(steps);
+    int sel = (int)ui_stub.chain_sel + (int)steps;
+    sel %= CHAIN_ROWS;
+    if (sel < 0) sel += CHAIN_ROWS;
+    ui_stub.chain_sel = (uint8_t)sel;
+    uint8_t mod = chain_row_module(ui_stub.chain_sel);
+    if (mod >= 8) selected_param = FLIP_PARAM_MASTER;
+    else if (block_info[mod].primary >= 0 &&
+             param_module(selected_param) != mod)
+        selected_param = (uint8_t)block_info[mod].primary;
+}
+static uint8_t model_count(uint8_t mod)
+{
+    return mod == 2 ? FLIP_DRIVE_MODEL_COUNT : 1;
+}
+static void open_model(uint8_t mod)
+{
+    model_block = mod;
+    ui_stub.model_sel = mod == 2
+        ? (uint8_t)(current_preset.fx.drive_model %
+                    FLIP_DRIVE_MODEL_COUNT) : 0;
+    ui_mode = UI_MODEL;
+}
+static void toggle_block(uint8_t mod)
+{
+    if (mod >= 8) return;
+    current_preset.fx.enabled ^= block_info[mod].bit;
     preset_dirty = true;
     flip_fx_set_params(&flip_fx, &current_preset.fx);
 }
@@ -485,21 +603,57 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
      * context action. Transitions first, so buttons/encoder
      * below act in the resulting screen. */
     if (pressed & FLIP_BTN_HOME) {
+        /* Top cycle: HOME CHAIN TUNER METRO LOOPER SCENE
+         * SETTINGS STAGE PRESETS -> HOME. PARAM/MODEL are
+         * sub-screens of CHAIN and return there. PRESETS sits
+         * after STAGE so the established CHAIN->TUNER order
+         * (panel parity) is untouched. */
         static const ui_mode_t cycle[] = {
-            UI_CHAIN, UI_TUNER, UI_METRO, UI_LOOPER,
-            UI_SCENE, UI_SETTINGS, UI_STAGE, UI_HOME
+            UI_CHAIN, UI_TUNER, UI_METRO, UI_LOOPER, UI_SCENE,
+            UI_SETTINGS, UI_STAGE, UI_PRESETS, UI_HOME
         };
-        ui_mode = ui_mode == UI_PARAM ? UI_CHAIN
-                                      : cycle[ui_mode == UI_HOME ? 0 :
-                                              ui_mode == UI_CHAIN ? 1 :
-                                              ui_mode - UI_TUNER + 2];
+        ui_mode_t prev = ui_mode;
+        if (ui_mode == UI_PARAM || ui_mode == UI_MODEL)
+            ui_mode = UI_CHAIN;
+        else if (ui_mode == UI_HOME)
+            ui_mode = cycle[0];
+        else if (ui_mode == UI_PRESETS)
+            ui_mode = UI_HOME;
+        else
+            ui_mode = cycle[ui_mode == UI_CHAIN ? 1 :
+                            ui_mode - UI_TUNER + 2];
+        if (ui_mode == UI_CHAIN && prev == UI_HOME)
+            chain_sync_from_param();
+        if (ui_mode == UI_PRESETS)
+            ui_stub.presets_sel = flip_preset_slot;
         if (ui_mode != UI_SETTINGS) ui_stub.settings_edit = false;
     }
     if (pressed & FLIP_BTN_PUSH) {
         switch (ui_mode) {
-        case UI_HOME: case UI_STAGE: case UI_CHAIN:
+        case UI_HOME: case UI_STAGE:
             ui_mode = UI_PARAM; break;
+        case UI_CHAIN: {
+            uint8_t mod = chain_row_module(ui_stub.chain_sel);
+            if (mod < 8 && block_info[mod].primary < 0)
+                open_model(mod); /* EQ/CAB: no param to edit */
+            else
+                ui_mode = UI_PARAM;
+            break;
+        }
         case UI_PARAM: ui_mode = UI_CHAIN; break;
+        case UI_PRESETS:
+            flip_app_load_preset(ui_stub.presets_sel);
+            ui_mode = UI_HOME;
+            break;
+        case UI_MODEL:
+            if (model_block == 2 &&
+                ui_stub.model_sel != current_preset.fx.drive_model) {
+                current_preset.fx.drive_model = ui_stub.model_sel;
+                preset_dirty = true;
+                flip_fx_set_params(&flip_fx, &current_preset.fx);
+            }
+            ui_mode = UI_CHAIN;
+            break;
         case UI_TUNER: ui_stub.tuner_mute = !ui_stub.tuner_mute; break;
         case UI_METRO: { /* tap tempo stub: interval -> BPM */
             uint32_t now = flip_hal_ms();
@@ -516,7 +670,8 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             ui_stub.scene = (uint8_t)((ui_stub.scene + 1u) & 3u);
             break;
         case UI_SETTINGS:
-            ui_stub.settings_edit = !ui_stub.settings_edit;
+            if (ui_stub.settings_sel < FLIP_SETTINGS_EDITABLE)
+                ui_stub.settings_edit = !ui_stub.settings_edit;
             break;
         default: break;
         }
@@ -538,7 +693,19 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
         } else if (lr) {
             switch (ui_mode) {
             case UI_CHAIN: case UI_PARAM:
-                move_selection(lr); break;
+                move_selection(lr);
+                chain_sync_from_param();
+                break;
+            case UI_PRESETS: {
+                int sel = (int)ui_stub.presets_sel + lr * 6;
+                sel %= FLIP_USER_PRESET_COUNT;
+                if (sel < 0) sel += FLIP_USER_PRESET_COUNT;
+                ui_stub.presets_sel = (uint8_t)sel;
+                break;
+            }
+            case UI_MODEL:
+                toggle_block(model_block); /* mockup L/R on/off */
+                break;
             case UI_METRO:
                 ui_stub.metro_bpm = (uint16_t)clamp_u8(
                     (int)ui_stub.metro_bpm + lr, 40, 240);
@@ -562,8 +729,12 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             }
         }
         if (pressed & FLIP_BTN_PARA) {
-            if ((ui_mode == UI_CHAIN || ui_mode == UI_PARAM) &&
-                selected_param == FLIP_PARAM_DRIVE)
+            if (ui_mode == UI_CHAIN)
+                open_model(chain_row_module(ui_stub.chain_sel));
+            else if (ui_mode == UI_MODEL)
+                open_model((uint8_t)((model_block + 1u) % CHAIN_ROWS));
+            else if (ui_mode == UI_PARAM &&
+                     selected_param == FLIP_PARAM_DRIVE)
                 cycle_drive_model();
             else if (ui_mode == UI_HOME || ui_mode == UI_STAGE)
                 flip_app_load_preset(
@@ -587,7 +758,24 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
     /* Encoder last, in the resulting screen. */
     if (encoder_delta != 0 && !chord_suppress) {
         switch (ui_mode) {
-        case UI_CHAIN: move_selection(encoder_delta); break;
+        case UI_CHAIN: chain_move(encoder_delta); break;
+        case UI_PRESETS: {
+            int sel = (int)ui_stub.presets_sel +
+                      (int)clamp_delta(encoder_delta);
+            sel %= FLIP_USER_PRESET_COUNT;
+            if (sel < 0) sel += FLIP_USER_PRESET_COUNT;
+            ui_stub.presets_sel = (uint8_t)sel;
+            break;
+        }
+        case UI_MODEL: {
+            int n = model_count(model_block);
+            int sel = (int)ui_stub.model_sel +
+                      (int)clamp_delta(encoder_delta);
+            sel %= n;
+            if (sel < 0) sel += n;
+            ui_stub.model_sel = (uint8_t)sel;
+            break;
+        }
         case UI_METRO: {
             int bpm = (int)ui_stub.metro_bpm +
                       (int)clamp_delta(encoder_delta);
@@ -996,7 +1184,8 @@ static const char *ui_mode_label(ui_mode_t m)
 {
     static const char *labels[UI_MODE_COUNT] = {
         "HOME", "CHAIN", "PARAM", "TUNER", "METRO",
-        "LOOPER", "SCENE", "SETTINGS", "STAGE"
+        "LOOPER", "SCENE", "SETTINGS", "STAGE", "PRESETS",
+        "MODEL"
     };
     return labels[m];
 }
@@ -1066,12 +1255,16 @@ static void render_header(void)
         }
     } else {
         static const char *subs[UI_MODE_COUNT] = {
-            "", "PARAMETERS", "", "A440 REFERENCE", "TEMPO",
-            "3S LOOP", "SCENES A-D", "GENERAL", ""
+            "", "8 BLOCKS", "", "A440 REFERENCE", "TEMPO",
+            "3S LOOP", "SCENES A-D", "GENERAL", "", "40 SLOTS",
+            ""
         };
         const char *title = ui_mode_label(ui_mode);
         const char *sub = subs[ui_mode];
         if (ui_mode == UI_PARAM) sub = flip_app_param_name(selected_param);
+        if (ui_mode == UI_MODEL)
+            sub = model_block < 8 ? block_info[model_block].label
+                                  : "MASTER";
         ui_text(12, ui_cap_baseline(&FONT_ARCH600_14, 28, 22),
                 &FONT_ARCH600_14, title, UI_COL_INK, 22); /* .1em */
         int tw = ui_text_w(&FONT_ARCH600_14, title, 22);
@@ -1312,43 +1505,219 @@ static void render_home(void)
                   "**push** param");
 }
 
-/* CHAIN: 6-row scrolling window over the 10 editable params,
- * selected row inverted (accent), module on/off dot + label. */
+/* ---- List component (mockup .rows/.row, stage A) ----
+ * Row: hairline bottom, selection = panel bg + 2px cyan bar at
+ * the left edge + cyan name (never a solid fill). Content zone
+ * y 54..216 (below topbar, above the hint pill overlay). */
+#define LIST_TOP 54
+#define LIST_BOTTOM 216
+static void ui_row_bg(int y, int h, bool sel)
+{
+    if (sel) {
+        ui_rect(12, y, FB_W - 24, h, UI_COL_PANEL);
+        ui_rect(12, y, 2, h, UI_COL_CYAN);
+    }
+    ui_rect(12, y + h - 1, FB_W - 24, 1, UI_COL_LINE);
+}
+/* ON/OFF pill (mockup .state): dot + mono label, right-aligned
+ * to x=228. On = teal filled dot; off = dim hollow dot. */
+static void ui_state_pill(int y, int h, bool on)
+{
+    const char *txt = on ? "ON" : "OFF";
+    int tw = ui_text_w(&FONT_PLEX500_9, txt, 0);
+    int base = ui_cap_baseline(&FONT_PLEX500_9, y, h);
+    int dx = 228 - tw - 9;
+    if (on) ui_rrect(dx, base - 5, 5, 5, 1, UI_COL_TEAL);
+    else ui_rrect_outline(dx, base - 5, 5, 5, 1, UI_COL_DIM);
+    ui_text(228 - tw, base, &FONT_PLEX500_9, txt,
+            on ? UI_COL_TEAL : UI_COL_DIM, 0);
+}
+static void ui_text_right(int right, int baseline,
+                          const ui_font_t *f, const char *txt,
+                          flip_color_t c)
+{
+    ui_text(right - ui_text_w(f, txt, 0), baseline, f, txt, c, 0);
+}
+
+/* CHAIN (mockup): block list, idx + name + model, value, ON/OFF
+ * pill. DSP% omitted: per-block load is not measured on device,
+ * and an invented percent would be fake. Encoder moves block,
+ * L/R moves parameter, PARA opens MODEL, PUSH edits (EQ/CAB
+ * have no editable param: PUSH opens MODEL). */
 static void render_chain(void)
 {
-    static const uint8_t param_bit[FLIP_PARAM_COUNT] = {
-        FLIP_FX_DRIVE, FLIP_FX_TONE, FLIP_FX_TONE, FLIP_FX_TONE,
-        FLIP_FX_GATE, FLIP_FX_COMP, FLIP_FX_DELAY, FLIP_FX_DELAY,
-        FLIP_FX_REVERB, 0
+    const flip_preset_t *preset = flip_app_current_preset();
+    char buf[32];
+    uint8_t order[8];
+    chain_order(order);
+    ui_rect(12, LIST_TOP, FB_W - 24, 1, UI_COL_LINE);
+    for (int row = 0; row < CHAIN_ROWS; row++) {
+        int y = LIST_TOP + row * 18;
+        bool sel = row == ui_stub.chain_sel;
+        uint8_t mod = row < 8 ? order[row] : 8;
+        bool on = mod >= 8 ||
+                  (preset->fx.enabled & block_info[mod].bit) != 0;
+        ui_row_bg(y, 18, sel);
+        snprintf(buf, sizeof(buf), "%02d", row + 1);
+        ui_text(18, ui_cap_baseline(&FONT_PLEX500_9, y, 18),
+                &FONT_PLEX500_9, buf, UI_COL_DIM, 0);
+        const char *label = mod < 8 ? block_info[mod].label : "MASTER";
+        int base = ui_cap_baseline(&FONT_ARCH600_12, y, 18);
+        ui_text(42, base, &FONT_ARCH600_12, label,
+                sel ? UI_COL_CYAN : on ? UI_COL_INK : UI_COL_DIM, 0);
+        int x = 42 + ui_text_w(&FONT_ARCH600_12, label, 0) + 6;
+        const char *model = mod >= 8 ? "LEVEL" :
+            mod == 2 ? drive_model_name(preset->fx.drive_model) :
+                       block_info[mod].model;
+        ui_text(x, ui_cap_baseline(&FONT_ARCH400_9, y, 18),
+                &FONT_ARCH400_9, model, UI_COL_DIM, 0);
+        /* Value: the selected param when it lives in this block,
+         * else the block primary. EQ/CAB show none. */
+        int8_t primary = mod < 8 ? block_info[mod].primary
+                                 : FLIP_PARAM_MASTER;
+        int disp = param_module(selected_param) == mod
+                       ? selected_param : primary;
+        if (disp >= 0) {
+            snprintf(buf, sizeof(buf), "%d",
+                     flip_app_param_value((uint8_t)disp));
+            ui_text_right(188, ui_cap_baseline(&FONT_PLEX500_11, y, 18),
+                          &FONT_PLEX500_11, buf,
+                          sel ? UI_COL_INK : UI_COL_DIM);
+        }
+        if (mod < 8) ui_state_pill(y, 18, on);
+    }
+    render_footer("**enc** block \xC2\xB7 **L/R** param",
+                  "**para** model \xC2\xB7 **push** edit");
+}
+
+/* Preset slot name/sub without loading it: saved record name
+ * from the bank, else the factory fallback the loader would
+ * use (voicing name < P05, "USER NN" after). */
+static bool preset_slot_info(uint8_t slot, char *name, size_t cap,
+                             const char **sub)
+{
+    static const char *voicing[FLIP_FACTORY_PRESET_COUNT] = {
+        "CLEAN", "CRUNCH", "HIGH GAIN", "LEAD"
+    };
+    if (bank_open &&
+        flip_bank_read(&bank, slot, serial_buf,
+                       sizeof(serial_buf)) == FLIP_PRESET_SERIAL_SIZE &&
+        flip_preset_deserialize(&preset_data, serial_buf,
+                                sizeof(serial_buf)) == 0) {
+        snprintf(name, cap, "%s", preset_data.name);
+        *sub = "Saved";
+        return true;
+    }
+    if (slot < FLIP_FACTORY_PRESET_COUNT) {
+        snprintf(name, cap, "%s", voicing[slot]);
+        *sub = "Factory";
+    } else {
+        static const char *empty_sub[FLIP_FACTORY_PRESET_COUNT] = {
+            "Empty, clean voicing", "Empty, crunch voicing",
+            "Empty, high gain voicing", "Empty, lead voicing"
+        };
+        snprintf(name, cap, "USER %02u", (unsigned)slot + 1u);
+        *sub = empty_sub[slot % FLIP_FACTORY_PRESET_COUNT];
+    }
+    return false;
+}
+
+/* PRESETS (mockup): 6-row window over the 40 slots, CURRENT
+ * tag on the loaded slot (UNSAVED amber when dirty). */
+static void render_presets(void)
+{
+    char buf[32], name[FLIP_PRESET_NAME_LEN];
+    int start = (int)ui_stub.presets_sel - 2;
+    if (start > FLIP_USER_PRESET_COUNT - 6)
+        start = FLIP_USER_PRESET_COUNT - 6;
+    if (start < 0) start = 0;
+    ui_rect(12, LIST_TOP, FB_W - 24, 1, UI_COL_LINE);
+    for (int row = 0; row < 6; row++) {
+        int slot = start + row;
+        int y = LIST_TOP + row * 27;
+        bool sel = slot == ui_stub.presets_sel;
+        const char *sub;
+        (void)preset_slot_info((uint8_t)slot, name, sizeof(name), &sub);
+        ui_row_bg(y, 27, sel);
+        snprintf(buf, sizeof(buf), "P%02d", slot + 1);
+        ui_text(18, ui_cap_baseline(&FONT_PLEX500_9, y, 27),
+                &FONT_PLEX500_9, buf,
+                sel ? UI_COL_CYAN : UI_COL_DIM, 0);
+        ui_text(48, y + 14, &FONT_ARCH600_12, name,
+                sel ? UI_COL_CYAN : UI_COL_INK, 0);
+        ui_text(48, y + 24, &FONT_ARCH400_9, sub, UI_COL_DIM, 0);
+        if (slot == flip_preset_slot) {
+            if (preset_dirty)
+                ui_text_right(228,
+                              ui_cap_baseline(&FONT_PLEX500_9, y, 27),
+                              &FONT_PLEX500_9, "UNSAVED", UI_COL_AMBER);
+            else
+                ui_text_right(228,
+                              ui_cap_baseline(&FONT_PLEX500_9, y, 27),
+                              &FONT_PLEX500_9, "CURRENT", UI_COL_TEAL);
+        }
+    }
+    render_footer("**enc** slot \xC2\xB7 **L/R** page",
+                  "**push** load");
+}
+
+/* MODEL (mockup): model list for one block. Only DRIVE has DSP
+ * models (CLEAN/CRUNCH/HIGH GAIN); every other block honestly
+ * lists its single model. L/R toggles the block on/off. */
+static void render_model(void)
+{
+    static const char *drive_desc[FLIP_DRIVE_MODEL_COUNT] = {
+        "Low gain, stays clean", "Mid gain breakup",
+        "Saturated high gain"
+    };
+    static const char *block_desc[9] = {
+        "Threshold noise gate", "Level compressor", "",
+        "Bass, mid and treble stack", "3-band EQ, 50 = flat",
+        "FIR cabinet simulation", "Digital delay, ping-pong",
+        "Stereo reverb", "Preset master level"
     };
     const flip_preset_t *preset = flip_app_current_preset();
-    char buf[40];
-    fb_puts(120, 26, preset->name, COL_FG, COL_PANEL, 1);
-    int start = (int)selected_param - 2;
-    if (start > FLIP_PARAM_COUNT - 6) start = FLIP_PARAM_COUNT - 6;
-    if (start < 0) start = 0;
-    for (int row = 0; row < 6; row++) {
-        uint8_t i = (uint8_t)(start + row);
-        uint16_t y = (uint16_t)(48 + row * 26);
-        bool sel = i == selected_param;
-        bool on = param_bit[i] == 0 ||
-                  (preset->fx.enabled & param_bit[i]) != 0;
-        flip_color_t row_bg = sel ? COL_CYAN : COL_BG;
-        if (sel) fb_rect(4, y, FB_W - 8, 22, row_bg);
-        fb_rect(10, (uint16_t)(y + 6), 10, 10,
-                on ? COL_PRIMARY : COL_MUTED);
-        if (i == FLIP_PARAM_DRIVE)
-            snprintf(buf, sizeof(buf), "DRIVE %d %s",
-                     flip_app_param_value(i),
-                     drive_model_name(preset->fx.drive_model));
-        else
-            snprintf(buf, sizeof(buf), "%s %d %s",
-                     flip_app_param_name(i), flip_app_param_value(i),
-                     on ? "ON" : "OFF");
-        fb_puts(28, (uint16_t)(y + 4), buf, sel ? COL_BLACK : COL_FG,
-                row_bg, 2);
+    char buf[48];
+    int n = model_count(model_block);
+    bool on = model_block >= 8 ||
+              (preset->fx.enabled & block_info[model_block].bit) != 0;
+    int row_h = n == 3 ? 44 : 64; /* rows fill the content zone */
+    ui_rect(12, LIST_TOP, FB_W - 24, 1, UI_COL_LINE);
+    for (int i = 0; i < n; i++) {
+        int y = LIST_TOP + i * row_h;
+        bool sel = i == ui_stub.model_sel;
+        bool active = model_block == 2
+            ? i == preset->fx.drive_model : i == 0;
+        ui_row_bg(y, row_h, sel);
+        const char *name = model_block == 2
+            ? drive_model_name((uint8_t)i)
+            : model_block >= 8 ? "LEVEL"
+                               : block_info[model_block].model;
+        ui_text(18, y + row_h / 2 - 2, &FONT_ARCH600_12, name,
+                sel ? UI_COL_CYAN : UI_COL_INK, 0);
+        ui_text(18, y + row_h / 2 + 12, &FONT_ARCH400_9,
+                model_block == 2 ? drive_desc[i]
+                                 : block_desc[model_block],
+                UI_COL_DIM, 0);
+        if (active)
+            ui_text_right(228, y + row_h / 2 - 2, &FONT_PLEX500_9,
+                          "ACTIVE",
+                          UI_COL_TEAL);
     }
-    render_footer("**enc** select", "**push** edit \xC2\xB7 **L+R** save");
+    /* Params summary + block state, mockup .model-params. */
+    int y = LIST_TOP + n * row_h + 8;
+    int8_t primary = model_block < 8
+        ? block_info[model_block].primary : FLIP_PARAM_MASTER;
+    if (primary >= 0)
+        snprintf(buf, sizeof(buf), "%s %d",
+                 flip_app_param_name((uint8_t)primary),
+                 flip_app_param_value((uint8_t)primary));
+    else
+        snprintf(buf, sizeof(buf), "No editable parameter yet");
+    ui_text(12, y + 9, &FONT_PLEX500_9, buf, UI_COL_DIM, 0);
+    if (model_block < 8) ui_state_pill(y, 12, on);
+    render_footer("**enc** model \xC2\xB7 **L/R** on/off",
+                  "**para** block \xC2\xB7 **push** apply");
 }
 
 /* PARAM: large value, bar, range/curve from param metadata,
@@ -1502,38 +1871,76 @@ static void render_scene(void)
     render_footer("**L/R** scene \xC2\xB7 **enc** morph","**HOME** menu");
 }
 
-/* SETTINGS: OUTPUT profile + DITHER + MASTER are real preset
- * state (dirty on edit); BRIGHTNESS is a stub (no backlight
- * driver yet) and never dirties the preset. */
+/* SETTINGS (mockup .set-row): name + sub-description, mono
+ * value right, cyan underline while editing. Rows 0-9 are real
+ * preset state (brightness stub marked *); BT/USB/battery are
+ * honest status rows, not editable, never faked. */
 static void render_settings(void)
 {
-    static const char *output_names[] = { "PHONES", "AMP", "MIXER" };
-    char values[FLIP_SETTINGS_COUNT][24];
-    snprintf(values[0], sizeof(values[0]), "%s",
-             output_names[current_preset.fx.output_profile <= 2
-                              ? current_preset.fx.output_profile : 0]);
-    snprintf(values[1], sizeof(values[1]), "%s",
-             current_preset.fx.dither ? "ON" : "OFF");
-    snprintf(values[2], sizeof(values[2]), "%u (SHELL)",
-             ui_stub.brightness);
-    snprintf(values[3], sizeof(values[3]), "%d",
-             flip_app_param_value(FLIP_PARAM_MASTER));
     static const char *names[FLIP_SETTINGS_COUNT] = {
-        "OUTPUT", "DITHER", "BRIGHTNESS", "MASTER"
+        "OUTPUT", "DITHER", "BRIGHTNESS", "MASTER", "INPUT",
+        "EQ LOW", "EQ MID", "EQ HIGH", "DELAY FB", "REVERB DECAY",
+        "BLUETOOTH", "USB", "BATTERY"
     };
-    for (uint8_t i = 0; i < FLIP_SETTINGS_COUNT; i++) {
-        uint16_t y = (uint16_t)(56 + i * 34);
+    static const char *subs[FLIP_SETTINGS_COUNT] = {
+        "Phones / amp / mixer", "TPDF output dither",
+        "Stub, no backlight driver", "Preset master level",
+        "Input gain, 50 = unity", "3-band EQ, 50 = flat",
+        "3-band EQ, 50 = flat", "3-band EQ, 50 = flat",
+        "Delay feedback amount", "Reverb decay amount",
+        "No BT stack yet", "No USB stack yet",
+        "Channel ch9 unverified"
+    };
+    static const char *output_names[] = { "PHONES", "AMP", "MIXER" };
+    const flip_fx_params_t *fx = &current_preset.fx;
+    char value[24];
+    int start = (int)ui_stub.settings_sel - 2;
+    if (start > FLIP_SETTINGS_COUNT - 6)
+        start = FLIP_SETTINGS_COUNT - 6;
+    if (start < 0) start = 0;
+    ui_rect(12, LIST_TOP, FB_W - 24, 1, UI_COL_LINE);
+    for (int row = 0; row < 6; row++) {
+        int i = start + row;
+        int y = LIST_TOP + row * 27;
         bool sel = i == ui_stub.settings_sel;
-        flip_color_t row_bg = sel ? (ui_stub.settings_edit
-                                         ? COL_WARN : COL_ACCENT)
-                                  : COL_BG;
-        if (sel) fb_rect(4, y, FB_W - 8, 28, row_bg);
-        fb_puts(12, (uint16_t)(y + 7), names[i],
-                sel ? COL_BLACK : COL_FG, row_bg, 2);
-        fb_puts(150, (uint16_t)(y + 7), values[i],
-                sel ? COL_BLACK : COL_CYAN, row_bg, 2);
+        bool editing = sel && ui_stub.settings_edit;
+        switch (i) {
+        case 0: snprintf(value, sizeof(value), "%s",
+                    output_names[fx->output_profile <= 2
+                                     ? fx->output_profile : 0]);
+            break;
+        case 1: snprintf(value, sizeof(value), "%s",
+                         fx->dither ? "ON" : "OFF"); break;
+        case 2: snprintf(value, sizeof(value), "%u*",
+                         ui_stub.brightness); break;
+        case 3: snprintf(value, sizeof(value), "%d",
+                    flip_app_param_value(FLIP_PARAM_MASTER)); break;
+        case 4: snprintf(value, sizeof(value), "%u",
+                         fx->input_gain); break;
+        case 5: snprintf(value, sizeof(value), "%u", fx->eq_low); break;
+        case 6: snprintf(value, sizeof(value), "%u", fx->eq_mid); break;
+        case 7: snprintf(value, sizeof(value), "%u", fx->eq_high); break;
+        case 8: snprintf(value, sizeof(value), "%u", fx->delay_fb); break;
+        case 9: snprintf(value, sizeof(value), "%u",
+                         fx->reverb_decay); break;
+        case 12: snprintf(value, sizeof(value), "--%%"); break;
+        default: snprintf(value, sizeof(value), "OFF"); break;
+        }
+        ui_row_bg(y, 27, sel);
+        ui_text(18, y + 14, &FONT_ARCH500_11, names[i],
+                sel ? UI_COL_CYAN : UI_COL_INK, 0);
+        ui_text(18, y + 24, &FONT_ARCH400_9, subs[i], UI_COL_DIM, 0);
+        int vw = ui_text_w(&FONT_PLEX500_12, value, 0);
+        int vbase = ui_cap_baseline(&FONT_PLEX500_12, y, 27);
+        ui_text(228 - vw, vbase, &FONT_PLEX500_12, value,
+                editing ? UI_COL_CYAN :
+                i >= FLIP_SETTINGS_EDITABLE ? UI_COL_DIM : UI_COL_INK,
+                0);
+        if (editing)
+            ui_rect(228 - vw, vbase + 3, vw, 2, UI_COL_CYAN);
     }
-    render_footer(ui_stub.settings_edit ? "**enc** edit" : "**enc** scroll",
+    render_footer(ui_stub.settings_edit ? "**enc** edit"
+                                        : "**enc** scroll",
                   "**push** edit \xC2\xB7 **HOME** menu");
 }
 
@@ -1573,6 +1980,8 @@ void flip_app_render_ui(void)
     case UI_SCENE: render_scene(); break;
     case UI_SETTINGS: render_settings(); break;
     case UI_STAGE: render_stage(); break;
+    case UI_PRESETS: render_presets(); break;
+    case UI_MODEL: render_model(); break;
     default: render_home(); break;
     }
     /* VOL overlay over every screen (pot move or VOL-/+). */

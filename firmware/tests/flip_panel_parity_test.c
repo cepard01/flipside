@@ -125,10 +125,15 @@ int main(void)
           "HOME opens chain list in SELECT, no preset change");
     uint32_t frame_chain = flip_emu_frame_hash();
     CHECK(frame_chain != frame_p1, "chain frame differs from PLAY");
+    /* Stage A: PARA in CHAIN opens the MODEL list (mockup);
+     * PUSH applies and returns. Still never navigates presets. */
     tap(FLIP_BTN_PARA);
     CHECK(flip_preset_slot == 0 &&
-          flip_app_screen() == FLIP_SCREEN_CHAIN,
-          "DIVERGENCE: PARA ignored in CHAIN");
+          flip_app_ui_mode() == UI_MODEL,
+          "DIVERGENCE: PARA in CHAIN opens MODEL list");
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_mode() == UI_CHAIN,
+          "MODEL PUSH applies and returns to CHAIN");
     tap(FLIP_BTN_RIGHT);
     CHECK(flip_preset_slot == 0 &&
           flip_app_selected_param() == FLIP_PARAM_DRIVE + 1,
@@ -230,39 +235,48 @@ int main(void)
     int values0[FLIP_PARAM_COUNT];
     for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++)
         values0[i] = flip_app_param_value(i);
+    /* Stage A (mockup semantics): the CHAIN encoder moves the
+     * BLOCK row (DRIVE row 2 -> CAB row 5); EQ/CAB have no
+     * editable param, so the parameter selection stays. L/R
+     * still moves the parameter one entry per tap. */
     step(0, 3);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE + 3,
-          "encoder +3 moves selection exactly three entries");
+    CHECK(flip_app_ui_stub()->chain_sel == 5 &&
+          flip_app_selected_param() == FLIP_PARAM_DRIVE,
+          "encoder +3 moves block row exactly three entries");
     step(0, -1);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE + 2,
-          "encoder -1 moves selection back exactly one entry");
+    CHECK(flip_app_ui_stub()->chain_sel == 4,
+          "encoder -1 moves block row back exactly one entry");
     tap(FLIP_BTN_RIGHT);
+    CHECK(flip_app_selected_param() == FLIP_PARAM_BASS &&
+          flip_app_ui_stub()->chain_sel == 3,
+          "RIGHT moves parameter, block row follows");
     tap(FLIP_BTN_LEFT);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE + 2,
-          "LEFT/RIGHT move selection one entry per tap");
+    CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE,
+          "LEFT/RIGHT move parameter one entry per tap");
     bool values_kept = true;
     for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++)
         if (flip_app_param_value(i) != values0[i]) values_kept = false;
     CHECK(values_kept && !flip_app_preset_dirty(),
           "selection alone changes no value, stays clean");
-    /* Full cycle wraps to the start; LEFT from first wraps. */
-    step(0, FLIP_PARAM_COUNT);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE + 2,
-          "selection wraps after a full encoder cycle");
-    while (flip_app_selected_param() != FLIP_PARAM_DRIVE)
-        tap(FLIP_BTN_LEFT);
+    /* Full block cycle (9 rows) wraps; LEFT param wraps. */
+    step(0, 9);
+    CHECK(flip_app_ui_stub()->chain_sel == 2 &&
+          flip_app_selected_param() == FLIP_PARAM_DRIVE,
+          "block row wraps after a full encoder cycle");
     tap(FLIP_BTN_LEFT);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_COUNT - 1,
-          "selection wraps first -> last");
-    /* Extreme encoder deltas clamp to +-1000 steps, then wrap:
-     * 1000 % 10 == 0, so a slam lands back on the same entry and
-     * can never overflow. */
-    step(0, INT32_MAX);
     CHECK(flip_app_selected_param() == FLIP_PARAM_COUNT - 1 &&
+          flip_app_ui_stub()->chain_sel == 8,
+          "parameter selection wraps first -> last (MASTER row)");
+    /* Extreme encoder deltas clamp to +-1000 steps, then wrap
+     * over 9 rows (1000 % 9 == 1) and can never overflow. */
+    step(0, INT32_MAX);
+    CHECK(flip_app_ui_stub()->chain_sel == 0 &&
+          flip_app_selected_param() == FLIP_PARAM_GATE &&
           !flip_app_preset_dirty(),
           "encoder slam in SELECT clamps/wraps safely, no edit");
     step(0, INT32_MIN);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_COUNT - 1,
+    CHECK(flip_app_ui_stub()->chain_sel == 8 &&
+          flip_app_selected_param() == FLIP_PARAM_MASTER,
           "negative encoder slam in SELECT clamps/wraps safely");
     /* Every selectable entry has a distinct non-empty label. */
     bool labels_ok = true;
@@ -334,11 +348,13 @@ int main(void)
     drive_before = flip_app_param_value(FLIP_PARAM_DRIVE);
     step(FLIP_BTN_PUSH, 2);
     step(0, 0);
+    /* Stage A: encoder in SELECT moves block rows (DRIVE row 2
+     * -> EQ row 4); EQ has no param, selection stays DRIVE. */
     CHECK(flip_app_edit_mode() == FLIP_MODE_SELECT &&
-          flip_app_selected_param() ==
-              (uint8_t)(sel_before + 2) &&
+          flip_app_ui_stub()->chain_sel == 4 &&
+          flip_app_selected_param() == sel_before &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == drive_before,
-          "same-frame PUSH+encoder selects in the new SELECT mode");
+          "same-frame PUSH+encoder selects block in SELECT mode");
     /* Same-frame HOME+encoder acts on the new screen: CHAIN
      * SELECT + HOME + 1 lands in TUNER, encoder inert there. */
     while (flip_app_selected_param() != FLIP_PARAM_DRIVE)
@@ -560,11 +576,14 @@ int main(void)
           replay_screen[0] == replay_screen[1] &&
           replay_mode[0] == replay_mode[1],
           "stock-trace replay is deterministic");
+    /* Stage A divergence: encoder moves blocks, so +3/-1 from
+     * DRIVE lands on EQ and PUSH opens its MODEL list (EQ has
+     * no editable parameter yet) instead of CHAIN EDIT. */
     CHECK(replay_slot[0] == 0 &&
-          replay_sel[0] == FLIP_PARAM_DRIVE + 2 &&
+          replay_sel[0] == FLIP_PARAM_DRIVE &&
           replay_screen[0] == FLIP_SCREEN_CHAIN &&
-          replay_mode[0] == FLIP_MODE_EDIT,
-          "replay lands in CHAIN EDIT on the third entry");
+          replay_mode[0] == FLIP_MODE_SELECT,
+          "replay lands in EQ MODEL list (block semantics)");
 
     flip_emu_set_virtual_clock(false);
     printf(failures ? "RESULT: %d FAILURES\n"

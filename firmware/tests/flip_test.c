@@ -382,9 +382,19 @@ int main(void)
     CHECK(flip_app_selected_param() == FLIP_PARAM_BASS &&
           flip_preset_slot == 0,
           "RIGHT in CHAIN selects next parameter");
+    /* Stage A (mockup semantics): CHAIN encoder moves the
+     * BLOCK row; L/R moves the parameter. BASS lives in TONE,
+     * +1 block is EQ (no editable param: selection stays). */
     flip_app_handle_input(0, +1);
+    CHECK(flip_app_selected_param() == FLIP_PARAM_BASS &&
+          flip_app_ui_stub()->chain_sel == 4,
+          "encoder in CHAIN moves block row (TONE -> EQ)");
+    flip_app_handle_input(0, -1);
+    CHECK(flip_app_ui_stub()->chain_sel == 3,
+          "encoder back to TONE block");
+    tap_btn(FLIP_BTN_RIGHT);
     CHECK(flip_app_selected_param() == FLIP_PARAM_MID,
-          "encoder in SELECT moves selection");
+          "RIGHT in CHAIN selects next parameter");
     tap_btn(FLIP_BTN_LEFT);
     CHECK(flip_app_selected_param() == FLIP_PARAM_BASS,
           "LEFT in CHAIN selects previous parameter");
@@ -1583,18 +1593,28 @@ int main(void)
         CHECK(flip_looper_state() == FLIP_LOOP_STOP &&
               flip_looper_length_ms() == 0, "short take discarded");
         printf("  looper peaks play=%d overdub=%d\n", peak_play, peak_od);
-        /* Drive model switching (PARA on DRIVE, mockup L1). */
+        /* Drive model switching (stage A): PARA in CHAIN opens
+         * the MODEL list, encoder picks, PUSH applies. */
         flip_app_init();
         tap_btn(FLIP_BTN_HOME); /* CHAIN, DRIVE selected */
         uint8_t m0 = flip_app_current_preset()->fx.drive_model;
         tap_btn(FLIP_BTN_PARA);
-        CHECK(flip_app_current_preset()->fx.drive_model ==
+        CHECK(flip_app_ui_mode() == UI_MODEL,
+              "PARA in CHAIN opens MODEL list");
+        flip_app_handle_input(0, +1);
+        tap_btn(FLIP_BTN_PUSH);
+        CHECK(flip_app_ui_mode() == UI_CHAIN &&
+              flip_app_current_preset()->fx.drive_model ==
               (m0 + 1u) % FLIP_DRIVE_MODEL_COUNT,
-              "PARA cycles drive model");
+              "MODEL encoder+PUSH applies next drive model");
         tap_btn(FLIP_BTN_PARA);
+        flip_app_handle_input(0, +1);
+        tap_btn(FLIP_BTN_PUSH);
         tap_btn(FLIP_BTN_PARA);
+        flip_app_handle_input(0, +1);
+        tap_btn(FLIP_BTN_PUSH);
         CHECK(flip_app_current_preset()->fx.drive_model == m0,
-              "drive model wraps");
+              "drive model wraps through MODEL list");
         go_home();
     }
 

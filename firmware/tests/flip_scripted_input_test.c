@@ -324,16 +324,17 @@ int main(void)
     step(0, 1); /* quick-edit: dirty "*" appears */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
     check_golden("preset0-dirty", 0xc5bf064cu);
-    tap(FLIP_BTN_HOME); /* CHAIN SELECT, dirty header */
-    check_golden("chain-select-dirty", 0x8884391bu);
+    tap(FLIP_BTN_HOME); /* CHAIN block list (stage A goldens regen
+     * 2026-12-23: CHAIN/SETTINGS faithful lists, PRESETS added) */
+    check_golden("chain-select-dirty", 0x446570eau);
     step(0, 1); /* select BASS */
-    check_golden("chain-select-bass", 0x114dff5bu);
+    check_golden("chain-select-bass", 0x99262d5fu);
     tap(FLIP_BTN_PUSH); /* EDIT */
     check_golden("chain-edit-bass", 0xef3d34f3u);
     step(0, 5);
     check_golden("param-edit-bass", 0x56ddc0c1u);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
-    check_golden("chain-after-param", 0x965a927bu);
+    check_golden("chain-after-param", 0x73943c37u);
     /* TUNER/METRO are real DSP now (flip_tools; goldens regen
      * 2026-12-23, SHELL labels gone); SCENE still shell, LOOPER real. */
     tap(FLIP_BTN_HOME);
@@ -371,10 +372,24 @@ int main(void)
     CHECK(flip_app_current_preset()->fx.output_profile == 1 &&
           flip_app_preset_dirty(),
           "settings OUTPUT edit is real preset state");
-    check_golden("settings-edit", 0x810cea63u);
+    check_golden("settings-edit", 0x8cc1f55eu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_STAGE, "HOME cycles to STAGE");
     check_golden("stage", 0x7c0f4e25u);
+    /* Stage A: PRESETS joined the cycle after STAGE. */
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_PRESETS,
+          "HOME cycles STAGE -> PRESETS");
+    check_golden("presets", 0xa9bac4eeu);
+    step(0, 1);
+    CHECK(flip_app_ui_stub()->presets_sel == 1,
+          "PRESETS encoder moves slot cursor");
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_mode() == UI_HOME && flip_preset_slot == 1,
+          "PRESETS PUSH loads slot and returns HOME");
+    tap(FLIP_BTN_LEFT); /* back to P01 for the wrap check */
+    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_PRESETS; i++)
+        tap(FLIP_BTN_HOME);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_HOME, "HOME cycle wraps to HOME");
     flip_hal_deinit();

@@ -5,12 +5,15 @@
  * flip_app.h — Application: presets, parameter editing, UI, audio
  * Open-source firmware for M-VAVE / Donner Pocket AMP (JieLi AC791N / pi32v2)
  *
- * UI: nine screens (ui_mode_t below; docs/ui-foundation.md).
+ * UI: eleven screens (ui_mode_t below; docs/ui-foundation.md).
  * Faithful-mockup plan: stage 0 foundation (2bpp Archivo/Plex
- * fonts, exact tokens, status bar/topbar/hint pill) + stage 1
- * HOME landed 2026-12-23; other screen bodies still use the
- * legacy 5x7 font until their stage.
- * HOME (boot) is the play screen, CHAIN the parameter list,
+ * fonts, exact tokens, status bar/topbar/hint pill), stage 1
+ * HOME and stage A lists (CHAIN blocks, PRESETS, MODEL,
+ * SETTINGS) landed 2026-12-23; PARAM/TUNER/METRO/LOOPER/
+ * SCENE/STAGE bodies still use the legacy 5x7 font until
+ * their stage.
+ * HOME (boot) is the play screen, CHAIN the block list,
+ * PRESETS the 40-slot list, MODEL the per-block model list,
  * PARAM the large-value editor; TUNER (autocorrelation pitch)
  * METRO (click audio) and LOOPER (3 s mu-law loop) are real
  * DSP (flip_tools.h); SCENE is a shell over stub state until
@@ -23,28 +26,38 @@
  * Controls (emulator keys in parentheses):
  *   HOME (h)              cycle top modes HOME -> CHAIN -> TUNER
  *                         -> METRO -> LOOPER -> SCENE -> SETTINGS
- *                         -> STAGE -> HOME; in PARAM, HOME returns
- *                         to CHAIN. (Divergence from the earlier
+ *                         -> STAGE -> PRESETS -> HOME; in PARAM
+ *                         or MODEL, HOME returns to CHAIN. (Divergence from the earlier
  *                         PLAY<->CHAIN toggle and from stock HOME:
  *                         first press still opens the chain list.)
  *   PUSH (Enter)          HOME/STAGE/CHAIN: open PARAM editor on
- *                         the selected parameter; PARAM: back to
- *                         CHAIN; TUNER: mute toggle;
+ *                         the selected parameter (EQ/CAB in
+ *                         CHAIN open MODEL: no editable param);
+ *                         PARAM/MODEL: back to CHAIN (MODEL
+ *                         applies the picked drive model);
+ *                         PRESETS: load slot, back to HOME;
+ *                         TUNER: mute toggle;
  *                         METRO: tap tempo; LOOPER:
  *                         transport rec/play/overdub;
  *                         SCENE: next
  *                         scene (stub); SETTINGS: toggle edit.
  *   LEFT / RIGHT          HOME/STAGE: previous / next preset;
  *                         CHAIN/PARAM: move parameter selection;
- *                         METRO: BPM -/+ 1; LOOPER: speed -/+ 5;
- *                         SCENE: scene -/+; SETTINGS: scroll.
+ *                         PRESETS: page -/+ 6 slots; MODEL:
+ *                         toggle block on/off; METRO: BPM -/+ 1;
+ *                         LOOPER: speed -/+ 5; SCENE: scene -/+;
+ *                         SETTINGS: scroll.
  *   PARA (p)              HOME/STAGE: next preset (legacy
  *                         emulator alias; no PARA pin on chip);
- *                         LOOPER: reverse toggle; ignored
- *                         elsewhere.
+ *                         CHAIN: open MODEL for the selected
+ *                         block; MODEL: next block; PARAM on
+ *                         DRIVE: cycle drive model; LOOPER:
+ *                         reverse toggle; ignored elsewhere.
  *   encoder (up/down)     HOME/STAGE quick-edit and PARAM: edit
  *                         the selected parameter; CHAIN: move
- *                         selection (wraps); METRO: BPM; LOOPER:
+ *                         block row (wraps); PRESETS: scroll
+ *                         slots; MODEL: pick model; METRO: BPM;
+ *                         LOOPER:
  *                         speed; SCENE: morph % (stub);
  *                         SETTINGS: scroll, or edit when editing.
  *   VOL- / VOL+ (- / +)   preset master -/+ 5, every screen
@@ -162,7 +175,8 @@ uint8_t flip_app_selected_param(void);
  * (and SETTINGS while editing), SELECT otherwise. */
 typedef enum {
     UI_HOME = 0, UI_CHAIN, UI_PARAM, UI_TUNER, UI_METRO,
-    UI_LOOPER, UI_SCENE, UI_SETTINGS, UI_STAGE, UI_MODE_COUNT
+    UI_LOOPER, UI_SCENE, UI_SETTINGS, UI_STAGE, UI_PRESETS,
+    UI_MODEL, UI_MODE_COUNT
 } ui_mode_t;
 typedef enum { FLIP_SCREEN_PLAY = 0, FLIP_SCREEN_CHAIN } flip_screen_t;
 typedef enum { FLIP_MODE_SELECT = 0, FLIP_MODE_EDIT } flip_edit_mode_t;
@@ -183,6 +197,9 @@ typedef struct {
     uint8_t morph_pct;     /* 0..100 (stub) */
     uint8_t settings_sel;
     bool settings_edit;
+    uint8_t chain_sel;    /* CHAIN row 0..7 blocks (chain order), 8 = MASTER */
+    uint8_t presets_sel;  /* PRESETS cursor slot 0..39 */
+    uint8_t model_sel;    /* MODEL cursor (DRIVE models; else 0) */
     uint8_t brightness;    /* 0..100 stub, no backlight driver yet */
 } flip_ui_stub_t;
 const flip_ui_stub_t *flip_app_ui_stub(void);

@@ -46,8 +46,9 @@ never leak into `app/` or `dsp/`.
   50 -> 96 KiB for the font foundation — the app flash area
   is 659,456 B and the pi32v2 cross binary is 43,672 B against the
   397,312 B load-image gate before the preset bank, so portable
-  text at 96 KiB keeps >75% flash headroom), data <= 2,560 B
-  (measured 2,124 B, font table pointers; rodata on chip), BSS <= 352 KiB (real SRAM budget:
+  text at 96 KiB keeps >75% flash headroom), data <= 3,072 B
+  (measured 2,800 B after stage A lists, font/block table
+  pointers; rodata on chip), BSS <= 352 KiB (real SRAM budget:
   docs/memory-map.md) (measured 355,630 B host proxy = framebuffer
   + chain + bank state + 132,354 B looper mu-law buffer; real
   cross .pool ~343 KiB of 368 KiB, ~22 KiB headroom left — IR or

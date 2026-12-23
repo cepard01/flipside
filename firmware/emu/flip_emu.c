@@ -1151,33 +1151,32 @@ static int emu_render_di(const char *in_path, const char *out_path,
 }
 
 
-/* Deterministic screen dumps: walk HOME -> CHAIN -> PARAM ->
- * CHAIN -> TUNER -> METRO -> LOOPER -> SCENE -> SETTINGS ->
- * STAGE with scripted taps and dump one PPM per screen. */
+/* Deterministic screen dumps: walk every screen with scripted
+ * taps and dump one PPM per screen (docs/emulator.md). */
 static int emu_dump_screens(const char *dir)
 {
-    static const char *names[] = {
-        "home", "chain", "param", "tuner", "metro",
-        "looper", "scene", "settings", "stage"
+    static const struct { const char *name; uint32_t taps[3]; } walk[] = {
+        { "home",     { 0, 0, 0 } },
+        { "chain",    { FLIP_BTN_HOME, 0, 0 } },
+        { "model",    { FLIP_BTN_PARA, 0, 0 } },
+        { "param",    { FLIP_BTN_PUSH, FLIP_BTN_PUSH, 0 } },
+        { "tuner",    { FLIP_BTN_PUSH, FLIP_BTN_HOME, 0 } },
+        { "metro",    { FLIP_BTN_HOME, 0, 0 } },
+        { "looper",   { FLIP_BTN_HOME, 0, 0 } },
+        { "scene",    { FLIP_BTN_HOME, 0, 0 } },
+        { "settings", { FLIP_BTN_HOME, 0, 0 } },
+        { "stage",    { FLIP_BTN_HOME, 0, 0 } },
+        { "presets",  { FLIP_BTN_HOME, 0, 0 } },
     };
-    /* Button to tap BEFORE each dump (0 = boot screen). */
-    static const uint32_t steps[] = {
-        0, FLIP_BTN_HOME, FLIP_BTN_PUSH, FLIP_BTN_PUSH,
-        FLIP_BTN_HOME, FLIP_BTN_HOME, FLIP_BTN_HOME,
-        FLIP_BTN_HOME, FLIP_BTN_HOME
-    };
-    /* steps[3] PUSH returns PARAM->CHAIN, then HOME->TUNER. */
-    for (int i = 0; i < 9; i++) {
-        if (steps[i] && flip_emu_gesture_tap(steps[i]) < 0)
-            return -1;
-        if (i == 3) { /* CHAIN again: advance to TUNER, no dump */
-            if (flip_emu_gesture_tap(FLIP_BTN_HOME) < 0) return -1;
-        }
+    for (size_t i = 0; i < sizeof(walk) / sizeof(walk[0]); i++) {
+        for (int t = 0; t < 3 && walk[i].taps[t]; t++)
+            if (flip_emu_gesture_tap(walk[i].taps[t]) < 0)
+                return -1;
         flip_app_main_iter();
         char path[512];
-        snprintf(path, sizeof(path), "%s/%s.ppm", dir, names[i]);
+        snprintf(path, sizeof(path), "%s/%s.ppm", dir, walk[i].name);
         if (emu_dump_ppm(path) < 0) return -1;
-        flip_log("emu: screen %s mode %d -> %s\n", names[i],
+        flip_log("emu: screen %s mode %d -> %s\n", walk[i].name,
                  (int)flip_app_ui_mode(), path);
     }
     return 0;

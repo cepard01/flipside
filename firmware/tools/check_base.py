@@ -59,8 +59,9 @@ TEXT_BUDGET_BYTES = 96 * 1024  # 50 -> 96 KiB 2026-12-23: faithful
 # measured 49,198 B). 46 -> 48 KiB earlier: looper
 # DSP (dsp/flip_tools.c, measured portable text 47,637 B);
 # flash gate remains 397312 B, >88% headroom.
-DATA_BUDGET_BYTES = 2560  # 1536 -> 2560 2026-12-23: font table
-# pointers (measured 2,124 B host; rodata on chip)
+DATA_BUDGET_BYTES = 3072  # 2560 -> 3072 2026-12-23: stage A lists
+# (more font tables + block table pointers, measured 2,800 B host;
+# rodata on chip). 1536 -> 2560 earlier: font table pointers.
 # 320 -> 352 KiB 2026-12-23: looper mu-law buffer 132,354 B in POOL
 # (measured portable BSS 355,630 B... budget is the host proxy cap;
 # real cross .pool 214 KiB + 129 KiB loop = ~343 KiB of 368 KiB,

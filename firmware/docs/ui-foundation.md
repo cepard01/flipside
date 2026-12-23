@@ -72,10 +72,29 @@ sizes — expect one more documented bump, still far under the
 397,312 B load-image gate). Data 2,124 B (font table pointers on
 host; rodata on chip), budget 1,536 → 2,560 B.
 
+## Stage A — lists (2026-12-23)
+
+CHAIN is now the mockup block list (idx, name + model, value,
+ON/OFF pill; 8 real blocks + MASTER row; DSP% omitted — per-block
+load is not measured on device, never invented). PRESETS is a
+6-row window over the 40 slots with CURRENT/UNSAVED tags and
+saved/factory/empty subs read from the bank without loading.
+MODEL lists the real DRIVE models (CLEAN/CRUNCH/HIGH GAIN);
+every other block honestly lists its single model. SETTINGS
+grew to 13 rows: OUTPUT/DITHER/BRIGHTNESS(stub*)/MASTER plus
+real INPUT, EQ LOW/MID/HIGH, DELAY FB, REVERB DECAY, and honest
+non-editable BLUETOOTH OFF / USB OFF / BATTERY --% status rows.
+Semantics (mockup, parity tests updated intentionally): CHAIN
+encoder moves the block row, L/R moves the parameter, PARA in
+CHAIN opens MODEL (L/R there toggles block on/off, PARA cycles
+block), PUSH on EQ/CAB opens MODEL (no editable param yet).
+PRESETS joined the HOME cycle after STAGE (CHAIN->TUNER order
+untouched); encoder scrolls, L/R pages, PUSH loads to HOME.
+SYSTEM/CONNECT/MIDI/IR/FOOTSWITCH screens do not exist yet —
+their honest states live in SETTINGS until those features land.
+
 ## Next stages (each gated by Pedro's visual OK)
 
-2. Lists: PRESETS, CHAIN (blocks), MODEL, SETTINGS, SYSTEM, CONNECT,
-   MIDI, IR, FOOTSWITCH — honest OFFLINE/UNVERIFIED states.
 3. PARAM/EXP/EQ (tabs, 48px value).
 4. TUNER/METRO/LOOPER/SCENE/STAGE (56px note/BPM, looper ring,
    scene cards; morph labeled parked).
