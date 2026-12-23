@@ -38,17 +38,18 @@ FIRMWARES = [("stock", "STOCK_FWSC", "fwsc"), ("onyx", "ONYX_FWSC", "fwsc"),
 # FLIPSIDE chip audio was wired 2026-12-23 (callback registration,
 # ICFG nibble, icfg master enable, ISR rti wrapper): DI 440 Hz now
 # reaches TX in the emulator (peak ~7k at 250 permille). It is not
-# real-time yet -- the DSP ISR overruns the 64-frame half period
-# (~1404 of ~2067 halves in 3000 ms, UI starved to 3 frames), so
-# segment timing here does not line up. Reported, not asserted
-# away: a change shows up in the numbers, not as a failure. Onyx used to read
+# real-time since the DSP optimization block (branch-light clamp,
+# symmetric cab FIR, 32-bit divisions, stereo reverb one pass):
+# 2068 halves in the 3000-6000 ms window (2067 expected), UI at
+# 30+ frames, no watchdog resets. Boot offset ~320 ms accounts
+# for the halves missing from a cold 3000 ms run. Onyx used to read
 # offset-binary (DC ~+16384, clipped) — that was the model's decode:
 # its TX words are 24-bit right-aligned without sign extension, and
 # ALNK CON0/CON1/CON3/LEN are identical across all four firmwares,
 # so there was no format bit to model. The decode now sign-extends
 # bit 23; Onyx measures as a clean, quiet sine (rms ~41 at DI 250
 # permille, DC ~0) and is asserted like stock/Pendel below.
-KNOWN = {"flipside": "audible TX but not real-time (ISR overruns half period)"}
+KNOWN = {"flipside": "audible TX, real-time in emulator (2068/2067 halves per 3 s window)"}
 
 
 def read_wav(path):

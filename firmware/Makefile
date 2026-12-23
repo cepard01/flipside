@@ -154,6 +154,12 @@ $(BUILDDIR)/cross/%.o: %.c
 	@$(MKDIR) $(dir $@)
 	$(PI32_CC) $(PI32_CFLAGS) -c $< -o $@
 
+# DSP runs in the audio ISR with a 64-frame half-period budget;
+# -Os codegen there overran it in the emulator. -O2 for dsp/ only.
+$(BUILDDIR)/cross/dsp/%.o: dsp/%.c
+	@$(MKDIR) $(dir $@)
+	$(PI32_CC) $(PI32_CFLAGS) -O2 -c $< -o $@
+
 $(BUILDDIR)/cross/hal/crt0.o: hal/crt0.S
 	@$(MKDIR) $(dir $@)
 	$(PI32_CC) $(PI32_CFLAGS) -c $< -o $@

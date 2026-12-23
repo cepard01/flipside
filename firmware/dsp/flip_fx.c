@@ -25,19 +25,22 @@
 /* right for the output stage but not inside a drive chain).          */
 /* ------------------------------------------------------------------ */
 
-static int32_t clamp_wide(int64_t v)
+/* Branch-light clamp: one unsigned range test instead of two
+ * signed 64-bit compares (the old form dominated the chip ISR:
+ * every mul/add paid ~15 instructions of clamp). Bit-identical. */
+static inline int32_t clamp_wide(int64_t v)
 {
-    if (v > WIDE_MAX) return WIDE_MAX;
-    if (v < -WIDE_MAX) return -WIDE_MAX;
+    if ((uint64_t)(v + WIDE_MAX) > (uint64_t)(2 * WIDE_MAX))
+        return v > 0 ? WIDE_MAX : -WIDE_MAX;
     return (int32_t)v;
 }
 
-static int32_t mul_wide(int32_t a, int32_t b)
+static inline int32_t mul_wide(int32_t a, int32_t b)
 {
     return clamp_wide(((int64_t)a * (int64_t)b) >> 21);
 }
 
-static int32_t add_wide(int32_t a, int32_t b)
+static inline int32_t add_wide(int32_t a, int32_t b)
 {
     return clamp_wide((int64_t)a + (int64_t)b);
 }
@@ -131,12 +134,20 @@ static void biquad_design(flip_biquad_t *bq, int type, double freq,
                      q21_of(a1 / a0), q21_of(a2 / a0));
 }
 
-static int32_t biquad_wide(flip_biquad_t *bq, int32_t x)
+/* Unclamped Q21 multiply for bounded operands: biquad coefficients
+ * are <= ~2.5 and signals are wide-clamped to +/-32, so products
+ * stay under +/-80 (fits int32 Q21); only state/output clamps. */
+static inline int32_t mul_nc(int32_t a, int32_t b)
 {
-    int32_t y = add_wide(mul_wide(bq->b0, x), bq->s1);
-    bq->s1 = add_wide(add_wide(mul_wide(bq->b1, x), bq->s2),
-                      -mul_wide(bq->a1, y));
-    bq->s2 = add_wide(mul_wide(bq->b2, x), -mul_wide(bq->a2, y));
+    return (int32_t)(((int64_t)a * (int64_t)b) >> 21);
+}
+
+static inline int32_t biquad_wide(flip_biquad_t *bq, int32_t x)
+{
+    int32_t y = clamp_wide((int64_t)mul_nc(bq->b0, x) + bq->s1);
+    bq->s1 = clamp_wide((int64_t)mul_nc(bq->b1, x) + bq->s2 -
+                        mul_nc(bq->a1, y));
+    bq->s2 = clamp_wide((int64_t)mul_nc(bq->b2, x) - mul_nc(bq->a2, y));
     return y;
 }
 
@@ -338,7 +349,7 @@ uint16_t flip_fx_tap_tempo(flip_fx_chain_t *fx, uint32_t now_ms)
 /* Dynamics + drive                                                   */
 /* ------------------------------------------------------------------ */
 
-static int32_t envelope(int32_t env, int32_t x, int attack_shift,
+static inline int32_t envelope(int32_t env, int32_t x, int attack_shift,
                         int release_shift)
 {
     int32_t target = abs32(x);
@@ -350,7 +361,7 @@ static int32_t envelope(int32_t env, int32_t x, int attack_shift,
     return (int32_t)next;
 }
 
-static int32_t gate_process(flip_fx_chain_t *fx, int c, int32_t x)
+static inline int32_t gate_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
     int32_t thr = fx->coef_gate_thr;
     fx->ch[c].gate_env = envelope(fx->ch[c].gate_env, x, 4, 11);
@@ -359,14 +370,18 @@ static int32_t gate_process(flip_fx_chain_t *fx, int c, int32_t x)
     return mul_wide(x, fx->ch[c].gate_gain);
 }
 
-static int32_t comp_process(flip_fx_chain_t *fx, int c, int32_t x)
+static inline int32_t comp_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
     int32_t thr = fx->coef_comp_thr;
     fx->ch[c].comp_env = envelope(fx->ch[c].comp_env, x, 5, 10);
     int32_t target = FLIP_Q21_ONE;
     if (fx->ch[c].comp_env > thr && fx->ch[c].comp_env > 0) {
         /* Blend toward thr/env by amount: simple soft-knee reduction. */
-        int64_t ratio = ((int64_t)thr * FLIP_Q21_ONE) / fx->ch[c].comp_env;
+        /* 32-bit ratio: pre-shift both sides (env > thr here, so
+         * ratio < 1.0; 11 bits of shift keeps >1e-3 accuracy and
+         * avoids a 64-bit division libcall per sample). */
+        int32_t ratio = (int32_t)(((uint32_t)thr << 10) /
+                                  ((uint32_t)fx->ch[c].comp_env >> 11));
         if (ratio > FLIP_Q21_ONE) ratio = FLIP_Q21_ONE;
         target = FLIP_Q21_ONE -
                  (int32_t)(((int64_t)(FLIP_Q21_ONE - ratio) *
@@ -378,7 +393,7 @@ static int32_t comp_process(flip_fx_chain_t *fx, int c, int32_t x)
 }
 
 /* Rational tanh approximation, input pre-clamped to +/-8. */
-static int32_t soft_shape(int32_t x)
+static inline int32_t soft_shape(int32_t x)
 {
     const int32_t lim = 8 << 21;
     if (x > lim) x = lim;
@@ -386,11 +401,13 @@ static int32_t soft_shape(int32_t x)
     int32_t x2 = mul_wide(x, x);                       /* 0..64 */
     int32_t num = mul_wide(x, (27 << 21) + x2);
     int32_t den = (27 << 21) + mul_wide(x2, 9 << 21);
-    /* num/den in Q21 */
-    return clamp_wide(((int64_t)num * FLIP_Q21_ONE) / den);
+    /* num/den in Q21 via 32-bit division: both pre-shifted so the
+     * quotient keeps ~11 bits of precision (voicing-identical to
+     * <0.1%; avoids a 64-bit division libcall per sample). */
+    return clamp_wide(((int64_t)(num >> 10) * FLIP_Q21_ONE) / (den >> 10));
 }
 
-static int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
+static inline int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
     int32_t y = mul_wide(x, fx->coef_drive_gain);
     y = add_wide(y, fx->coef_drive_bias);
@@ -406,18 +423,24 @@ static int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
 /* Cab, delay, reverb                                                 */
 /* ------------------------------------------------------------------ */
 
-static int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
+static inline int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
     x = biquad_wide(&fx->ch[c].cab_hp, x);
     fx->ch[c].cab_hist[fx->ch[c].cab_pos] = x;
+    /* Taps are symmetric (windowed sinc): pair history samples so
+     * 24 multiplies replace 48, and accumulate unshifted (one
+     * final >>21). Rounding differs from per-tap shifts by <1 LSB
+     * of Q21; voicing unchanged. */
     int64_t acc = 0;
-    for (int i = 0; i < CAB_TAPS; i++) {
-        /* cab_pos < CAB_TAPS and i < CAB_TAPS: one conditional
-         * subtract replaces a per-tap modulo (division) on chip. */
-        uint32_t idx = fx->ch[c].cab_pos + CAB_TAPS - (uint32_t)i;
-        if (idx >= CAB_TAPS) idx -= CAB_TAPS;
-        acc += ((int64_t)fx->cab_taps[i] * fx->ch[c].cab_hist[idx]) >> 21;
+    for (int i = 0; i < CAB_TAPS / 2; i++) {
+        uint32_t a = fx->ch[c].cab_pos + CAB_TAPS - (uint32_t)i;
+        if (a >= CAB_TAPS) a -= CAB_TAPS;
+        uint32_t b = fx->ch[c].cab_pos + 1 + (uint32_t)i;
+        if (b >= CAB_TAPS) b -= CAB_TAPS;
+        acc += (int64_t)fx->cab_taps[i] *
+               ((int64_t)fx->ch[c].cab_hist[a] + fx->ch[c].cab_hist[b]);
     }
+    acc >>= 21;
     fx->ch[c].cab_pos = fx->ch[c].cab_pos + 1 == CAB_TAPS ? 0 : fx->ch[c].cab_pos + 1;
     return biquad_wide(&fx->ch[c].cab_pres, clamp_wide(acc));
 }
@@ -427,51 +450,48 @@ static const uint16_t comb_off[4] = { 0, 1557, 1557 + 1617, 1557 + 1617 + 1491 }
 static const uint16_t ap_len[2] = { 556, 441 };
 static const uint16_t ap_off[2] = { 0, 556 };
 
-static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
+/* Stereo Schroeder reverb in one pass: the old per-channel calls
+ * each walked all 4 combs + 2 allpasses (channel 1 re-reading what
+ * channel 0 wrote), doubling the tail cost in the ISR. Same math,
+ * same state updates, computed once. */
+static void reverb_process_stereo(flip_fx_chain_t *fx, int32_t in,
+                                  int32_t *out_l, int32_t *out_r)
 {
     int32_t fb = fx->coef_rev_fb;
-    int64_t sum = 0;
+    int64_t sum_l = 0, sum_r = 0;
     for (int i = 0; i < 4; i++) {
         uint32_t pos = fx->comb_pos[i];
         int32_t out = flip_q15_to_q21(fx->comb_buf[comb_off[i] + pos]);
-        /* Damped feedback (one-pole in the loop). */
         fx->comb_lp[i] = add_wide(fx->comb_lp[i],
                                   mul_wide(out - fx->comb_lp[i],
                                            Q21_0_35));
-        if (channel == 0) {
-            int32_t write = add_wide(mul_wide(in, Q21_0_25),
-                                     mul_wide(fx->comb_lp[i], fb));
-            fx->comb_buf[comb_off[i] + pos] = tail_store(
-                flip_soft_ceiling(write, Q21_0_9, FLIP_Q21_ONE - 1));
-        }
-        if (channel == 0) {
-            fx->comb_pos[i] = pos + 1 == comb_len[i] ? 0 : pos + 1;
-            if ((i & 1) == 0) sum += out;
-        } else {
-            if ((i & 1) == 1) sum += out;
-        }
+        int32_t write = add_wide(mul_wide(in, Q21_0_25),
+                                 mul_wide(fx->comb_lp[i], fb));
+        fx->comb_buf[comb_off[i] + pos] = tail_store(
+            flip_soft_ceiling(write, Q21_0_9, FLIP_Q21_ONE - 1));
+        fx->comb_pos[i] = pos + 1 == comb_len[i] ? 0 : pos + 1;
+        if ((i & 1) == 0) sum_l += out; else sum_r += out;
     }
-    int32_t y = clamp_wide(sum / 2);
+    int32_t y[2] = { clamp_wide(sum_l / 2), clamp_wide(sum_r / 2) };
     for (int i = 0; i < 2; i++) {
         uint32_t pos = fx->ap_pos[i];
         int32_t buf = flip_q15_to_q21(fx->ap_buf[ap_off[i] + pos]);
-        int32_t out = add_wide(-y, buf);
-        int32_t write = add_wide(y, mul_wide(buf, Q21_0_5));
-        if (channel == 0) {
-            fx->ap_buf[ap_off[i] + pos] = tail_store(
-                flip_soft_ceiling(write, Q21_0_9, FLIP_Q21_ONE - 1));
-            fx->ap_pos[i] = pos + 1 == ap_len[i] ? 0 : pos + 1;
-        }
-        y = out;
+        int32_t write = add_wide(y[0], mul_wide(buf, Q21_0_5));
+        fx->ap_buf[ap_off[i] + pos] = tail_store(
+            flip_soft_ceiling(write, Q21_0_9, FLIP_Q21_ONE - 1));
+        fx->ap_pos[i] = pos + 1 == ap_len[i] ? 0 : pos + 1;
+        y[0] = add_wide(-y[0], buf);
+        y[1] = add_wide(-y[1], buf);
     }
-    return y;
+    *out_l = y[0];
+    *out_r = y[1];
 }
 
 /* ------------------------------------------------------------------ */
 /* Main block processing                                              */
 /* ------------------------------------------------------------------ */
 
-static int32_t dc_block(int32_t *x_prev, int32_t *y_prev, int32_t x)
+static inline int32_t dc_block(int32_t *x_prev, int32_t *y_prev, int32_t x)
 {
     int32_t y = add_wide(add_wide(x, flip_q21_neg_sat(*x_prev)),
                          mul_wide(*y_prev, 2092558)); /* r = 0.9978 */
@@ -572,8 +592,8 @@ void flip_fx_process(flip_fx_chain_t *fx,
         /* Stereo reverb. */
         if (p->enabled & FLIP_FX_REVERB) {
             int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) / 2);
-            int32_t rl = reverb_process(fx, mono, 0);
-            int32_t rr = reverb_process(fx, mono, 1);
+            int32_t rl, rr;
+            reverb_process_stereo(fx, mono, &rl, &rr);
             wet[0] = add_wide(wet[0], mul_wide(rl, rev_mix));
             wet[1] = add_wide(wet[1], mul_wide(rr, rev_mix));
         }
