@@ -350,7 +350,7 @@ int main(void)
 
     flip_app_init();
     CHECK(flip_app_preset_count() == FLIP_USER_PRESET_COUNT,
-          "40 user preset slots exposed");
+          "80 user preset slots exposed");
 
     double rms_by_preset[FLIP_FACTORY_PRESET_COUNT];
     for (uint8_t s = 0; s < FLIP_FACTORY_PRESET_COUNT; s++) {
@@ -1193,8 +1193,8 @@ int main(void)
         flip_app_midi_cc(99, 127); /* unmapped: no crash/change */
         CHECK(flip_app_current_preset()->fx.master == 0,
               "unmapped MIDI CC ignored");
-        flip_app_midi_pc(41);
-        CHECK(flip_preset_slot == 1, "MIDI PC selects preset % 40");
+        flip_app_midi_pc(81);
+        CHECK(flip_preset_slot == 1, "MIDI PC selects preset % 80");
         /* Expression assignment + drive. */
         CHECK(flip_app_set_expression_assign(FLIP_PID_DRIVE) == 0 &&
               flip_app_expression_assign() == FLIP_PID_DRIVE &&
@@ -1418,9 +1418,9 @@ int main(void)
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
               rc == FLIP_CMD_RESPONSE && out[0] == 3 && out[3] == 3,
               "editor SET_SETLIST applies");
-        msg.payload[1] = 40; /* invalid slot */
+        msg.payload[1] = 80; /* invalid slot */
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
-              rc == FLIP_CMD_ERROR, "editor SET_SETLIST rejects slot 40");
+              rc == FLIP_CMD_ERROR, "editor SET_SETLIST rejects slot 80");
         flip_app_init(); /* reboot */
         sl = flip_app_setlist();
         CHECK(sl->count == 3 && sl->entries[0] == 3 &&
@@ -1718,25 +1718,30 @@ int main(void)
         msg.payload[2] = 33;
         (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
         CHECK(flip_app_save_preset() == 0, "backup setup preset saved");
+        flip_app_load_preset(79); /* P80: new high slot */
+        msg.payload[2] = 44;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(flip_app_save_preset() == 0, "backup setup P80 saved");
         flip_global_eq_t eq = { .enabled = true,
                                 .gain_x2 = { 4, -6, 12, 0, -12 } };
         flip_app_set_global_eq(&eq, true);
-        const uint8_t entries[3] = { 3, 1, 2 };
+        const uint8_t entries[3] = { 79, 1, 2 };
         (void)flip_app_setlist_set(entries, 3, true);
         flip_footswitch_t cfg = *flip_app_footswitch();
         cfg.action[2] = FLIP_FS_MUTE;
         (void)flip_app_footswitch_set(&cfg, true);
-        /* Manifest: kinds 0, 40, 41, 42 present; kind 5 absent. */
+        /* Manifest v2: kinds 0, 79, 80, 81, 82 present. */
         msg.cmd = FLIP_CMD_BACKUP; msg.len = 1; msg.payload[0] = 0;
-        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 11 &&
-              out[2] == 43 && out[3] == 128 && (out[5] & 1) &&
-              !(out[5] & (1u << 5)) && (out[10] & 0x07) == 0x07,
-              "backup manifest present mask");
-        static uint8_t backup_buf[4][FLIP_PRESET_SERIAL_SIZE];
-        static const uint8_t kinds[4] = { 0, 40, 41, 42 };
-        uint32_t crcs[4];
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 16 &&
+              out[1] == 2 && out[2] == 83 && out[3] == 128 &&
+              (out[5] & 1) && !(out[5] & (1u << 5)) &&
+              (out[14] & 0x80) && (out[15] & 0x07) == 0x07,
+              "backup v2 manifest: 83 records incl P80+globals");
+        static uint8_t backup_buf[5][FLIP_PRESET_SERIAL_SIZE];
+        static const uint8_t kinds[5] = { 0, 79, 80, 81, 82 };
+        uint32_t crcs[5];
         bool chunks_ok = true;
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < 5; k++) {
             msg.len = 2; msg.payload[0] = 1; msg.payload[1] = kinds[k];
             if (flip_app_editor_handle(&msg, &rc, out,
                                        sizeof(out)) != 9 ||
@@ -1766,17 +1771,17 @@ int main(void)
               flip_app_footswitch()->action[2] == FLIP_FS_TUNER,
               "restore setup wiped to defaults");
         msg.cmd = FLIP_CMD_RESTORE;
-        msg.payload[0] = 0; msg.payload[1] = 4;
-        for (int k = 0; k < 4; k++) {
-            msg.payload[2 + 5 * k] =
-                (uint8_t)(kinds[k] | (1u << 6));
-            memcpy(msg.payload + 3 + 5 * k, &crcs[k], 4);
+        msg.payload[0] = 4; msg.payload[1] = 5; /* v2 begin */
+        for (int k = 0; k < 5; k++) {
+            msg.payload[2 + 6 * k] = kinds[k];
+            msg.payload[3 + 6 * k] = 1;
+            memcpy(msg.payload + 4 + 6 * k, &crcs[k], 4);
         }
-        msg.len = 2 + 5 * 4;
+        msg.len = 2 + 6 * 5;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
-              rc == FLIP_CMD_RESPONSE, "restore begin");
+              rc == FLIP_CMD_RESPONSE, "restore v2 begin");
         bool restore_ok = true;
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < 5; k++) {
             for (int c = 0; c < 6; c++) {
                 msg.payload[0] = 1; msg.payload[1] = kinds[k];
                 msg.payload[2] = (uint8_t)c;
@@ -1795,14 +1800,81 @@ int main(void)
         msg.payload[0] = 3; msg.len = 1;
         CHECK(restore_ok &&
               flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
-              out[1] == 4, "restore commits 4 records");
+              out[1] == 5, "restore commits 5 records");
         flip_app_load_preset(0);
-        CHECK(flip_app_current_preset()->fx.drive == 33 &&
+        bool roundtrip = flip_app_current_preset()->fx.drive == 33 &&
               flip_app_global_eq()->gain_x2[2] == 12 &&
               flip_app_setlist()->count == 3 &&
-              flip_app_setlist()->entries[0] == 3 &&
-              flip_app_footswitch()->action[2] == FLIP_FS_MUTE,
-              "restore round-trip state matches backup");
+              flip_app_setlist()->entries[0] == 79 &&
+              flip_app_footswitch()->action[2] == FLIP_FS_MUTE;
+        flip_app_load_preset(79);
+        CHECK(roundtrip &&
+              flip_app_current_preset()->fx.drive == 44,
+              "restore v2 round-trip incl P80 matches backup");
+        /* Legacy v1 backup numbering still maps globals, and a
+         * v1 restore of kind 40 lands in EQ, never in P41. */
+        msg.cmd = FLIP_CMD_BACKUP; msg.len = 2;
+        msg.payload[0] = 0; msg.payload[1] = 1;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 11 &&
+              out[1] == 1 && out[2] == 43 && (out[10] & 0x07) == 0x07,
+              "backup v1 manifest on request");
+        msg.len = 3; msg.payload[0] = 1; msg.payload[1] = 40;
+        msg.payload[2] = 1;
+        uint32_t legacy_crc = 0;
+        if (flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 9)
+            memcpy(&legacy_crc, out + 3, 4);
+        CHECK(legacy_crc == crcs[2],
+              "backup v1 kind 40 is global EQ");
+        flip_global_eq_t flat = { .enabled = false,
+                                  .gain_x2 = { 0, 0, 0, 0, 0 } };
+        flip_app_set_global_eq(&flat, true);
+        msg.cmd = FLIP_CMD_RESTORE;
+        msg.payload[0] = 0; msg.payload[1] = 1;
+        msg.payload[2] = (uint8_t)(40 | (1u << 6));
+        memcpy(msg.payload + 3, &crcs[2], 4);
+        msg.len = 7;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 40;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, backup_buf[2] + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 40; msg.len = 2;
+        bool legacy_ok =
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 3 &&
+            out[2] == 0 && flip_app_global_eq()->gain_x2[2] == 12;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        flip_app_load_preset(40);
+        CHECK(legacy_ok &&
+              strcmp(flip_app_current_preset()->name, "USER 41") == 0,
+              "restore v1 kind 40 -> EQ, P41 untouched");
+        /* Full 83-record v2 manifest in two proto-sized batches. */
+        msg.payload[0] = 4; msg.payload[1] = 42;
+        for (int k = 0; k < 42; k++) {
+            msg.payload[2 + 6 * k] = (uint8_t)k;
+            msg.payload[3 + 6 * k] = 0;
+            memset(msg.payload + 4 + 6 * k, 0, 4);
+        }
+        msg.len = 2 + 6 * 42;
+        bool batch_ok =
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+            out[1] == 42;
+        msg.payload[0] = 5; msg.payload[1] = 41;
+        for (int k = 0; k < 41; k++) {
+            msg.payload[2 + 6 * k] = (uint8_t)(42 + k);
+            msg.payload[3 + 6 * k] = 0;
+            memset(msg.payload + 4 + 6 * k, 0, 4);
+        }
+        msg.len = 2 + 6 * 41;
+        batch_ok = batch_ok &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+            out[1] == 83;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(batch_ok, "restore v2 manifest batches to 83 records");
         /* Corrupt chunk: CRC mismatch rejected, nothing written. */
         msg.payload[0] = 0; msg.payload[1] = 1;
         msg.payload[2] = (uint8_t)(0 | (1u << 6));

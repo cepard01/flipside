@@ -26,7 +26,7 @@ FLIP_POOL flip_fx_chain_t flip_fx;
 
 /* Only the current preset is resident; navigation reloads the
  * target slot from the bank (or factory fallback), so exposing
- * 40 slots costs no per-slot RAM. */
+ * 80 slots costs no per-slot RAM. */
 static flip_preset_t current_preset;
 static uint8_t selected_param = FLIP_PARAM_DRIVE;
 static uint32_t prev_buttons = 0;
@@ -60,10 +60,14 @@ static uint32_t hint_deadline_ms = 0; /* dynamic hint bar (mockup L1) */
 static flip_bank_t bank;
 static bool bank_open = false;
 /* Reserved bank slots for global (non-preset) records. The app
- * exposes presets 0..39 of the 128-slot journal; 125 =
- * footswitch assignment, 126 = global EQ, 127 = setlist. GC
- * copies them like any live record. Never expose these as
- * preset slots. */
+ * exposes presets 0..79 of the 128-slot journal; 80..124 stay
+ * spare, 125 = footswitch assignment, 126 = global EQ, 127 =
+ * setlist. GC copies them like any live record. Never expose
+ * these as preset slots. Geometry: one half holds 160 records
+ * (31 data sectors x 4096 / 792), so the 83 live records
+ * (80 presets + 3 globals) keep 77 appends of journal headroom
+ * between GCs in the same [0x65000,0xA5000) region; no bank
+ * format change, so a 40-preset bank migrates by opening it. */
 #define FLIP_BANK_SLOT_FOOTSWITCH 125u
 #define FLIP_BANK_SLOT_GLOBAL_EQ 126u
 #define FLIP_BANK_SLOT_SETLIST 127u
@@ -73,9 +77,13 @@ static uint32_t fs_save_deadline_ms = 0;
 static bool master_mute = false; /* runtime footswitch MUTE */
 static bool bypass_on = false;   /* runtime footswitch BYPASS */
 /* Editor backup/restore session (protocol in flip_app.h):
- * records 0..39 presets, 40 global EQ, 41 setlist, 42
+ * records 0..79 presets, 80 global EQ, 81 setlist, 82
  * footswitch; one 768 B record staged at a time. */
-#define FLIP_BACKUP_RECORDS 43
+#define FLIP_BACKUP_KIND_GLOBAL_EQ FLIP_USER_PRESET_COUNT
+#define FLIP_BACKUP_KIND_SETLIST (FLIP_USER_PRESET_COUNT + 1)
+#define FLIP_BACKUP_KIND_FOOTSWITCH (FLIP_USER_PRESET_COUNT + 2)
+#define FLIP_BACKUP_RECORDS (FLIP_USER_PRESET_COUNT + 3)
+#define FLIP_BACKUP_MASK_BYTES ((FLIP_BACKUP_RECORDS + 7) / 8)
 #define FLIP_BACKUP_CHUNK 128
 #define FLIP_BACKUP_CHUNKS 6 /* 768 / 128 */
 static struct {
@@ -85,7 +93,8 @@ static struct {
     uint8_t present[FLIP_BACKUP_RECORDS];
     uint32_t crc[FLIP_BACKUP_RECORDS];
     bool committed[FLIP_BACKUP_RECORDS];
-    uint8_t stage_kind; /* 0xFF = nothing staged */
+    uint8_t version;    /* restore wire version: 1 legacy, 2 current */
+    uint8_t stage_kind; /* canonical kind, 0xFF = nothing staged */
     uint8_t stage_mask; /* chunk bits received */
 } restore_session;
 static uint8_t restore_stage[FLIP_PRESET_SERIAL_SIZE];
@@ -123,6 +132,13 @@ static flip_preset_data_t preset_data;
 _Static_assert(FLIP_BANK_REGION_BASE +
                2u * FLIP_BANK_HALF_SECTORS * FLIP_STORE_SECTOR == 0xA5000u,
                "bank region must end at the app-area boundary");
+_Static_assert(FLIP_USER_PRESET_COUNT == 80 &&
+               FLIP_BANK_SLOT_FOOTSWITCH >= FLIP_USER_PRESET_COUNT &&
+               FLIP_BANK_SLOT_SETLIST < FLIP_BANK_SLOTS,
+               "80 presets must not collide with reserved bank slots");
+_Static_assert((FLIP_BANK_HALF_SECTORS - 1u) * FLIP_STORE_SECTOR /
+                   FLIP_BANK_RECORD_SIZE >= FLIP_BACKUP_RECORDS + 32u,
+               "bank half must hold live set plus journal headroom");
 
 /* ------------------------------------------------------------------ */
 /* Factory presets                                                    */
@@ -884,55 +900,76 @@ static int32_t get_i32le(const uint8_t *o)
 }
 
 /* ---- Editor backup/restore (FLIP_CMD_BACKUP/RESTORE) ----
- * Records: kind 0..39 = preset slots, 40 = global EQ (bank
- * 126), 41 = setlist (127), 42 = footswitch (125). Every record
- * is the raw 768 B bank payload, moved in 128 B chunks.
- * BACKUP payload[0] sub-op: 0 manifest -> [0, ver=1, records,
- * chunk, chunks, present-mask 6 B]; 1 info [1, kind] -> [1,
- * kind, present, crc32 LE, len u16 LE]; 2 chunk [2, kind, idx]
- * -> [2, kind, idx, present, data...]. present: 0 absent
- * (preset never saved; factory fallback), 1 valid, 2 stored
- * but corrupt (raw bytes still readable for forensics).
+ * Canonical v2 records: kind 0..79 = preset slots, 80 = global
+ * EQ (bank 126), 81 = setlist (127), 82 = footswitch (125).
+ * Every record is the raw 768 B bank payload, moved in 128 B
+ * chunks. BACKUP payload[0] sub-op: 0 manifest -> [0, ver=2,
+ * records=83, chunk, chunks, present-mask 11 B]; 1 info
+ * [1, kind] -> [1, kind, present, crc32 LE, len u16 LE];
+ * 2 chunk [2, kind, idx] -> [2, kind, idx, present, data...].
+ * present: 0 absent (preset never saved; factory fallback),
+ * 1 valid, 2 stored but corrupt (raw bytes still readable).
  * Global records absent from the bank back up as their current
  * serialized state, so they are always present=1.
- * RESTORE sub-ops: 0 begin [0, n, (kind|present<<6, crc32 LE)
- * x n] declares the set; 1 chunk [1, kind, idx, data 128 B]
- * stages one record at a time (switching kind discards a
- * partial stage); 2 commit [2, kind] validates staged CRC32
+ * Legacy v1 (40-preset build) stays readable/restorable: kinds
+ * 0..39 presets, 40/41/42 globals. Append version byte 1 to a
+ * BACKUP manifest/info/chunk request to use v1 numbering; v1
+ * manifest is [0, 1, 43, chunk, chunks, mask 6 B]. RESTORE
+ * sub-op 0 is the v1 begin [0, n, (kind|present<<6, crc32 LE)
+ * x n] (its 6-bit kind cannot name 83 records); sub-op 4 is
+ * the v2 begin [4, n, (kind, present, crc32 LE) x n]; a full
+ * 83-record manifest exceeds the 256 B proto payload, so sub-op
+ * 5 appends another v2 batch to the active session (<=42
+ * entries per frame). Chunk
+ * [1, kind, idx, data] and commit [2, kind] then use the
+ * session's numbering, so a v1 backup restores into the same
+ * bank slots it came from. Commit validates staged CRC32
  * against the manifest AND the record format before any write,
- * then appends it to the bank journal (atomic per record:
- * power loss leaves old or new, never torn) and reloads the
- * affected state; 3 end -> [3, committed count]. A corrupt or
- * CRC-mismatched record is rejected with ERROR and nothing is
- * written for it; records committed earlier in the session
- * stay committed (per-record atomicity, not whole-set).
+ * then appends to the journal (atomic per record: power loss
+ * leaves old or new, never torn) and reloads affected state;
+ * 3 end -> [3, committed count]. Corrupt/CRC-mismatched
+ * records are rejected with ERROR and nothing is written for
+ * them; earlier commits stay (per-record atomicity).
  * Restoring an absent preset (present=0) is a reported skip
  * (status 1): the journal has no tombstone, so it cannot erase
  * a stored preset back to factory. */
+/* Map a wire kind to canonical; -1 when out of range. */
+static int backup_kind_canonical(uint8_t kind, uint8_t version)
+{
+    if (version == 1) {
+        if (kind < 40) return kind;
+        if (kind <= 42)
+            return FLIP_USER_PRESET_COUNT + (kind - 40);
+        return -1;
+    }
+    return kind < FLIP_BACKUP_RECORDS ? kind : -1;
+}
 static uint8_t backup_slot(uint8_t kind)
 {
     return kind < FLIP_USER_PRESET_COUNT ? kind :
-           kind == 40 ? (uint8_t)FLIP_BANK_SLOT_GLOBAL_EQ :
-           kind == 41 ? (uint8_t)FLIP_BANK_SLOT_SETLIST :
-                        (uint8_t)FLIP_BANK_SLOT_FOOTSWITCH;
+           kind == FLIP_BACKUP_KIND_GLOBAL_EQ ?
+               (uint8_t)FLIP_BANK_SLOT_GLOBAL_EQ :
+           kind == FLIP_BACKUP_KIND_SETLIST ?
+               (uint8_t)FLIP_BANK_SLOT_SETLIST :
+               (uint8_t)FLIP_BANK_SLOT_FOOTSWITCH;
 }
 static bool record_validate(uint8_t kind, const uint8_t *buf)
 {
     if (kind < FLIP_USER_PRESET_COUNT)
         return flip_preset_deserialize(&preset_data, buf,
                                        FLIP_PRESET_SERIAL_SIZE) == 0;
-    if (kind == 40) {
+    if (kind == FLIP_BACKUP_KIND_GLOBAL_EQ) {
         flip_global_eq_t eq;
         return global_eq_parse(buf, &eq);
     }
-    if (kind == 41) {
+    if (kind == FLIP_BACKUP_KIND_SETLIST) {
         uint8_t count, pos, entries[FLIP_SETLIST_MAX];
         return setlist_parse(buf, &count, &pos, entries);
     }
     flip_footswitch_t cfg;
     return footswitch_parse(buf, &cfg);
 }
-/* Fill buf with record kind; returns present 0/1/2. */
+/* Fill buf with canonical record kind; returns present 0/1/2. */
 static uint8_t backup_record(uint8_t kind, uint8_t *buf)
 {
     if (bank_open &&
@@ -941,9 +978,9 @@ static uint8_t backup_record(uint8_t kind, uint8_t *buf)
             FLIP_PRESET_SERIAL_SIZE)
         return record_validate(kind, buf) ? 1 : 2;
     if (kind < FLIP_USER_PRESET_COUNT) return 0;
-    if (kind == 40)
+    if (kind == FLIP_BACKUP_KIND_GLOBAL_EQ)
         global_eq_serialize(flip_fx_global_eq(&flip_fx), buf);
-    else if (kind == 41)
+    else if (kind == FLIP_BACKUP_KIND_SETLIST)
         setlist_serialize(buf);
     else
         footswitch_serialize(&footswitch_cfg, buf);
@@ -954,39 +991,51 @@ static int editor_backup(const flip_proto_msg_t *msg,
 {
     if (msg->len < 1) return -1;
     switch (msg->payload[0]) {
-    case 0: { /* manifest */
-        if (out_cap < 11) return -1;
-        out[0] = 0; out[1] = 1;
-        out[2] = FLIP_BACKUP_RECORDS;
+    case 0: { /* manifest (v2 default, v1 on request) */
+        uint8_t version = msg->len >= 2 && msg->payload[1] == 1
+                              ? 1 : 2;
+        uint8_t records = version == 1 ? 43 : FLIP_BACKUP_RECORDS;
+        uint8_t mask = version == 1 ? 6 : FLIP_BACKUP_MASK_BYTES;
+        if (out_cap < 5u + mask) return -1;
+        out[0] = 0; out[1] = version;
+        out[2] = records;
         out[3] = FLIP_BACKUP_CHUNK;
         out[4] = FLIP_BACKUP_CHUNKS;
-        memset(out + 5, 0, 6);
-        for (uint8_t kind = 0; kind < FLIP_BACKUP_RECORDS; kind++)
-            if (backup_record(kind, serial_buf) != 0)
-                out[5 + kind / 8] |= (uint8_t)(1u << (kind % 8));
-        return 11;
+        memset(out + 5, 0, mask);
+        for (uint8_t wire = 0; wire < records; wire++) {
+            int kind = backup_kind_canonical(wire, version);
+            if (kind >= 0 &&
+                backup_record((uint8_t)kind, serial_buf) != 0)
+                out[5 + wire / 8] |= (uint8_t)(1u << (wire % 8));
+        }
+        return 5 + mask;
     }
-    case 1: { /* info */
-        if (msg->len < 2 || msg->payload[1] >= FLIP_BACKUP_RECORDS ||
-            out_cap < 9)
-            return -1;
-        uint8_t kind = msg->payload[1];
-        uint8_t present = backup_record(kind, serial_buf);
-        out[0] = 1; out[1] = kind; out[2] = present;
+    case 1: { /* info; optional trailing version byte */
+        if (msg->len < 2 || out_cap < 9) return -1;
+        uint8_t version = msg->len >= 3 && msg->payload[2] == 1
+                              ? 1 : 2;
+        int kind = backup_kind_canonical(msg->payload[1], version);
+        if (kind < 0) return -1;
+        uint8_t present = backup_record((uint8_t)kind, serial_buf);
+        out[0] = 1; out[1] = msg->payload[1]; out[2] = present;
         rec_put32(out + 3, present ? flip_crc32(serial_buf,
                                    FLIP_PRESET_SERIAL_SIZE) : 0);
         put_u16le(out + 7, present ? FLIP_PRESET_SERIAL_SIZE : 0);
         return 9;
     }
-    case 2: { /* chunk */
-        if (msg->len < 3 || msg->payload[1] >= FLIP_BACKUP_RECORDS ||
-            msg->payload[2] >= FLIP_BACKUP_CHUNKS)
+    case 2: { /* chunk; optional trailing version byte */
+        if (msg->len < 3 || msg->payload[2] >= FLIP_BACKUP_CHUNKS)
             return -1;
-        uint8_t kind = msg->payload[1], idx = msg->payload[2];
-        uint8_t present = backup_record(kind, serial_buf);
+        uint8_t version = msg->len >= 4 && msg->payload[3] == 1
+                              ? 1 : 2;
+        int kind = backup_kind_canonical(msg->payload[1], version);
+        if (kind < 0) return -1;
+        uint8_t idx = msg->payload[2];
+        uint8_t present = backup_record((uint8_t)kind, serial_buf);
         if (out_cap < 4u + (present ? FLIP_BACKUP_CHUNK : 0u))
             return -1;
-        out[0] = 2; out[1] = kind; out[2] = idx; out[3] = present;
+        out[0] = 2; out[1] = msg->payload[1]; out[2] = idx;
+        out[3] = present;
         if (!present) return 4;
         memcpy(out + 4, serial_buf + idx * FLIP_BACKUP_CHUNK,
                FLIP_BACKUP_CHUNK);
@@ -1006,70 +1055,99 @@ static int editor_restore(const flip_proto_msg_t *msg,
 {
     if (msg->len < 1 || out_cap < 4) return -1;
     switch (msg->payload[0]) {
-    case 0: { /* begin: declare the record set + CRCs */
+    case 0: case 4: case 5: { /* begin v1/v2, append v2 batch */
+        bool append = msg->payload[0] == 5;
+        uint8_t version = msg->payload[0] == 0 ? 1 : 2;
         if (msg->len < 2) return -1;
-        uint8_t n = msg->payload[1];
-        if (n < 1 || n > FLIP_BACKUP_RECORDS ||
-            msg->len < 2u + 5u * n)
+        if (append && (!restore_session.active ||
+                       restore_session.version != 2))
             return -1;
-        memset(&restore_session, 0, sizeof(restore_session));
+        uint8_t n = msg->payload[1];
+        uint32_t entry = version == 1 ? 5u : 6u;
+        uint8_t base = append ? restore_session.count : 0;
+        if (n < 1 || base + n > FLIP_BACKUP_RECORDS ||
+            (version == 1 && n > 43) ||
+            msg->len < 2u + entry * n)
+            return -1;
+        if (!append)
+            memset(&restore_session, 0, sizeof(restore_session));
+        else
+            restore_session.count = base;
         for (uint8_t i = 0; i < n; i++) {
-            const uint8_t *e = msg->payload + 2 + 5u * i;
-            uint8_t kind = (uint8_t)(e[0] & 0x3Fu);
-            uint8_t present = (uint8_t)(e[0] >> 6);
-            if (kind >= FLIP_BACKUP_RECORDS || present > 2 ||
-                restore_find(kind) >= 0) {
+            const uint8_t *e = msg->payload + 2 + entry * i;
+            uint8_t wire, present;
+            uint32_t crc;
+            if (version == 1) {
+                wire = (uint8_t)(e[0] & 0x3Fu);
+                present = (uint8_t)(e[0] >> 6);
+                crc = rec_get32(e + 1);
+            } else {
+                wire = e[0]; present = e[1];
+                crc = rec_get32(e + 2);
+            }
+            int kind = backup_kind_canonical(wire, version);
+            if (kind < 0 || present > 2 ||
+                restore_find((uint8_t)kind) >= 0) {
                 restore_session.active = false;
                 return -1;
             }
-            restore_session.kind[i] = kind;
-            restore_session.present[i] = present;
-            restore_session.crc[i] = rec_get32(e + 1);
-            restore_session.count = (uint8_t)(i + 1);
+            restore_session.kind[base + i] = (uint8_t)kind;
+            restore_session.present[base + i] = present;
+            restore_session.crc[base + i] = crc;
+            restore_session.count = (uint8_t)(base + i + 1);
         }
         restore_session.active = true;
-        restore_session.stage_kind = 0xFF;
-        out[0] = 0; out[1] = n;
+        restore_session.version = version;
+        if (!append) restore_session.stage_kind = 0xFF;
+        out[0] = msg->payload[0];
+        out[1] = append ? restore_session.count : n;
         return 2;
     }
     case 1: { /* chunk into the staging record */
         if (!restore_session.active || msg->len < 3)
             return -1;
-        uint8_t kind = msg->payload[1], idx = msg->payload[2];
-        int at = restore_find(kind);
+        int kind = backup_kind_canonical(msg->payload[1],
+                                         restore_session.version);
+        uint8_t idx = msg->payload[2];
+        if (kind < 0) return -1;
+        int at = restore_find((uint8_t)kind);
         if (at < 0 || restore_session.present[at] == 0 ||
             idx >= FLIP_BACKUP_CHUNKS ||
             msg->len < 3u + FLIP_BACKUP_CHUNK)
             return -1;
-        if (restore_session.stage_kind != kind) {
-            restore_session.stage_kind = kind;
+        if (restore_session.stage_kind != (uint8_t)kind) {
+            restore_session.stage_kind = (uint8_t)kind;
             restore_session.stage_mask = 0;
         }
         memcpy(restore_stage + idx * FLIP_BACKUP_CHUNK,
                msg->payload + 3, FLIP_BACKUP_CHUNK);
         restore_session.stage_mask |= (uint8_t)(1u << idx);
-        out[0] = 1; out[1] = kind; out[2] = idx;
+        out[0] = 1; out[1] = msg->payload[1]; out[2] = idx;
         out[3] = restore_session.stage_mask;
         return 4;
     }
     case 2: { /* commit: validate everything, then write */
         if (!restore_session.active || msg->len < 2) return -1;
-        uint8_t kind = msg->payload[1];
-        int at = restore_find(kind);
+        int kind = backup_kind_canonical(msg->payload[1],
+                                         restore_session.version);
+        if (kind < 0) return -1;
+        int at = restore_find((uint8_t)kind);
         if (at < 0) return -1;
-        out[0] = 2; out[1] = kind;
+        out[0] = 2; out[1] = msg->payload[1];
         if (restore_session.present[at] == 0) {
             out[2] = 1; /* skipped: no tombstone (see above) */
             return 3;
         }
-        if (restore_session.stage_kind != kind ||
+        if (restore_session.stage_kind != (uint8_t)kind ||
             restore_session.stage_mask !=
                 (uint8_t)((1u << FLIP_BACKUP_CHUNKS) - 1u) ||
             flip_crc32(restore_stage, FLIP_PRESET_SERIAL_SIZE) !=
                 restore_session.crc[at] ||
-            !record_validate(kind, restore_stage) || !bank_open)
+            !record_validate((uint8_t)kind, restore_stage) ||
+            !bank_open)
             return -1; /* rejected before any write */
-        if (flip_bank_write(&bank, backup_slot(kind), restore_stage,
+        if (flip_bank_write(&bank, backup_slot((uint8_t)kind),
+                            restore_stage,
                             FLIP_PRESET_SERIAL_SIZE) != 0)
             return -1;
         restore_session.committed[at] = true;
@@ -1077,9 +1155,11 @@ static int editor_restore(const flip_proto_msg_t *msg,
         restore_session.stage_mask = 0;
         if (kind < FLIP_USER_PRESET_COUNT) {
             if (kind == flip_preset_slot)
-                load_preset_internal(kind);
-        } else if (kind == 40) global_eq_load();
-        else if (kind == 41) setlist_load();
+                load_preset_internal((uint8_t)kind);
+        } else if (kind == FLIP_BACKUP_KIND_GLOBAL_EQ)
+            global_eq_load();
+        else if (kind == FLIP_BACKUP_KIND_SETLIST)
+            setlist_load();
         else footswitch_load();
         out[2] = 0;
         return 3;
@@ -2791,7 +2871,7 @@ static bool preset_slot_info(uint8_t slot, char *name, size_t cap,
     return false;
 }
 
-/* PRESETS (mockup): 6-row window over the 40 slots, CURRENT
+/* PRESETS (mockup): 6-row window over the 80 slots, CURRENT
  * tag on the loaded slot (UNSAVED amber when dirty). */
 static void render_presets(void)
 {

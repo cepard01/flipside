@@ -141,9 +141,9 @@ int main(void)
           "edit->save->reboot->load identical params");
     CHECK(!flip_app_preset_dirty(), "clean after reboot load");
 
-    /* 40 user slots: empty-bank fallback cycles the 4 factory
+    /* 80 user slots: empty-bank fallback cycles the 4 factory
      * voicings (slot N -> voicing N mod 4), slots past P04 are
-     * named USER NN, navigation wraps P40 <-> P01, and a saved
+     * named USER NN, navigation wraps P80 <-> P01, and a saved
      * high slot survives reboot. */
     boot_fresh();
     bool cycle_ok = flip_app_preset_count() == FLIP_USER_PRESET_COUNT;
@@ -154,36 +154,83 @@ int main(void)
                 factory_drive[slot % FLIP_FACTORY_PRESET_COUNT])
             cycle_ok = false;
     }
-    CHECK(cycle_ok, "all 40 empty slots: voicing cycles, clean");
-    CHECK(strcmp(flip_app_current_preset()->name, "USER 40") == 0,
-          "empty P40 named USER 40");
-    tap(FLIP_BTN_RIGHT); /* PLAY: P40 -> P01 wrap */
-    CHECK(flip_preset_slot == 0, "RIGHT wraps P40 -> P01");
+    CHECK(cycle_ok, "all 80 empty slots: voicing cycles, clean");
+    CHECK(strcmp(flip_app_current_preset()->name, "USER 80") == 0,
+          "empty P80 named USER 80");
+    tap(FLIP_BTN_RIGHT); /* PLAY: P80 -> P01 wrap */
+    CHECK(flip_preset_slot == 0, "RIGHT wraps P80 -> P01");
     tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1,
-          "LEFT wraps P01 -> P40");
+          "LEFT wraps P01 -> P80");
     flip_app_edit_param(+7); /* DRIVE (LEAD voicing 80) -> 87 */
     CHECK(flip_app_preset_dirty() &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 87,
-          "edit on P40 marks dirty");
+          "edit on P80 marks dirty");
     tap(FLIP_BTN_HOME); /* CHAIN: chord saves high slot */
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     step(0, 0);
-    CHECK(!flip_app_preset_dirty(), "chord saves P40");
+    CHECK(!flip_app_preset_dirty(), "chord saves P80");
     go_home(); /* cycle back to HOME */
     tap(FLIP_BTN_RIGHT); /* wrap to P01 */
-    tap(FLIP_BTN_LEFT);  /* back to P40: stored, not fallback */
+    tap(FLIP_BTN_LEFT);  /* back to P80: stored, not fallback */
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1 &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 87 &&
-          strcmp(flip_app_current_preset()->name, "USER 40") == 0,
-          "navigation reloads stored P40");
+          strcmp(flip_app_current_preset()->name, "USER 80") == 0,
+          "navigation reloads stored P80");
     reboot();
     flip_app_load_preset(FLIP_USER_PRESET_COUNT - 1);
     CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 87 &&
           !flip_app_preset_dirty(),
-          "stored P40 survives reboot");
-    flip_app_load_preset(FLIP_USER_PRESET_COUNT); /* wraps mod 40 */
-    CHECK(flip_preset_slot == 0, "load_preset(40) wraps to P01");
+          "stored P80 survives reboot");
+    flip_app_load_preset(FLIP_USER_PRESET_COUNT); /* wraps mod 80 */
+    CHECK(flip_preset_slot == 0, "load_preset(80) wraps to P01");
+
+    /* Reserved globals (bank 125/126/127) coexist with P80 and
+     * survive reboot + power-cut saves of the high slot: the
+     * 80-preset expansion must not collide with them. */
+    {
+        flip_global_eq_t eq = { .enabled = true,
+                                .gain_x2 = { 2, -4, 6, 0, -2 } };
+        flip_app_set_global_eq(&eq, true);
+        const uint8_t entries[2] = { 79, 0 };
+        CHECK(flip_app_setlist_set(entries, 2, true) == 0,
+              "setlist accepts P80 entry");
+        flip_footswitch_t cfg = *flip_app_footswitch();
+        cfg.action[2] = FLIP_FS_MUTE;
+        CHECK(flip_app_footswitch_set(&cfg, true) == 0,
+              "footswitch config saves beside P80");
+        reboot();
+        flip_app_load_preset(79);
+        CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 87 &&
+              flip_app_global_eq()->gain_x2[2] == 6 &&
+              flip_app_setlist()->entries[0] == 79 &&
+              flip_app_footswitch()->action[2] == FLIP_FS_MUTE,
+              "P80 + EQ/setlist/footswitch survive reboot");
+        static const uint32_t high_cuts[] = { 0, 16, 128, 512, 784 };
+        bool high_atomic = true;
+        for (size_t i = 0; i < sizeof(high_cuts) / sizeof(high_cuts[0]);
+             i++) {
+            flip_app_load_preset(79);
+            flip_app_edit_param(+3); /* 87 -> 90 = new */
+            flip_bank_inject_fault(flip_app_bank(), high_cuts[i]);
+            (void)flip_app_save_preset();
+            reboot();
+            flip_app_load_preset(79);
+            int drive = flip_app_param_value(FLIP_PARAM_DRIVE);
+            if ((drive != 87 && drive != 90) ||
+                flip_app_global_eq()->gain_x2[2] != 6 ||
+                flip_app_setlist()->entries[0] != 79 ||
+                flip_app_footswitch()->action[2] != FLIP_FS_MUTE)
+                high_atomic = false;
+            /* Restore the old value cleanly for the next cut. */
+            if (drive == 90) {
+                flip_app_edit_param(-3);
+                if (flip_app_save_preset() != 0) high_atomic = false;
+            }
+        }
+        CHECK(high_atomic,
+              "P80 power-cut saves: old/new, reserved intact");
+    }
 
     /* Corrupt the only record's payload (NOR AND a byte to 0x00):
      * bank CRC rejects it, app falls back to factory. */

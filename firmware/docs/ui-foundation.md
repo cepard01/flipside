@@ -60,8 +60,8 @@ Known, deliberate divergences until their stage/decision lands:
   long-press stage.
 - Info-strip shows SCENE A (morph parked, not faked as A→B %) and
   EXP — (no expression pedal yet).
-- Presets stay 40 slots (chip `P01`); mockup bank is 16 — decision
-  pending, topbar is identical either way.
+- Presets were 40 slots at this stage (chip `P01`); later expanded
+  to 80 (P01-P80) in the same bank geometry.
 - Other 8 screens still render body content with the legacy 5×7 font
   under the new status/topbar/hint, until their faithful stage.
 
@@ -79,7 +79,7 @@ host; rodata on chip), budget 1,536 → 2,560 B.
 CHAIN is now the mockup block list (idx, name + model, value,
 ON/OFF pill; 8 real blocks + MASTER row; DSP% omitted — per-block
 load is not measured on device, never invented). PRESETS is a
-6-row window over the 40 slots with CURRENT/UNSAVED tags and
+6-row window over the preset slots with CURRENT/UNSAVED tags and
 saved/factory/empty subs read from the bank without loading.
 MODEL lists the real DRIVE models (CLEAN/CRUNCH/HIGH GAIN);
 every other block honestly lists its single model. SETTINGS

@@ -111,13 +111,15 @@
  * loads the stored record, falling back to the factory preset when
  * the slot is empty or corrupt. Edits are explicit-save only: an
  * unsaved edit (UI shows UNSAVED) guards navigation via dialog.
- * 40 user slots are exposed (P01..P40, stock user-slot parity);
+ * 80 user slots are exposed (P01..P80, stock preset-count parity);
  * only 4 factory voicings exist, so an empty/corrupt slot N falls
  * back to voicing N mod 4 (P01/P05/... CLEAN, P02/P06/... CRUNCH,
  * P03/P07/... HIGH GAIN, P04/P08/... LEAD). Slots past P04 are
- * named "USER NN" until saved; no 40-preset factory table is
- * invented. The bank journal itself holds 128 slots; the app
- * exposes the first 40.
+ * named "USER NN" until saved; no 80-preset factory table is
+ * invented. The bank journal holds 128 slots: presets 0..79,
+ * spare 80..124, reserved global records 125..127. A bank written
+ * by the 40-preset build opens unchanged (same region, record
+ * format and slot numbering); P41..P80 simply start empty.
  *
  * License: GPL-3.0-only (see LICENSE)
  */
@@ -135,7 +137,7 @@ extern "C" {
 
 #define FLIP_PRESET_NAME_LEN 16
 #define FLIP_FACTORY_PRESET_COUNT 4
-#define FLIP_USER_PRESET_COUNT 40
+#define FLIP_USER_PRESET_COUNT 80
 
 typedef struct {
     char name[FLIP_PRESET_NAME_LEN];
@@ -223,7 +225,7 @@ typedef struct {
     bool settings_edit;
     uint8_t chain_sel;    /* CHAIN row 0..7 blocks (chain order), 8 = MASTER */
     bool chain_move;      /* CHAIN reorder mode (long PUSH) */
-    uint8_t presets_sel;  /* PRESETS cursor slot 0..39 */
+    uint8_t presets_sel;  /* PRESETS cursor slot 0..79 */
     uint8_t model_sel;    /* MODEL cursor (DRIVE models; else 0) */
     uint8_t brightness;    /* 0..100 stub, no backlight driver yet */
     uint8_t dialog;        /* 0 none, 1 unsaved, 2 save menu */
@@ -262,7 +264,7 @@ void flip_app_set_global_eq(const flip_global_eq_t *eq, bool save_now);
 int flip_app_global_eq_save(void); /* 0 ok, <0 bank unavailable */
 
 /* Setlist: ordered preset list for live use (max 32 entries,
- * slots 0..39). Persisted in reserved bank slot 127 (own
+ * slots 0..79). Persisted in reserved bank slot 127 (own
  * magic/CRC record; preset schema untouched). Active/pos are
  * runtime: boot is inactive with the stored position, PUSH on
  * SETLIST or L/R/PARA on HOME/STAGE while active steps through
@@ -307,7 +309,7 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
  * win over the parameter CCs they shadow (21/22/23; those
  * parameters stay editable via UI/editor), and the expression
  * CC (default CC11, the standard expression-controller number).
- * Unmapped CCs are ignored. PC selects preset program % 40,
+ * Unmapped CCs are ignored. PC selects preset program % 80,
  * discarding unsaved edits (live switch). Expression permille
  * drives the assigned PID (default MASTER) through its curve.
  *

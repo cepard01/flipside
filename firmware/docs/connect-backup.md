@@ -47,10 +47,17 @@ the same `flip_ble_midi_rx_packet` entry point.
 
 `FLIP_CMD_BACKUP` (0x30) / `FLIP_CMD_RESTORE` (0x31), chunked
 over the same editor transports (USB-MIDI and BLE-MIDI SysEx).
-Records: kind 0-39 preset slots, 40 global EQ (bank 126),
-41 setlist (127), 42 footswitch (125). Each record is the raw
-768 B bank payload in six 128 B chunks. Full sub-op layout is
-documented at `editor_backup` in `app/flip_app.c`.
+Records (v2): kind 0-79 preset slots (P01-P80), 80 global EQ
+(bank 126), 81 setlist (127), 82 footswitch (125) — 83 records,
+11-byte present mask. Each record is the raw 768 B bank payload
+in six 128 B chunks. A full v2 restore manifest is declared in
+batches (begin sub-op 4 + append sub-op 5) because 83 entries
+exceed the 256 B proto payload. Legacy v1 numbering (0-39
+presets, 40/41/42 globals, 43 records) remains readable and
+restorable: append version byte `1` to backup requests, and
+restore begin sub-op 0 keeps v1 numbering for the session, so
+an old backup lands in the same bank slots. Full sub-op layout
+is documented at `editor_backup` in `app/flip_app.c`.
 
 - Backup manifest/info/chunk report `present`: 0 absent (preset
   never saved), 1 valid, 2 stored but corrupt (raw bytes still

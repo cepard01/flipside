@@ -331,15 +331,15 @@ int main(void)
     check_golden("preset0-dirty", 0xecc3fb3fu);
     tap(FLIP_BTN_HOME); /* CHAIN block list (stage A goldens regen
      * 2026-12-23: CHAIN/SETTINGS faithful lists, PRESETS added) */
-    check_golden("chain-select-dirty", 0x721c859du);
+    check_golden("chain-select-dirty", 0x41d7aea1u);
     step(0, 1); /* select BASS */
-    check_golden("chain-select-bass", 0x6aaee8e5u);
+    check_golden("chain-select-bass", 0x01a05fe9u);
     tap(FLIP_BTN_PUSH); /* EDIT */
-    check_golden("chain-edit-bass", 0x6d0b4e41u);
+    check_golden("chain-edit-bass", 0x3e3f9ae5u);
     step(0, 5);
-    check_golden("param-edit-bass", 0xd2158bbdu);
+    check_golden("param-edit-bass", 0x5b4ed831u);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
-    check_golden("chain-after-param", 0x21fbcff9u);
+    check_golden("chain-after-param", 0xd4a2c815u);
     /* Reorder: long PUSH in CHAIN enters move mode, encoder
      * swaps AMP (row 3) with MOD; short PUSH exits. */
     step(FLIP_BTN_PUSH, 0);
@@ -362,7 +362,7 @@ int main(void)
      * bodies 2026-12-23, goldens regen. SCENE morph parked. */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_TUNER, "HOME cycles to TUNER");
-    check_golden("tuner", 0x83202171u);
+    check_golden("tuner", 0x73d476cdu);
     tap(FLIP_BTN_PUSH);
     CHECK(flip_app_ui_stub()->tuner_mute, "tuner mute toggles");
     tap(FLIP_BTN_HOME);
@@ -370,7 +370,7 @@ int main(void)
     step(0, 10);
     CHECK(flip_app_ui_stub()->metro_bpm == 130,
           "encoder sets metronome BPM");
-    check_golden("metro", 0x13e1a7f4u);
+    check_golden("metro", 0x54477aa8u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_LOOPER, "HOME cycles to LOOPER");
     tap(FLIP_BTN_PUSH);
@@ -378,7 +378,7 @@ int main(void)
     CHECK(flip_app_ui_stub()->looper_state == 1 &&
           flip_app_ui_stub()->looper_speed == 105,
           "looper transport/speed");
-    check_golden("looper-rec", 0x9fff3c0eu);
+    check_golden("looper-rec", 0x7e43d89au);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SCENE, "HOME cycles to SCENE");
     tap(FLIP_BTN_RIGHT);
@@ -386,7 +386,7 @@ int main(void)
     CHECK(flip_app_ui_stub()->scene == 1 &&
           flip_app_ui_stub()->morph_pct == 25,
           "scene/morph stubs");
-    check_golden("scene-shell", 0xfc678708u);
+    check_golden("scene-shell", 0x57febbdcu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SETTINGS,
           "HOME cycles to SETTINGS");
@@ -395,7 +395,7 @@ int main(void)
     CHECK(flip_app_current_preset()->fx.output_profile == 1 &&
           flip_app_preset_dirty(),
           "settings OUTPUT edit is real preset state");
-    check_golden("settings-edit", 0x8cc1f55eu);
+    check_golden("settings-edit", 0xce5d203au);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_STAGE, "HOME cycles to STAGE");
     check_golden("stage", 0xc2a0d5d4u);
@@ -403,7 +403,7 @@ int main(void)
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_PRESETS,
           "HOME cycles STAGE -> PRESETS");
-    check_golden("presets", 0xa9bac4eeu);
+    check_golden("presets", 0xd3afec4au);
     step(0, 1);
     CHECK(flip_app_ui_stub()->presets_sel == 1,
           "PRESETS encoder moves slot cursor");
@@ -420,19 +420,19 @@ int main(void)
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_GLOBAL_EQ,
           "HOME cycles PRESETS -> GLOBAL EQ");
-    check_golden("global-eq", 0x642b414cu);
+    check_golden("global-eq", 0x4afafbd0u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SETLIST,
           "HOME cycles GLOBAL EQ -> SETLIST");
-    check_golden("setlist", 0x66a65644u);
+    check_golden("setlist", 0x304190b0u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_CONNECT,
           "HOME cycles SETLIST -> CONNECT");
-    check_golden("connect", 0x71d1cf42u);
+    check_golden("connect", 0xc430d716u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SYSTEM,
           "HOME cycles CONNECT -> SYSTEM");
-    check_golden("system", 0x8146cd96u);
+    check_golden("system", 0xdd999380u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_HOME, "HOME cycle wraps to HOME");
     flip_hal_deinit();

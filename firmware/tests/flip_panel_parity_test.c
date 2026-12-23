@@ -100,7 +100,7 @@ int main(void)
     tap(FLIP_BTN_LEFT);
     tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1,
-          "LEFT wraps P01 -> P40 (40 user slots)");
+          "LEFT wraps P01 -> P80 (80 user slots)");
     tap(FLIP_BTN_RIGHT);
     CHECK(flip_preset_slot == 0, "RIGHT wraps last -> first");
     /* Navigation discards unsaved edits and clears dirty, and
