@@ -940,11 +940,62 @@ static void render_scene(void)
     render_footer("L/R SCENE ENC MORPH HOME MENU");
 }
 
-static void render_shell_placeholder(void)
+/* SETTINGS: OUTPUT profile + DITHER + MASTER are real preset
+ * state (dirty on edit); BRIGHTNESS is a stub (no backlight
+ * driver yet) and never dirties the preset. */
+static void render_settings(void)
 {
-    fb_puts(8, 84, ui_mode_label(ui_mode), COL_FG, COL_BG, 3);
-    fb_puts(8, 124, "SHELL - NO DSP YET", COL_WARN, COL_BG, 1);
-    render_footer("HOME MENU");
+    static const char *output_names[] = { "PHONES", "AMP", "MIXER" };
+    char values[FLIP_SETTINGS_COUNT][24];
+    snprintf(values[0], sizeof(values[0]), "%s",
+             output_names[current_preset.fx.output_profile <= 2
+                              ? current_preset.fx.output_profile : 0]);
+    snprintf(values[1], sizeof(values[1]), "%s",
+             current_preset.fx.dither ? "ON" : "OFF");
+    snprintf(values[2], sizeof(values[2]), "%u (SHELL)",
+             ui_stub.brightness);
+    snprintf(values[3], sizeof(values[3]), "%d",
+             flip_app_param_value(FLIP_PARAM_MASTER));
+    static const char *names[FLIP_SETTINGS_COUNT] = {
+        "OUTPUT", "DITHER", "BRIGHTNESS", "MASTER"
+    };
+    for (uint8_t i = 0; i < FLIP_SETTINGS_COUNT; i++) {
+        uint16_t y = (uint16_t)(56 + i * 34);
+        bool sel = i == ui_stub.settings_sel;
+        flip_color_t row_bg = sel ? (ui_stub.settings_edit
+                                         ? COL_WARN : COL_ACCENT)
+                                  : COL_BG;
+        if (sel) fb_rect(4, y, FB_W - 8, 28, row_bg);
+        fb_puts(12, (uint16_t)(y + 7), names[i],
+                sel ? COL_BLACK : COL_FG, row_bg, 2);
+        fb_puts(150, (uint16_t)(y + 7), values[i],
+                sel ? COL_BLACK : COL_CYAN, row_bg, 2);
+    }
+    render_footer(ui_stub.settings_edit
+                      ? "ENC EDIT PUSH DONE HOME MENU"
+                      : "ENC SCROLL PUSH EDIT HOME MENU");
+}
+
+/* STAGE: high-contrast HOME -- black bg, huge preset, master
+ * bar, big meters. Same controls as HOME. */
+static void render_stage(void)
+{
+    const flip_preset_t *preset = flip_app_current_preset();
+    char buf[40];
+    snprintf(buf, sizeof(buf), "P%02u", flip_preset_slot + 1);
+    fb_puts(8, 52, buf, COL_ACCENT, COL_BLACK, 3);
+    fb_puts(8, 92, preset->name, COL_FG, COL_BLACK, 3);
+    if (preset_dirty)
+        fb_puts((uint16_t)(8 + strlen(preset->name) * 18), 92, "*",
+                COL_WARN, COL_BLACK, 3);
+    snprintf(buf, sizeof(buf), "MASTER %d",
+             flip_app_param_value(FLIP_PARAM_MASTER));
+    fb_puts(8, 140, buf, COL_FG, COL_BLACK, 2);
+    fb_bar(8, 162, 224, 16,
+           (uint32_t)flip_app_param_value(FLIP_PARAM_MASTER),
+           COL_ACCENT);
+    render_meters(190, 150);
+    render_footer("L/R PRESET HOME MENU ENC EDIT");
 }
 
 void flip_app_render_ui(void)
@@ -959,7 +1010,9 @@ void flip_app_render_ui(void)
     case UI_METRO: render_metro(); break;
     case UI_LOOPER: render_looper(); break;
     case UI_SCENE: render_scene(); break;
-    default: render_shell_placeholder(); break;
+    case UI_SETTINGS: render_settings(); break;
+    case UI_STAGE: render_stage(); break;
+    default: render_home(); break;
     }
     /* VOL overlay over every screen (pot move or VOL-/+). */
     if (overlay_visible) {

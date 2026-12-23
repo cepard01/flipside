@@ -39,13 +39,13 @@ never leak into `app/` or `dsp/`.
   Host emulator text ~42 KiB; framebuffer 115,200 B static.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
-  pi32v2 cross-build can measure the real thing): text <= 36 KiB
-  (measured 35,552 B after the 40 user preset slots; bumped from
-  32 KiB in the PLAY/CHAIN UI parity block — the app flash area
-  is 659,456 B and the pi32v2 cross binary is 40,344 B against the
+  pi32v2 cross-build can measure the real thing): text <= 44 KiB
+  (measured 40,728 B after the 9-screen device UI; budget bumped
+  32 -> 36 -> 44 KiB across the UI blocks — the app flash area
+  is 659,456 B and the pi32v2 cross binary is 43,672 B against the
   397,312 B load-image gate before the preset bank, so portable
   text at 36 KiB keeps >90% flash headroom), data <= 1,536 B
-  (measured 968 B), BSS <= 320 KiB (real SRAM budget:
+  (measured 1,192 B), BSS <= 320 KiB (real SRAM budget:
   docs/memory-map.md) (measured 212,270 B = framebuffer + chain +
   bank state + misc). Headroom is small on purpose: exceeding a
   budget means documenting the new state here and bumping the

@@ -361,6 +361,20 @@ int main(void)
           flip_app_ui_stub()->morph_pct == 25,
           "scene/morph stubs");
     check_golden("scene-shell", 0xa5a83347u);
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_SETTINGS,
+          "HOME cycles to SETTINGS");
+    tap(FLIP_BTN_PUSH); /* edit OUTPUT */
+    step(0, 1);
+    CHECK(flip_app_current_preset()->fx.output_profile == 1 &&
+          flip_app_preset_dirty(),
+          "settings OUTPUT edit is real preset state");
+    check_golden("settings-edit", 0x7c8bf571u);
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_STAGE, "HOME cycles to STAGE");
+    check_golden("stage", 0xe887ec9cu);
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_HOME, "HOME cycle wraps to HOME");
     flip_hal_deinit();
 
     bool inv_a = false, inv_b = false;

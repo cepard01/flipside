@@ -46,16 +46,17 @@ same commit.
 | Behavior | Stock (observed) | FLIPSIDE today | Status |
 |---|---|---|---|
 | Preset next/prev | RIGHT/LEFT, one preset per tap | RIGHT/LEFT in PLAY, one preset per tap, rising-edge only, wraps both ways; PARA is a legacy emulator-only next alias (no chip pin, ignored in CHAIN) | match; PARA alias diverge (pinned) |
-| HOME | toggles chain list | toggles PLAY <-> CHAIN list (entering = SELECT, leaving = PLAY); original chain rendering, 10 parameter rows in signal order | match (semantics) |
-| Encoder | moves module selection, one step per detent | CHAIN SELECT: moves parameter selection, one entry per detent, wraps, extreme deltas clamped then wrapped; CHAIN EDIT: edits; PLAY: quick-edits the selected parameter | match in CHAIN; PLAY quick-edit diverge (pinned) |
-| Knob push | enters edit mode | PUSH (PH6 / Enter): PLAY opens CHAIN EDIT on the selected parameter, CHAIN toggles SELECT <-> EDIT, held push fires once; same-frame PUSH+encoder applies the transition first | match (semantics) |
+| HOME | toggles chain list | cycles 8 top modes HOME -> CHAIN -> TUNER -> METRO -> LOOPER -> SCENE -> SETTINGS -> STAGE (9-screen UI, docs/firmware-design.md); first press opens the chain list (6-row scrolling window over 10 params); PARAM is a sub-screen | first press match; cycle diverge (pinned) |
+| Encoder | moves module selection, one step per detent | CHAIN: moves parameter selection, one entry per detent, wraps, extreme deltas clamped then wrapped; PARAM: edits; HOME/STAGE: quick-edits; shell screens: BPM/speed/morph/settings | match in CHAIN; HOME quick-edit diverge (pinned) |
+| Knob push | enters edit mode | PUSH (PH6 / Enter): HOME/STAGE/CHAIN opens PARAM editor, PARAM returns to CHAIN, shell screens context action (mute/tap/transport/scene/settings-edit), held push fires once; same-frame PUSH+encoder applies the transition first | match (semantics) |
 | VOL+/- | PresetVol overlay, steps of exactly 5 | MASTER parameter steps of exactly 5 (0..100, mirror x10) on both screens, clamps at rails, no auto-repeat, VOL overlay (preset percent) for 1200 ms over both screens | match (step + overlay); diverge: it is a dirty preset edit |
 | Volume pot | SARADC ch2, master overlay (900/1023 -> 88) | Runtime trim separate from preset MASTER: first sample after init is the baseline (adopted, no overlay; emulator 1000 = unity), moves >12 permille from the accepted gain update the integer output trim and show VOL overlay (pot/10 percent) for 1200 ms, smaller moves stored silently and accumulate | match (overlay); diverge: runtime trim vs preset master (pinned) |
-| Unsaved edits | not observed | dirty `*` marker, explicit LEFT+RIGHT save chord inside CHAIN (latched once, selection/nav suppressed while held; in PLAY the chord is just navigation), navigation discards | FLIPSIDE design, tested |
+| Unsaved edits | not observed | dirty `*` marker, explicit LEFT+RIGHT save chord inside CHAIN/PARAM (latched once, selection/nav suppressed while held; in HOME the chord is just navigation), navigation discards | FLIPSIDE design, tested |
 | Wrap/clamp at rails | not observed | preset/selection wrap, volume/params clamp | FLIPSIDE design, tested — not a stock claim |
 
-Remaining divergences (PARA alias, PLAY quick-edit, save chord,
-VOL as preset edit, pot as runtime trim) are pinned in the parity
+Remaining divergences (HOME mode cycle, PARA alias, HOME
+quick-edit, save chord, VOL as preset edit, pot as runtime
+trim) are pinned in the parity
 suite, in FLIPSIDE's own UI language — not a stock-UI clone.
 
 ## Budgets (measured or explicitly estimated)
