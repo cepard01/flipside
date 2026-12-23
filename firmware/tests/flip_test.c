@@ -1519,6 +1519,85 @@ int main(void)
         go_home();
     }
 
+    /* Looper (flip_tools): rec 0.5 s of 440 Hz through the app,
+     * close to PLAY, silence in -> loop still audible; overdub a
+     * second layer, stop, clear. Direct state via flip_tools.h. */
+    {
+        static int16_t lin[FLIP_BLOCK_SIZE], lout_l[FLIP_BLOCK_SIZE],
+                       lout_r[FLIP_BLOCK_SIZE];
+        flip_app_init();
+        for (int k = 0; k < 4; k++) tap_btn(FLIP_BTN_HOME); /* LOOPER */
+        CHECK(flip_app_ui_mode() == UI_LOOPER, "looper screen reached");
+        tap_btn(FLIP_BTN_PUSH); /* REC */
+        CHECK(flip_looper_state() == FLIP_LOOP_REC, "looper recording");
+        for (uint32_t n = 0; n < 44118u / 2u; n += FLIP_BLOCK_SIZE) {
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                lin[i] = (int16_t)(8000.0 * sin(6.283185307 *
+                           440.0 * (double)(n + i) / 44118.0));
+            flip_app_process_block(lin, lin, lout_l, lout_r,
+                                   FLIP_BLOCK_SIZE);
+        }
+        tap_btn(FLIP_BTN_PUSH); /* close -> PLAY */
+        CHECK(flip_looper_state() == FLIP_LOOP_PLAY, "looper playing");
+        CHECK(flip_looper_length_ms() >= 450 &&
+              flip_looper_length_ms() <= 550, "loop length ~0.5 s");
+        memset(lin, 0, sizeof(lin));
+        int peak_play = 0;
+        for (uint32_t n = 0; n < 44118u; n += FLIP_BLOCK_SIZE) {
+            flip_app_process_block(lin, lin, lout_l, lout_r,
+                                   FLIP_BLOCK_SIZE);
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                if (abs(lout_l[i]) > peak_play) peak_play = abs(lout_l[i]);
+        }
+        CHECK(peak_play > 1000, "loop audible over silent input");
+        tap_btn(FLIP_BTN_PUSH); /* OVERDUB */
+        CHECK(flip_looper_state() == FLIP_LOOP_OVERDUB, "overdub on");
+        for (uint32_t n = 0; n < 44118u / 2u; n += FLIP_BLOCK_SIZE) {
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                lin[i] = (int16_t)(8000.0 * sin(6.283185307 *
+                           880.0 * (double)(n + i) / 44118.0));
+            flip_app_process_block(lin, lin, lout_l, lout_r,
+                                   FLIP_BLOCK_SIZE);
+        }
+        tap_btn(FLIP_BTN_PUSH); /* back to PLAY */
+        memset(lin, 0, sizeof(lin));
+        int peak_od = 0;
+        for (uint32_t n = 0; n < 44118u; n += FLIP_BLOCK_SIZE) {
+            flip_app_process_block(lin, lin, lout_l, lout_r,
+                                   FLIP_BLOCK_SIZE);
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                if (abs(lout_l[i]) > peak_od) peak_od = abs(lout_l[i]);
+        }
+        CHECK(peak_od > peak_play, "overdub layer adds energy");
+        flip_looper_stop_clear();
+        CHECK(flip_looper_state() == FLIP_LOOP_STOP &&
+              flip_looper_length_ms() > 0, "stop keeps loop");
+        flip_looper_stop_clear();
+        CHECK(flip_looper_length_ms() == 0, "second stop clears");
+        /* Short recording (<100 ms) is discarded on close. */
+        flip_looper_transport();
+        memset(lout_l, 0, sizeof(lout_l));
+        memset(lout_r, 0, sizeof(lout_r));
+        flip_looper_audio(lout_l, lout_r, FLIP_BLOCK_SIZE);
+        flip_looper_transport();
+        CHECK(flip_looper_state() == FLIP_LOOP_STOP &&
+              flip_looper_length_ms() == 0, "short take discarded");
+        printf("  looper peaks play=%d overdub=%d\n", peak_play, peak_od);
+        /* Drive model switching (PARA on DRIVE, mockup L1). */
+        flip_app_init();
+        tap_btn(FLIP_BTN_HOME); /* CHAIN, DRIVE selected */
+        uint8_t m0 = flip_app_current_preset()->fx.drive_model;
+        tap_btn(FLIP_BTN_PARA);
+        CHECK(flip_app_current_preset()->fx.drive_model ==
+              (m0 + 1u) % FLIP_DRIVE_MODEL_COUNT,
+              "PARA cycles drive model");
+        tap_btn(FLIP_BTN_PARA);
+        tap_btn(FLIP_BTN_PARA);
+        CHECK(flip_app_current_preset()->fx.drive_model == m0,
+              "drive model wraps");
+        go_home();
+    }
+
     printf(failures ? "RESULT: %d FAILURE(S)\n" : "RESULT: ALL PASS\n",
            failures);
     return failures ? 1 : 0;

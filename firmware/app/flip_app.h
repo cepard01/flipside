@@ -8,9 +8,9 @@
  * UI: nine screens (ui_mode_t below; docs/firmware-design.md).
  * HOME (boot) is the play screen, CHAIN the parameter list,
  * PARAM the large-value editor; TUNER (autocorrelation pitch)
- * and METRO (click audio) are real DSP (flip_tools.h);
- * LOOPER/SCENE are shells over stub state until their DSP
- * features land (never faked), SETTINGS edits real
+ * METRO (click audio) and LOOPER (3 s mu-law loop) are real
+ * DSP (flip_tools.h); SCENE is a shell over stub state until
+ * morph lands (never faked), SETTINGS edits real
  * output/dither plus stub
  * brightness, STAGE is a high-contrast HOME. Original FLIPSIDE
  * design; stock panel behavior was study-only input to the
@@ -27,7 +27,8 @@
  *                         the selected parameter; PARAM: back to
  *                         CHAIN; TUNER: mute toggle;
  *                         METRO: tap tempo; LOOPER:
- *                         transport cycle (stub); SCENE: next
+ *                         transport rec/play/overdub;
+ *                         SCENE: next
  *                         scene (stub); SETTINGS: toggle edit.
  *   LEFT / RIGHT          HOME/STAGE: previous / next preset;
  *                         CHAIN/PARAM: move parameter selection;
@@ -35,7 +36,7 @@
  *                         SCENE: scene -/+; SETTINGS: scroll.
  *   PARA (p)              HOME/STAGE: next preset (legacy
  *                         emulator alias; no PARA pin on chip);
- *                         LOOPER: reverse toggle (stub); ignored
+ *                         LOOPER: reverse toggle; ignored
  *                         elsewhere.
  *   encoder (up/down)     HOME/STAGE quick-edit and PARAM: edit
  *                         the selected parameter; CHAIN: move
@@ -171,9 +172,9 @@ typedef struct {
     bool tuner_mute;
     uint16_t metro_bpm;    /* 40..240 */
     uint8_t metro_sig;     /* beats per bar, 4 */
-    uint8_t looper_state;  /* 0 stop, 1 rec, 2 play (stub) */
-    uint8_t looper_speed;  /* percent 50..150 (stub) */
-    bool looper_reverse;   /* stub */
+    uint8_t looper_state;  /* flip_looper_state_t mirror */
+    uint8_t looper_speed;  /* percent 50..150 varispeed */
+    bool looper_reverse;
     uint8_t scene;         /* 0..3 = A..D (stub selection) */
     uint8_t morph_pct;     /* 0..100 (stub) */
     uint8_t settings_sel;

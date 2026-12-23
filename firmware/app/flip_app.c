@@ -45,6 +45,7 @@ static uint32_t pot_last = 1000;
 static bool overlay_visible = false;
 static uint32_t overlay_pct = 0;
 static uint32_t overlay_deadline_ms = 0;
+static uint32_t hint_deadline_ms = 0; /* dynamic hint bar (mockup L1) */
 /* Preset bank state. Static (never stack): bank index ~1 KiB,
  * serialized preset 768 B, schema data ~0.7 KiB. */
 static flip_bank_t bank;
@@ -73,6 +74,7 @@ static flip_fx_params_t base_params(void)
     p.delay_fb = 35;
     p.master = 80;
     p.dither = true;
+    for (uint8_t i = 0; i < 8; i++) p.order[i] = i;
     return p;
 }
 
@@ -225,6 +227,7 @@ void flip_app_init(void)
     overlay_visible = false;
     overlay_pct = 0;
     overlay_deadline_ms = 0;
+    hint_deadline_ms = flip_hal_ms() + 2600u;
     flip_app_load_preset(0);
     flip_log("flip_app: initialized, %u presets, bank %s\n",
              FLIP_USER_PRESET_COUNT, bank_open ? "open" : "closed");
@@ -245,6 +248,9 @@ void flip_app_process_block(const int16_t *in_l, const int16_t *in_r,
     flip_tools_audio(in_l, in_r, out_l, out_r, nframes,
                      ui_mode == UI_TUNER, ui_mode == UI_METRO,
                      ui_stub.metro_bpm, ui_stub.metro_sig);
+    /* Looper records the post-chain output and mixes playback
+     * over it; keeps running on other screens once started. */
+    flip_looper_audio(out_l, out_r, nframes);
     if (ui_mode == UI_TUNER && ui_stub.tuner_mute && out_l && out_r) {
         for (uint32_t i = 0; i < nframes; i++) out_l[i] = out_r[i] = 0;
     }
@@ -422,10 +428,31 @@ static void settings_edit(int32_t delta)
     flip_fx_set_params(&flip_fx, &current_preset.fx);
 }
 
+static const char *drive_model_name(uint8_t m)
+{
+    static const char *names[FLIP_DRIVE_MODEL_COUNT] = {
+        "CLEAN", "CRUNCH", "HIGH GAIN"
+    };
+    return names[m < FLIP_DRIVE_MODEL_COUNT ? m : 0];
+}
+
+/* Model switching per block (mockup): only DRIVE has DSP models
+ * today (CLEAN/CRUNCH/HIGH GAIN); other blocks honestly have no
+ * model list yet. PARA cycles while DRIVE is selected. */
+static void cycle_drive_model(void)
+{
+    current_preset.fx.drive_model = (uint8_t)(
+        (current_preset.fx.drive_model + 1u) % FLIP_DRIVE_MODEL_COUNT);
+    preset_dirty = true;
+    flip_fx_set_params(&flip_fx, &current_preset.fx);
+}
+
 void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
 {
     uint32_t pressed = buttons & ~prev_buttons;   /* rising edges */
     prev_buttons = buttons;
+    if (pressed || encoder_delta)
+        hint_deadline_ms = flip_hal_ms() + 2600u;
 
     /* Save chord, CHAIN/PARAM only: LEFT+RIGHT held saves once
      * (latched until both released) and suppresses selection/nav
@@ -442,6 +469,13 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
         if (!save_chord_latched) {
             save_chord_latched = true;
             (void)flip_app_save_preset();
+        }
+    } else if (ui_mode == UI_LOOPER) {
+        /* LEFT+RIGHT in LOOPER: stop; again while stopped: clear. */
+        chord_suppress = true;
+        if (!save_chord_latched) {
+            save_chord_latched = true;
+            flip_looper_stop_clear();
         }
     } else {
         save_chord_latched = true; /* held elsewhere: arm nothing */
@@ -476,8 +510,7 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             break;
         }
         case UI_LOOPER:
-            ui_stub.looper_state =
-                (uint8_t)((ui_stub.looper_state + 1u) % 3u);
+            flip_looper_transport();
             break;
         case UI_SCENE:
             ui_stub.scene = (uint8_t)((ui_stub.scene + 1u) & 3u);
@@ -514,6 +547,7 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             case UI_LOOPER:
                 ui_stub.looper_speed = clamp_u8(
                     (int)ui_stub.looper_speed + lr * 5, 50, 150);
+                flip_looper_set_speed(ui_stub.looper_speed);
                 break;
             case UI_SCENE:
                 ui_stub.scene = (uint8_t)((ui_stub.scene + lr) & 3);
@@ -528,11 +562,16 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             }
         }
         if (pressed & FLIP_BTN_PARA) {
-            if (ui_mode == UI_HOME || ui_mode == UI_STAGE)
+            if ((ui_mode == UI_CHAIN || ui_mode == UI_PARAM) &&
+                selected_param == FLIP_PARAM_DRIVE)
+                cycle_drive_model();
+            else if (ui_mode == UI_HOME || ui_mode == UI_STAGE)
                 flip_app_load_preset(
                     (uint8_t)(flip_preset_slot + 1));
-            else if (ui_mode == UI_LOOPER)
+            else if (ui_mode == UI_LOOPER) {
                 ui_stub.looper_reverse = !ui_stub.looper_reverse;
+                flip_looper_set_reverse(ui_stub.looper_reverse);
+            }
         }
     }
 
@@ -560,6 +599,7 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             ui_stub.looper_speed = clamp_u8(
                 (int)ui_stub.looper_speed +
                     (int)clamp_delta(encoder_delta), 50, 150);
+            flip_looper_set_speed(ui_stub.looper_speed);
             break;
         case UI_SCENE:
             ui_stub.morph_pct = clamp_u8(
@@ -737,11 +777,17 @@ static void fb_puts(uint16_t x, uint16_t y, const char *s, flip_color_t fg,
 /* Design tokens (docs/firmware-design.md). Color is never the
  * sole indicator: active also inverts, dirty also shows "*",
  * clipping also shows "CLIP", off also reads OFF/muted label. */
+/* Approved mockup palette (flipside-ui-mockup, L1): slate bg
+ * #101417, panel #1d262e, fg #f0f3f4, muted #8b969e, cyan
+ * #35c4dc = selection, teal #2fbf9b = active, amber #e8a33d =
+ * warning/rec/clip. No red, no orange, no green: color only
+ * ever means state. */
 enum {
-    COL_BG = 0x0841, COL_PANEL = 0x2945, COL_FG = 0xFFFF,
-    COL_MUTED = 0x4208, COL_PRIMARY = 0x18C6, COL_SECONDARY = 0x4338,
-    COL_ACCENT = 0x07E0, COL_WARN = 0xFC60, COL_DESTRUCTIVE = 0xF800,
-    COL_CYAN = 0x07FF, COL_ORANGE = 0xFC60, COL_BLACK = 0x0000
+    COL_BG = 0x10A2, COL_PANEL = 0x1925, COL_FG = 0xF7BE,
+    COL_MUTED = 0x8CB3, COL_PRIMARY = 0x363B, COL_SECONDARY = 0x2DF3,
+    COL_ACCENT = 0x2DF3, COL_WARN = 0xED07, COL_DESTRUCTIVE = 0xED07,
+    COL_CYAN = 0x363B, COL_ORANGE = 0x2DF3, COL_BLACK = 0x0000,
+    COL_TRACK = 0x2945
 };
 
 static void fb_bar(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
@@ -751,7 +797,7 @@ static void fb_bar(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     uint16_t fill = (uint16_t)(((uint32_t)w * pct) / 100u);
     fb_rect(x, y, fill, h, fg);
     fb_rect((uint16_t)(x + fill), y, (uint16_t)(w - fill), h,
-            COL_MUTED);
+            COL_TRACK);
 }
 
 static const char *ui_mode_label(ui_mode_t m)
@@ -779,9 +825,17 @@ static void render_header(void)
                 26, "*", COL_WARN, COL_PANEL, 1);
 }
 
+/* Dynamic hint bar (mockup): floating pill shown for 2.6 s after
+ * any input or screen change, hidden otherwise so the chain owns
+ * the screen. Layout never shifts: the pill overlays the bottom. */
 static void render_footer(const char *hint)
 {
-    fb_puts(8, FB_H - 18, hint, COL_FG, COL_BG, 1);
+    if ((int32_t)(hint_deadline_ms - flip_hal_ms()) <= 0) return;
+    uint16_t w = (uint16_t)(strlen(hint) * 6 + 16);
+    if (w > FB_W - 16) w = FB_W - 16;
+    fb_rect(8, FB_H - 24, w, 16, COL_PANEL);
+    fb_rect(8, FB_H - 24, 2, 16, COL_CYAN);
+    fb_puts(16, FB_H - 20, hint, COL_FG, COL_PANEL, 1);
 }
 
 static void render_meters(uint16_t y, uint16_t w)
@@ -808,27 +862,64 @@ static void render_home(void)
     if (preset_dirty)
         fb_puts((uint16_t)(8 + strlen(preset->name) * 18), 52, "*",
                 COL_WARN, COL_BG, 3);
+    /* L1 signal chain (approved mockup): blocks in audio order
+     * (preset order[] permutation), linked by arrows, teal =
+     * active, slate = bypassed, cyan outline = block owning the
+     * selected parameter. Two rows of four, wrap arrow at right. */
     static const struct { uint8_t bit; const char *label; } fx_ind[] = {
         { FLIP_FX_GATE, "GATE" }, { FLIP_FX_COMP, "COMP" },
         { FLIP_FX_DRIVE, "DRV" }, { FLIP_FX_TONE, "TONE" },
         { FLIP_FX_EQ, "EQ" },     { FLIP_FX_CAB, "CAB" },
         { FLIP_FX_DELAY, "DLY" }, { FLIP_FX_REVERB, "REV" },
     };
-    for (uint32_t i = 0; i < sizeof(fx_ind) / sizeof(fx_ind[0]); i++) {
+    static const int8_t param_block[FLIP_PARAM_COUNT] = {
+        2, 3, 3, 3, 0, 1, 6, 6, 7, -1 /* DRIVE BASS MID TREBLE
+                                          GATE COMP DLY DLY REV MST */
+    };
+    /* Display order = slot order for GATE..CAB (MOD slot reserved,
+     * no DSP yet, not shown), then DELAY/REVERB tails bus. */
+    uint8_t chain[8]; uint32_t cn = 0;
+    for (uint32_t i = 0; i < 8 && cn < 6; i++) {
+        uint8_t m = preset->fx.order[i];
+        bool dup = false;
+        for (uint32_t k = 0; k < cn; k++) dup |= chain[k] == m;
+        if (m < 6 && !dup) chain[cn++] = m;
+    }
+    for (uint8_t m = 0; m < 6 && cn < 6; m++) {
+        bool dup = false;
+        for (uint32_t k = 0; k < cn; k++) dup |= chain[k] == m;
+        if (!dup) chain[cn++] = m;
+    }
+    chain[6] = 6; chain[7] = 7; /* DLY, REV */
+    for (uint32_t i = 0; i < 8; i++) {
+        uint8_t mod = chain[i];
         uint16_t x = (uint16_t)(8 + (i % 4) * 58);
-        uint16_t y = (uint16_t)(84 + (i / 4) * 20);
-        bool on = (preset->fx.enabled & fx_ind[i].bit) != 0;
-        fb_rect(x, y, 52, 15, on ? COL_ACCENT : COL_MUTED);
-        fb_puts((uint16_t)(x + 4), (uint16_t)(y + 4), fx_ind[i].label,
-                on ? COL_BLACK : COL_FG, on ? COL_ACCENT : COL_MUTED, 1);
+        uint16_t y = (uint16_t)(84 + (i / 4) * 22);
+        bool on = (preset->fx.enabled & fx_ind[mod].bit) != 0;
+        fb_rect(x, y, 48, 16, on ? COL_ACCENT : COL_PANEL);
+        if (param_block[selected_param] == (int8_t)mod) {
+            fb_rect(x, y, 48, 2, COL_CYAN);
+            fb_rect(x, (uint16_t)(y + 14), 48, 2, COL_CYAN);
+            fb_rect(x, y, 2, 16, COL_CYAN);
+            fb_rect((uint16_t)(x + 46), y, 2, 16, COL_CYAN);
+        }
+        fb_puts((uint16_t)(x + 4), (uint16_t)(y + 4), fx_ind[mod].label,
+                on ? COL_BLACK : COL_MUTED,
+                on ? COL_ACCENT : COL_PANEL, 1);
+        if (i % 4 != 3)
+            fb_puts((uint16_t)(x + 49), (uint16_t)(y + 4), ">",
+                    COL_CYAN, COL_BG, 1);
+        else if (i == 3)
+            fb_puts((uint16_t)(x + 49), (uint16_t)(y + 4), "v",
+                    COL_CYAN, COL_BG, 1);
     }
     int value = flip_app_param_value(selected_param);
     int bar_max = (selected_param == FLIP_PARAM_DELAY_MS) ? 900 : 100;
     snprintf(buf, sizeof(buf), "%s %d",
              flip_app_param_name(selected_param), value);
-    fb_puts(8, 132, buf, COL_WARN, COL_BG, 2);
+    fb_puts(8, 132, buf, COL_CYAN, COL_BG, 2);
     fb_bar(8, 152, 224, 12, (uint32_t)((value * 100) / bar_max),
-           COL_WARN);
+           COL_CYAN);
     render_meters(174, 150);
     render_footer("L/R PRESET HOME MENU ENC EDIT");
 }
@@ -854,17 +945,24 @@ static void render_chain(void)
         bool sel = i == selected_param;
         bool on = param_bit[i] == 0 ||
                   (preset->fx.enabled & param_bit[i]) != 0;
-        flip_color_t row_bg = sel ? COL_ACCENT : COL_BG;
+        flip_color_t row_bg = sel ? COL_CYAN : COL_BG;
         if (sel) fb_rect(4, y, FB_W - 8, 22, row_bg);
         fb_rect(10, (uint16_t)(y + 6), 10, 10,
                 on ? COL_PRIMARY : COL_MUTED);
-        snprintf(buf, sizeof(buf), "%s %d %s",
-                 flip_app_param_name(i), flip_app_param_value(i),
-                 on ? "ON" : "OFF");
+        if (i == FLIP_PARAM_DRIVE)
+            snprintf(buf, sizeof(buf), "DRIVE %d %s",
+                     flip_app_param_value(i),
+                     drive_model_name(preset->fx.drive_model));
+        else
+            snprintf(buf, sizeof(buf), "%s %d %s",
+                     flip_app_param_name(i), flip_app_param_value(i),
+                     on ? "ON" : "OFF");
         fb_puts(28, (uint16_t)(y + 4), buf, sel ? COL_BLACK : COL_FG,
                 row_bg, 2);
     }
-    render_footer("ENC SELECT PUSH EDIT L+R SAVE");
+    render_footer(selected_param == FLIP_PARAM_DRIVE
+                  ? "ENC SELECT PUSH EDIT PARA MODEL"
+                  : "ENC SELECT PUSH EDIT L+R SAVE");
 }
 
 /* PARAM: large value, bar, range/curve from param metadata,
@@ -891,6 +989,12 @@ static void render_param(void)
     int hi = meta ? (int)meta->max : 100;
     fb_bar(8, 120, 224, 16,
            (uint32_t)(((value - lo) * 100) / (hi - lo)), COL_ACCENT);
+    if (selected_param == FLIP_PARAM_DRIVE) {
+        snprintf(buf, sizeof(buf), "MODEL %s",
+                 drive_model_name(
+                     flip_app_current_preset()->fx.drive_model));
+        fb_puts(120, 52, buf, COL_ACCENT, COL_BG, 1);
+    }
     snprintf(buf, sizeof(buf), "RANGE %d-%d %s", lo, hi,
              meta ? curve_names[meta->curve & 3u] : "LINEAR");
     fb_puts(8, 146, buf, COL_FG, COL_BG, 1);
@@ -903,7 +1007,9 @@ static void render_param(void)
     snprintf(buf, sizeof(buf), "> %s %d", flip_app_param_name(next),
              flip_app_param_value(next));
     fb_puts(8, 182, buf, COL_SECONDARY, COL_BG, 1);
-    render_footer("ENC EDIT L/R PARAM PUSH CHAIN");
+    render_footer(selected_param == FLIP_PARAM_DRIVE
+                  ? "ENC EDIT PARA MODEL PUSH CHAIN"
+                  : "ENC EDIT L/R PARAM PUSH CHAIN");
 }
 
 /* TUNER: real autocorrelation pitch (flip_tools), analysis in
@@ -963,25 +1069,31 @@ static void render_metro(void)
     render_footer("PUSH TAP ENC BPM HOME MENU");
 }
 
-/* LOOPER shell: transport/speed/reverse are stub state, no loop
- * buffer yet; progress is a clock placeholder, labelled SHELL. */
+/* LOOPER: real transport over the flip_tools looper. State is
+ * mirrored into ui_stub each render (ISR may auto-close REC). */
 static void render_looper(void)
 {
-    static const char *states[] = { "STOP", "REC", "PLAY" };
+    static const char *states[] = { "STOP", "REC", "PLAY", "OVERDUB" };
     char buf[40];
-    fb_puts(8, 56, states[ui_stub.looper_state], COL_FG, COL_BG, 3);
-    fb_puts(150, 76, "SHELL", COL_WARN, COL_BG, 1);
-    uint32_t pct = ui_stub.looper_state == 0
-                       ? 0 : (flip_hal_ms() / 100u) % 100u;
+    ui_stub.looper_state = (uint8_t)flip_looper_state();
+    fb_puts(8, 56, states[ui_stub.looper_state & 3u], COL_FG, COL_BG, 3);
+    uint32_t pct = ui_stub.looper_state == FLIP_LOOP_REC
+                       ? (flip_looper_length_ms() * 100u) / 3000u
+                       : flip_looper_pos_pct();
     fb_bar(8, 110, 224, 16, pct,
-           ui_stub.looper_state == 1 ? COL_DESTRUCTIVE : COL_ACCENT);
+           ui_stub.looper_state == FLIP_LOOP_REC ? COL_DESTRUCTIVE
+                                                 : COL_ACCENT);
     snprintf(buf, sizeof(buf), "SPEED %u%% %s", ui_stub.looper_speed,
              ui_stub.looper_reverse ? "REVERSE" : "FORWARD");
     fb_puts(8, 146, buf, COL_FG, COL_BG, 1);
-    fb_puts(8, 170, ui_stub.looper_state == 0 ? "NO LOOP"
-                                              : "NO AUDIO YET",
-            COL_MUTED, COL_BG, 1);
-    render_footer("PUSH TRANSPORT L/R SPEED");
+    if (flip_looper_length_ms())
+        snprintf(buf, sizeof(buf), "LOOP %u.%us MAX 3.0s",
+                 flip_looper_length_ms() / 1000u,
+                 (flip_looper_length_ms() % 1000u) / 100u);
+    else
+        snprintf(buf, sizeof(buf), "NO LOOP");
+    fb_puts(8, 170, buf, COL_MUTED, COL_BG, 1);
+    render_footer("PUSH REC/PLAY L+R STOP");
 }
 
 /* SCENE shell: A/B/C/D selection + morph percent are stub

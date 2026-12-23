@@ -306,39 +306,39 @@ int main(void)
     step(0, 0);
     /* Goldens regenerated 2026-12-22: font5x7 glyphs replaced
      * (old table was degenerate/scrambled); text now readable. */
-    check_golden("preset0-clean", 0x36612d32u);
+    check_golden("preset0-clean", 0x2cd5469eu);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset1-crunch", 0x78010f18u);
+    check_golden("preset1-crunch", 0x5ae9a01eu);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset2-highgain", 0x4a3baa9au);
+    check_golden("preset2-highgain", 0xfa3266cau);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset3-lead", 0x36dec7e6u);
+    check_golden("preset3-lead", 0x4f7c9162u);
     tap(FLIP_BTN_RIGHT); /* P05: empty user slot, CLEAN voicing */
     CHECK(flip_preset_slot == 4 &&
           strcmp(flip_app_current_preset()->name, "USER 05") == 0,
           "P05 empty slot: USER 05 name, factory voicing cycles");
-    check_golden("preset4-user05", 0xc1ab7eb1u);
+    check_golden("preset4-user05", 0xb6a9ba58u);
     for (int i = 0; i < 4; i++) tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0, "LEFT x4 returns P05 -> P01");
-    check_golden("preset0-wrapped", 0x36612d32u);
+    check_golden("preset0-wrapped", 0x2cd5469eu);
     step(0, 1); /* quick-edit: dirty "*" appears */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
-    check_golden("preset0-dirty", 0x3ca709abu);
+    check_golden("preset0-dirty", 0x725b96e5u);
     tap(FLIP_BTN_HOME); /* CHAIN SELECT, dirty header */
-    check_golden("chain-select-dirty", 0x5f3ad7e8u);
+    check_golden("chain-select-dirty", 0x5f44fd88u);
     step(0, 1); /* select BASS */
-    check_golden("chain-select-bass", 0xc84455f8u);
+    check_golden("chain-select-bass", 0xaf50caecu);
     tap(FLIP_BTN_PUSH); /* EDIT */
-    check_golden("chain-edit-bass", 0x964ef0c4u);
+    check_golden("chain-edit-bass", 0x97a1d7d9u);
     step(0, 5);
-    check_golden("param-edit-bass", 0xc4664677u);
+    check_golden("param-edit-bass", 0x9f2dfbdfu);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
-    check_golden("chain-after-param", 0xc23d37f8u);
+    check_golden("chain-after-param", 0x636d2184u);
     /* TUNER/METRO are real DSP now (flip_tools; goldens regen
-     * 2026-12-23, SHELL labels gone); LOOPER/SCENE still shells. */
+     * 2026-12-23, SHELL labels gone); SCENE still shell, LOOPER real. */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_TUNER, "HOME cycles to TUNER");
-    check_golden("tuner", 0x3a8ad60eu);
+    check_golden("tuner", 0x301c8772u);
     tap(FLIP_BTN_PUSH);
     CHECK(flip_app_ui_stub()->tuner_mute, "tuner mute toggles");
     tap(FLIP_BTN_HOME);
@@ -346,15 +346,15 @@ int main(void)
     step(0, 10);
     CHECK(flip_app_ui_stub()->metro_bpm == 130,
           "encoder sets metronome BPM");
-    check_golden("metro", 0x3dd367d3u);
+    check_golden("metro", 0xd73d9cf2u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_LOOPER, "HOME cycles to LOOPER");
     tap(FLIP_BTN_PUSH);
     tap(FLIP_BTN_RIGHT);
     CHECK(flip_app_ui_stub()->looper_state == 1 &&
           flip_app_ui_stub()->looper_speed == 105,
-          "looper transport/speed stubs");
-    check_golden("looper-shell", 0x8c71cfb9u);
+          "looper transport/speed");
+    check_golden("looper-rec", 0x26b42c78u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SCENE, "HOME cycles to SCENE");
     tap(FLIP_BTN_RIGHT);
@@ -362,7 +362,7 @@ int main(void)
     CHECK(flip_app_ui_stub()->scene == 1 &&
           flip_app_ui_stub()->morph_pct == 25,
           "scene/morph stubs");
-    check_golden("scene-shell", 0xdac2039fu);
+    check_golden("scene-shell", 0x6bb507bau);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SETTINGS,
           "HOME cycles to SETTINGS");
@@ -371,10 +371,10 @@ int main(void)
     CHECK(flip_app_current_preset()->fx.output_profile == 1 &&
           flip_app_preset_dirty(),
           "settings OUTPUT edit is real preset state");
-    check_golden("settings-edit", 0xa2ac045cu);
+    check_golden("settings-edit", 0x2c40144fu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_STAGE, "HOME cycles to STAGE");
-    check_golden("stage", 0x18128611u);
+    check_golden("stage", 0x19df3302u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_HOME, "HOME cycle wraps to HOME");
     flip_hal_deinit();

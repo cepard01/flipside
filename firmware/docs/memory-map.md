@@ -72,7 +72,8 @@ levers are a line-buffer UI (-~114 KiB) and a shorter delay max
 ## Gates
 
 - `app.ld` ASSERTs: hard per-region limits at cross-link time.
-- `tools/check_base.py`: portable BSS budget 320 KiB (host proxy),
-  leaving >=120 KiB of RAM/POOL headroom; bump consciously.
+- `tools/check_base.py`: portable BSS budget 352 KiB (host proxy);
+  looper mu-law buffer (132,354 B, .pool) leaves ~22 KiB POOL
+  headroom; bump consciously.
 - Per-function stack budget 512 B (existing gate); user stack is
   ~24 KiB, supervisor ~8 KiB.

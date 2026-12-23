@@ -46,6 +46,13 @@ static uint32_t click_pos;      /* samples into click, UINT32_MAX idle */
 static int32_t click_env;       /* Q15 envelope */
 static uint32_t click_phase;    /* Q32 phase, accent 1568 / beat 1046 Hz */
 
+/* Looper state (buffer + implementation at the end of this file). */
+static volatile flip_looper_state_t loop_state;
+static volatile uint32_t loop_len;
+static volatile uint32_t loop_phase;
+static uint32_t loop_step = 65536u;
+static bool loop_reverse;
+
 void flip_tools_init(void)
 {
     memset(cap, 0, sizeof(cap));
@@ -60,6 +67,11 @@ void flip_tools_init(void)
     click_pos = UINT32_MAX;
     click_env = 0;
     click_phase = 0;
+    loop_state = FLIP_LOOP_STOP;
+    loop_len = 0;
+    loop_phase = 0;
+    loop_step = 65536u;
+    loop_reverse = false;
 }
 
 static int16_t sat16(int32_t v)
@@ -276,4 +288,144 @@ const flip_tuner_result_t *flip_tools_poll(void)
         analyze(snap);
     }
     return &result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Looper (see flip_tools.h). Mu-law encode/decode are the standard
+ * G.711 companding formulas in integer form, written from the
+ * algorithm definition. State/length/phase are ISR-owned once
+ * playing; transport calls from the main loop only flip the state
+ * word and (on close) crossfade the head, which races at most a
+ * few playback samples on hardware and is exact on host/emulator. */
+static FLIP_POOL uint8_t loop_buf[FLIP_LOOP_MAX_SAMPLES];
+
+static uint8_t mulaw_encode(int16_t s)
+{
+    int32_t v = s;
+    uint32_t sign = 0;
+    if (v < 0) { sign = 0x80u; v = -v; }
+    if (v > 32635) v = 32635;
+    v += 132; /* bias */
+    uint32_t exp = 7;
+    for (uint32_t m = 0x4000u; !(v & m) && exp > 0; m >>= 1) exp--;
+    uint32_t mant = ((uint32_t)v >> (exp + 3u)) & 0xFu;
+    return (uint8_t)~(sign | (exp << 4) | mant);
+}
+
+static int16_t mulaw_decode(uint8_t u)
+{
+    u = (uint8_t)~u;
+    int32_t v = (((int32_t)(u & 0xFu) << 3) + 132) << ((u >> 4) & 7u);
+    v -= 132;
+    return (int16_t)((u & 0x80u) ? -v : v);
+}
+
+static void loop_close(void)
+{
+    if (loop_len < FLIP_SAMPLE_RATE / 10u) { /* <100 ms: discard */
+        loop_len = 0;
+        loop_state = FLIP_LOOP_STOP;
+        return;
+    }
+    /* Crossfade tail into head (128 samples) so the wrap does not
+     * click when the recording was not cut on a zero crossing. */
+    uint32_t n = loop_len < 256u ? loop_len / 2u : 128u;
+    for (uint32_t i = 0; i < n; i++) {
+        int32_t head = mulaw_decode(loop_buf[i]);
+        int32_t tail = mulaw_decode(loop_buf[loop_len - n + i]);
+        int32_t mix = (head * (int32_t)i + tail * (int32_t)(n - i)) /
+                      (int32_t)n;
+        loop_buf[i] = mulaw_encode((int16_t)mix);
+    }
+    loop_phase = 0;
+    loop_state = FLIP_LOOP_PLAY;
+}
+
+void flip_looper_transport(void)
+{
+    switch (loop_state) {
+    case FLIP_LOOP_STOP:
+        if (loop_len) {
+            loop_phase = 0;
+            loop_state = FLIP_LOOP_PLAY;
+        } else {
+            loop_phase = 0;
+            loop_state = FLIP_LOOP_REC;
+        }
+        break;
+    case FLIP_LOOP_REC: loop_close(); break;
+    case FLIP_LOOP_PLAY: loop_state = FLIP_LOOP_OVERDUB; break;
+    case FLIP_LOOP_OVERDUB: loop_state = FLIP_LOOP_PLAY; break;
+    }
+}
+
+void flip_looper_stop_clear(void)
+{
+    if (loop_state == FLIP_LOOP_STOP) {
+        loop_len = 0; /* second press while stopped: clear */
+    } else if (loop_state == FLIP_LOOP_REC) {
+        loop_close();
+        if (loop_state == FLIP_LOOP_PLAY) loop_state = FLIP_LOOP_STOP;
+    } else {
+        loop_state = FLIP_LOOP_STOP;
+    }
+    loop_phase = 0;
+}
+
+void flip_looper_set_speed(uint8_t pct)
+{
+    if (pct < 50u) pct = 50u;
+    if (pct > 150u) pct = 150u;
+    loop_step = ((uint32_t)pct << 16) / 100u;
+}
+
+void flip_looper_set_reverse(bool reverse) { loop_reverse = reverse; }
+flip_looper_state_t flip_looper_state(void) { return loop_state; }
+
+uint32_t flip_looper_length_ms(void)
+{
+    return (loop_len * 1000u) / FLIP_SAMPLE_RATE;
+}
+
+uint32_t flip_looper_pos_pct(void)
+{
+    if (!loop_len) return 0;
+    return ((loop_phase >> 16) * 100u) / loop_len;
+}
+
+void flip_looper_audio(int16_t *out_l, int16_t *out_r, uint32_t nframes)
+{
+    if (!out_l || !out_r || loop_state == FLIP_LOOP_STOP) return;
+    for (uint32_t i = 0; i < nframes; i++) {
+        int32_t live = ((int32_t)out_l[i] + (int32_t)out_r[i]) / 2;
+        if (loop_state == FLIP_LOOP_REC) {
+            loop_buf[loop_len++] = mulaw_encode((int16_t)live);
+            if (loop_len >= FLIP_LOOP_MAX_SAMPLES) loop_close();
+            continue;
+        }
+        if (!loop_len) return;
+        uint32_t idx = loop_phase >> 16;
+        if (idx >= loop_len) idx = loop_len - 1u;
+        uint32_t nxt = idx + 1u < loop_len ? idx + 1u : 0;
+        int32_t a = mulaw_decode(loop_buf[idx]);
+        int32_t b = mulaw_decode(loop_buf[nxt]);
+        int32_t frac = (int32_t)(loop_phase & 0xFFFFu);
+        int32_t play = a + (((b - a) * frac) >> 16);
+        if (loop_state == FLIP_LOOP_OVERDUB) {
+            int32_t old = mulaw_decode(loop_buf[idx]);
+            loop_buf[idx] = mulaw_encode(
+                sat16((old * 7) / 8 + live));
+        }
+        out_l[i] = sat16((int32_t)out_l[i] + play);
+        out_r[i] = sat16((int32_t)out_r[i] + play);
+        uint32_t span = loop_len << 16;
+        if (loop_reverse) {
+            loop_phase = loop_phase >= loop_step
+                             ? loop_phase - loop_step
+                             : loop_phase + span - loop_step;
+        } else {
+            loop_phase += loop_step;
+            if (loop_phase >= span) loop_phase -= span;
+        }
+    }
 }
