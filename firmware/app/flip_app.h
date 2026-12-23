@@ -5,7 +5,11 @@
  * flip_app.h — Application: presets, parameter editing, UI, audio
  * Open-source firmware for M-VAVE / Donner Pocket AMP (JieLi AC791N / pi32v2)
  *
- * UI: nine screens (ui_mode_t below; docs/firmware-design.md).
+ * UI: nine screens (ui_mode_t below; docs/ui-foundation.md).
+ * Faithful-mockup plan: stage 0 foundation (2bpp Archivo/Plex
+ * fonts, exact tokens, status bar/topbar/hint pill) + stage 1
+ * HOME landed 2026-12-23; other screen bodies still use the
+ * legacy 5x7 font until their stage.
  * HOME (boot) is the play screen, CHAIN the parameter list,
  * PARAM the large-value editor; TUNER (autocorrelation pitch)
  * METRO (click audio) and LOOPER (3 s mu-law loop) are real

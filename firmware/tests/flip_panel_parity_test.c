@@ -199,11 +199,15 @@ int main(void)
     step(0, 0);
     CHECK(flip_app_overlay_visible(),
           "overlay still visible at +1199 ms");
+    uint32_t frame_overlay = flip_emu_frame_hash();
     flip_emu_advance_ms(1);
     step(0, 0);
+    /* Frame differs from frame_before_vol only by the HOME
+     * info-strip VOL readout (master 0 -> 5); overlay is gone. */
     CHECK(!flip_app_overlay_visible() &&
-          flip_emu_frame_hash() == frame_before_vol,
-          "overlay hidden at +1200 ms, frame restored");
+          flip_emu_frame_hash() != frame_overlay &&
+          flip_emu_frame_hash() != frame_before_vol,
+          "overlay hidden at +1200 ms");
     /* Overlay also draws over CHAIN. */
     go_home();
     tap(FLIP_BTN_HOME); /* HOME -> CHAIN */

@@ -648,7 +648,202 @@ static void fb_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
             fb[(y + row) * FB_W + (x + col)] = c;
 }
 
-/* 5x7 font, row-major: glyph[row] holds 5 pixels in bits
+
+/* ------------------------------------------------------------------ */
+/* UI foundation (stage 0, docs/ui-foundation.md): exact mockup       */
+/* tokens, 2bpp Archivo/Plex bitmap text, primitives, status bar,     */
+/* topbar and hint pill. Other screens still render with the legacy   */
+/* 5x7 font until their faithful stage lands; HOME is stage 1.        */
+/* ------------------------------------------------------------------ */
+
+#include "flip_fonts.h"
+
+static flip_color_t ui_blend(flip_color_t fg, flip_color_t bg,
+                             uint8_t level) /* 0..3 */
+{
+    if (level == 0) return bg;
+    if (level == 3) return fg;
+    uint32_t fr = (fg >> 11) & 31u, fg_ = (fg >> 5) & 63u, fb_ = fg & 31u;
+    uint32_t br = (bg >> 11) & 31u, bg_ = (bg >> 5) & 63u, bb = bg & 31u;
+    uint32_t r = (fr * level + br * (3u - level) + 1u) / 3u;
+    uint32_t g = (fg_ * level + bg_ * (3u - level) + 1u) / 3u;
+    uint32_t b = (fb_ * level + bb * (3u - level) + 1u) / 3u;
+    return (flip_color_t)((r << 11) | (g << 5) | b);
+}
+
+static void ui_px(int x, int y, flip_color_t c)
+{
+    if (x >= 0 && x < FB_W && y >= 0 && y < FB_H)
+        fb[y * FB_W + x] = c;
+}
+
+static void ui_rect(int x, int y, int w, int h, flip_color_t c)
+{
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) ui_px(x + i, y + j, c);
+}
+
+static void ui_line(int x0, int y0, int x1, int y1, flip_color_t c)
+{
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int dy = y1 > y0 ? y0 - y1 : y1 - y0;
+    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        ui_px(x0, y0, c);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* Rounded rect fill / 1px outline (mockup radii 2..4). */
+static bool ui_corner_cut(int i, int j, int w, int h, int r)
+{
+    int cx = i < r ? r - 1 - i : (i >= w - r ? i - (w - r) : -1);
+    int cy = j < r ? r - 1 - j : (j >= h - r ? j - (h - r) : -1);
+    if (cx < 0 || cy < 0) return false;
+    return cx * cx + cy * cy > r * r - r;
+}
+static void ui_rrect(int x, int y, int w, int h, int r, flip_color_t c)
+{
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            if (!ui_corner_cut(i, j, w, h, r)) ui_px(x + i, y + j, c);
+}
+static void ui_rrect_outline(int x, int y, int w, int h, int r,
+                             flip_color_t c)
+{
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) {
+            if (ui_corner_cut(i, j, w, h, r)) continue;
+            bool edge = i == 0 || j == 0 || i == w - 1 || j == h - 1 ||
+                ui_corner_cut(i - 1, j, w, h, r) ||
+                ui_corner_cut(i + 1, j, w, h, r) ||
+                ui_corner_cut(i, j - 1, w, h, r) ||
+                ui_corner_cut(i, j + 1, w, h, r);
+            if (edge) ui_px(x + i, y + j, c);
+        }
+}
+
+/* Thin bar (mockup .bar: 4px, r1, track #1d262e). */
+static void ui_bar(int x, int y, int w, int h, uint32_t pct,
+                   flip_color_t fill)
+{
+    if (pct > 100u) pct = 100u;
+    ui_rrect(x, y, w, h, 1, UI_COL_TRACK);
+    int fw = (int)(((uint32_t)w * pct) / 100u);
+    if (fw > 0) ui_rrect(x, y, fw, h, 1, fill);
+}
+
+/* Glyph index: ASCII 0x20..0x7E -> 0..94, then the mockup extras
+ * in gen_fonts.py EXTRA order. Returns bytes consumed, -1 = skip. */
+static int ui_glyph_index(const char *s, int *idx)
+{
+    static const char *extras[] = {
+        "\xC2\xB7", "\xE2\x86\x92", "\xE2\x86\x90", "\xE2\x80\xBA",
+        "\xE2\x80\xB9", "\xC3\x97", "\xE2\x88\x92", "\xE2\x80\x93",
+        "\xE2\x80\x94", "\xC2\xB0", "\xE2\x80\xA2", "\xE2\x86\x91",
+        "\xE2\x86\x93"
+    };
+    unsigned char c = (unsigned char)s[0];
+    if (c >= 0x20 && c <= 0x7E) { *idx = c - 0x20; return 1; }
+    for (int i = 0; i < 13; i++) {
+        size_t n = strlen(extras[i]);
+        if (strncmp(s, extras[i], n) == 0) { *idx = 95 + i; return (int)n; }
+    }
+    *idx = -1;
+    return 1;
+}
+
+static const ui_glyph_t *ui_glyph(const ui_font_t *f, int idx, char ch)
+{
+    if (f->big_map) {
+        for (int i = 0; f->big_map[i]; i++)
+            if (f->big_map[i] == ch) return &f->glyphs[i];
+        return NULL;
+    }
+    if (idx < 0 || idx >= f->nglyphs) return NULL;
+    return &f->glyphs[idx];
+}
+
+/* track16: letter-spacing in 1/16 px (mockup em values at size). */
+static int ui_text_w(const ui_font_t *f, const char *s, int track16)
+{
+    int w16 = 0;
+    while (*s) {
+        int idx; int n = ui_glyph_index(s, &idx);
+        const ui_glyph_t *g = ui_glyph(f, idx, *s);
+        if (g) w16 += g->adv * 16 + track16;
+        s += n;
+    }
+    return w16 > 0 ? (w16 - track16 + 15) / 16 : 0;
+}
+
+/* Draw at (x, baseline). Blends over whatever is in the framebuffer. */
+static void ui_text(int x, int baseline, const ui_font_t *f,
+                    const char *s, flip_color_t color, int track16)
+{
+    int x16 = x * 16;
+    while (*s) {
+        int idx; int n = ui_glyph_index(s, &idx);
+        const ui_glyph_t *g = ui_glyph(f, idx, *s);
+        if (g) {
+            int gx = (x16 + 8) / 16 + g->xoff;
+            int gy = baseline + g->yoff;
+            uint32_t bit = 0;
+            for (int j = 0; j < g->h; j++)
+                for (int i = 0; i < g->w; i++, bit++) {
+                    uint8_t byte = f->bits[g->off + bit / 4];
+                    uint8_t lv = (uint8_t)((byte >> (6 - 2 * (bit % 4))) & 3u);
+                    if (lv) {
+                        int px = gx + i, py = gy + j;
+                        if (px >= 0 && px < FB_W && py >= 0 && py < FB_H)
+                            fb[py * FB_W + px] =
+                                ui_blend(color, fb[py * FB_W + px], lv);
+                    }
+                }
+            x16 += g->adv * 16 + track16;
+        }
+        s += n;
+    }
+}
+
+/* Baseline that centers CAP height (all HOME/status/topbar text is
+ * caps or digits) in [y, y+h). Em-box centering sat Plex ~1px low
+ * and Archivo ~1px high against chips, shells and LEDs; cap
+ * centering aligns text, icons and bars on one optical center.
+ * Cap heights measured from the generated glyphs: ~0.7em. */
+static int ui_cap_baseline(const ui_font_t *f, int y, int h)
+{
+    int cap = (f->size * 7 + 5) / 10;
+    return y + (h + cap) / 2;
+}
+
+/* Status icons, 12x12, from the mockup SVG paths scaled to 240. */
+static void ui_icon_bt(int x, int y, flip_color_t c, bool off)
+{
+    /* M7 8l10 8-5 4V4l5 4L7 16 in a 24 box -> 12px */
+    ui_line(x + 3, y + 4, x + 8, y + 8, c);
+    ui_line(x + 8, y + 8, x + 6, y + 10, c);
+    ui_line(x + 6, y + 2, x + 6, y + 10, c);
+    ui_line(x + 6, y + 2, x + 8, y + 4, c);
+    ui_line(x + 8, y + 4, x + 3, y + 8, c);
+    if (off) ui_line(x, y + 10, x + 11, y + 1, c);
+}
+static void ui_icon_usb(int x, int y, flip_color_t c, bool off)
+{
+    ui_line(x + 6, y + 11, x + 6, y + 4, c);
+    ui_line(x + 6, y + 4, x + 3, y + 2, c);
+    ui_line(x + 6, y + 6, x + 9, y + 4, c);
+    ui_rrect(x + 2, y, 3, 3, 1, c);      /* circle terminal */
+    ui_rect(x + 8, y + 2, 3, 3, c);      /* square terminal */
+    ui_line(x + 4, y + 11, x + 8, y + 11, c);
+    if (off) ui_line(x, y + 10, x + 11, y + 1, c);
+}
+
+/* Legacy 5x7 font (screens awaiting their faithful stage), row-major: glyph[row] holds 5 pixels in bits
  * 4..0 (bit 4 = leftmost). Original glyphs authored for
  * FLIPSIDE; covers 0x20..0x5A, lowercase folds to upper. */
 static const uint8_t font5x7[96][7] = {
@@ -777,17 +972,14 @@ static void fb_puts(uint16_t x, uint16_t y, const char *s, flip_color_t fg,
 /* Design tokens (docs/firmware-design.md). Color is never the
  * sole indicator: active also inverts, dirty also shows "*",
  * clipping also shows "CLIP", off also reads OFF/muted label. */
-/* Approved mockup palette (flipside-ui-mockup, L1): slate bg
- * #101417, panel #1d262e, fg #f0f3f4, muted #8b969e, cyan
- * #35c4dc = selection, teal #2fbf9b = active, amber #e8a33d =
- * warning/rec/clip. No red, no orange, no green: color only
- * ever means state. */
+/* Legacy-screen colors alias the exact mockup tokens (flip_ui.h). */
 enum {
-    COL_BG = 0x10A2, COL_PANEL = 0x1925, COL_FG = 0xF7BE,
-    COL_MUTED = 0x8CB3, COL_PRIMARY = 0x363B, COL_SECONDARY = 0x2DF3,
-    COL_ACCENT = 0x2DF3, COL_WARN = 0xED07, COL_DESTRUCTIVE = 0xED07,
-    COL_CYAN = 0x363B, COL_ORANGE = 0x2DF3, COL_BLACK = 0x0000,
-    COL_TRACK = 0x2945
+    COL_BG = UI_COL_BG, COL_PANEL = UI_COL_PANEL, COL_FG = UI_COL_INK,
+    COL_MUTED = UI_COL_DIM, COL_PRIMARY = UI_COL_CYAN,
+    COL_SECONDARY = UI_COL_TEAL, COL_ACCENT = UI_COL_TEAL,
+    COL_WARN = UI_COL_AMBER, COL_DESTRUCTIVE = UI_COL_AMBER,
+    COL_CYAN = UI_COL_CYAN, COL_ORANGE = UI_COL_TEAL,
+    COL_BLACK = UI_COL_BG, COL_TRACK = UI_COL_TRACK
 };
 
 static void fb_bar(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
@@ -809,75 +1001,191 @@ static const char *ui_mode_label(ui_mode_t m)
     return labels[m];
 }
 
-/* Top bar: brand, screen label, preset slot. */
-static void render_header(void)
+/* Status bar (mockup): BT/USB icons, center alerts, battery.
+ * Honest states: no BT/USB stack in the firmware yet, so both
+ * icons render OFF; battery channel ch9 is UNVERIFIED, so the
+ * shell stays empty with "--%" - never an invented percent. */
+static void render_statusbar(void)
 {
-    char buf[16];
-    fb_rect(0, 0, FB_W, 40, COL_PANEL);
-    fb_puts(8, 6, "FLIP", COL_CYAN, COL_PANEL, 2);
-    fb_puts(56, 6, "SIDE", COL_ORANGE, COL_PANEL, 2);
-    snprintf(buf, sizeof(buf), "P%02u/%02u", flip_preset_slot + 1,
-             FLIP_USER_PRESET_COUNT);
-    fb_puts(FB_W - 8 - 6 * 12, 6, buf, COL_FG, COL_PANEL, 2);
-    fb_puts(8, 26, ui_mode_label(ui_mode), COL_FG, COL_PANEL, 1);
-    if (preset_dirty)
-        fb_puts((uint16_t)(14 + strlen(ui_mode_label(ui_mode)) * 6),
-                26, "*", COL_WARN, COL_PANEL, 1);
-}
-
-/* Dynamic hint bar (mockup): floating pill shown for 2.6 s after
- * any input or screen change, hidden otherwise so the chain owns
- * the screen. Layout never shifts: the pill overlays the bottom. */
-static void render_footer(const char *hint)
-{
-    if ((int32_t)(hint_deadline_ms - flip_hal_ms()) <= 0) return;
-    uint16_t w = (uint16_t)(strlen(hint) * 6 + 16);
-    if (w > FB_W - 16) w = FB_W - 16;
-    fb_rect(8, FB_H - 24, w, 16, COL_PANEL);
-    fb_rect(8, FB_H - 24, 2, 16, COL_CYAN);
-    fb_puts(16, FB_H - 20, hint, COL_FG, COL_PANEL, 1);
-}
-
-static void render_meters(uint16_t y, uint16_t w)
-{
+    ui_icon_bt(12, 10, UI_COL_ICONOFF, true);
+    ui_icon_usb(30, 10, UI_COL_ICONOFF, true);
+    char alerts[32] = "";
     uint32_t in_pct = (flip_fx.peak_in * 100u) >> 21;
     uint32_t out_pct = (flip_fx.peak_out * 100u) >> 21;
-    bool clip = in_pct >= 98u || out_pct >= 98u;
-    fb_puts(8, (uint16_t)(y + 2), "IN", COL_FG, COL_BG, 1);
-    fb_bar(32, y, w, 9, in_pct,
-           in_pct >= 98u ? COL_DESTRUCTIVE : COL_CYAN);
-    fb_puts(8, (uint16_t)(y + 16), "OUT", COL_FG, COL_BG, 1);
-    fb_bar(32, (uint16_t)(y + 14), w, 9, out_pct,
-           out_pct >= 98u ? COL_DESTRUCTIVE : COL_ORANGE);
-    if (clip)
-        fb_puts((uint16_t)(36 + w), (uint16_t)(y + 2), "CLIP",
-                COL_DESTRUCTIVE, COL_BG, 1);
+    if (flip_looper_state() == FLIP_LOOP_REC ||
+        flip_looper_state() == FLIP_LOOP_OVERDUB)
+        snprintf(alerts, sizeof(alerts), "REC");
+    if (ui_stub.tuner_mute)
+        snprintf(alerts + strlen(alerts), sizeof(alerts) - strlen(alerts),
+                 "%sMUTE", alerts[0] ? "  " : "");
+    if (in_pct >= 98u || out_pct >= 98u)
+        snprintf(alerts + strlen(alerts), sizeof(alerts) - strlen(alerts),
+                 "%sCLIP", alerts[0] ? "  " : "");
+    if (alerts[0]) {
+        int w = ui_text_w(&FONT_PLEX500_9, alerts, 0); /* .1em */
+        ui_text((FB_W - w) / 2, ui_cap_baseline(&FONT_PLEX500_9, 8, 16),
+                &FONT_PLEX500_9, alerts, UI_COL_AMBER, 0);
+    }
+    /* Battery: "--%" + empty shell + nub (mockup geometry). */
+    int shell_x = 228 - 4 - 3 - 22;
+    int pw = ui_text_w(&FONT_PLEX500_10, "--%", 0);
+    ui_text(shell_x - 4 - pw, ui_cap_baseline(&FONT_PLEX500_10, 8, 16),
+            &FONT_PLEX500_10, "--%", UI_COL_DIM, 0);
+    ui_rrect_outline(shell_x, 11, 22, 10, 2, UI_COL_DIM);
+    ui_rect(shell_x + 23, 14, 2, 4, UI_COL_DIM);
+    ui_rect(12, 23, FB_W - 24, 1, UI_COL_LINE); /* hairline */
 }
 
+/* Topbar (mockup): HOME/STAGE = chip P## + preset name 16px +
+ * scene tag or UNSAVED; other screens = title 14 + sub 8 + meta. */
+static void render_header(void)
+{
+    render_statusbar();
+    char buf[24];
+    if (ui_mode == UI_HOME || ui_mode == UI_STAGE) {
+        snprintf(buf, sizeof(buf), "P%02u", flip_preset_slot + 1);
+        int cw = ui_text_w(&FONT_PLEX500_10, buf, 0) + 12;
+        ui_rrect_outline(12, 31, cw, 16, 2,
+                         ui_blend(UI_COL_CYAN, UI_COL_BG, 2));
+        ui_text(18, ui_cap_baseline(&FONT_PLEX500_10, 31, 16),
+                &FONT_PLEX500_10, buf, UI_COL_CYAN, 0);
+        const flip_preset_t *preset = flip_app_current_preset();
+        ui_text(12 + cw + 8, ui_cap_baseline(&FONT_ARCH500_16, 28, 22),
+                &FONT_ARCH500_16, preset->name, UI_COL_INK, 3);
+        if (preset_dirty) {
+            int w = ui_text_w(&FONT_PLEX500_9, "UNSAVED", 0);
+            ui_text(228 - w, ui_cap_baseline(&FONT_PLEX500_9, 28, 22),
+                    &FONT_PLEX500_9, "UNSAVED", UI_COL_AMBER, 0);
+        } else {
+            snprintf(buf, sizeof(buf), "SCENE %c",
+                     'A' + (ui_stub.scene & 3u));
+            int w = ui_text_w(&FONT_PLEX500_9, buf, 0);
+            ui_rrect(228 - w - 9, 37, 5, 5, 1, UI_COL_TEAL); /* bottom = text baseline */
+            ui_text(228 - w, ui_cap_baseline(&FONT_PLEX500_9, 28, 22),
+                    &FONT_PLEX500_9, buf, UI_COL_DIM, 0);
+        }
+    } else {
+        static const char *subs[UI_MODE_COUNT] = {
+            "", "PARAMETERS", "", "A440 REFERENCE", "TEMPO",
+            "3S LOOP", "SCENES A-D", "GENERAL", ""
+        };
+        const char *title = ui_mode_label(ui_mode);
+        const char *sub = subs[ui_mode];
+        if (ui_mode == UI_PARAM) sub = flip_app_param_name(selected_param);
+        ui_text(12, ui_cap_baseline(&FONT_ARCH600_14, 28, 22),
+                &FONT_ARCH600_14, title, UI_COL_INK, 22); /* .1em */
+        int tw = ui_text_w(&FONT_ARCH600_14, title, 22);
+        ui_text(12 + tw + 8, ui_cap_baseline(&FONT_ARCH500_9, 28, 22),
+                &FONT_ARCH500_9, sub, UI_COL_DIM, 0);
+        snprintf(buf, sizeof(buf), "P%02u/%02u", flip_preset_slot + 1,
+                 FLIP_USER_PRESET_COUNT);
+        int w = ui_text_w(&FONT_PLEX500_9, buf, 0);
+        ui_text(228 - w, ui_cap_baseline(&FONT_PLEX500_9, 28, 22),
+                &FONT_PLEX500_9, buf, UI_COL_DIM, 0);
+    }
+}
+
+/* Hint pill (mockup .footer): inset 12, r4, bg #171e24, border,
+ * 9px, left/right groups, **keys** in semibold ink. Shown 2.6 s
+ * after input, overlays the bottom, layout never shifts. */
+static int hint_group_w(const char *s)
+{
+    int w = 0; bool bold = false;
+    while (*s) {
+        if (s[0] == '*' && s[1] == '*') { bold = !bold; s += 2; continue; }
+        char seg[48]; int n = 0;
+        while (*s && !(s[0] == '*' && s[1] == '*') && n < 47)
+            seg[n++] = *s++;
+        seg[n] = '\0';
+        w += ui_text_w(bold ? &FONT_ARCH500_9 : &FONT_ARCH400_9, seg, 0);
+    }
+    return w;
+}
+static void hint_group(int x, int baseline, const char *s)
+{
+    bool bold = false;
+    while (*s) {
+        if (s[0] == '*' && s[1] == '*') { bold = !bold; s += 2; continue; }
+        char seg[48]; int n = 0;
+        while (*s && !(s[0] == '*' && s[1] == '*') && n < 47)
+            seg[n++] = *s++;
+        seg[n] = '\0';
+        const ui_font_t *f = bold ? &FONT_ARCH500_9 : &FONT_ARCH400_9;
+        ui_text(x, baseline, f, seg, bold ? UI_COL_INK : UI_COL_DIM, 0);
+        x += ui_text_w(f, seg, 0);
+    }
+}
+static void render_footer(const char *left, const char *right)
+{
+    if ((int32_t)(hint_deadline_ms - flip_hal_ms()) <= 0) return;
+    ui_rrect(12, FB_H - 26, FB_W - 24, 20, 4, UI_COL_FOOTER);
+    ui_rrect_outline(12, FB_H - 26, FB_W - 24, 20, 4, UI_COL_LINE);
+    int base = ui_cap_baseline(&FONT_ARCH500_9, FB_H - 26, 20);
+    hint_group(20, base, left);
+    hint_group(FB_W - 20 - hint_group_w(right), base, right);
+}
+
+/* Meters (mockup): 3px teal tracks, dB readout, CLIP label+LED. */
+static int peak_db(uint32_t pct)
+{
+    static const struct { uint32_t pct; int db; } t[] = {
+        {100, 0}, {89, -1}, {79, -2}, {71, -3}, {63, -4}, {56, -5},
+        {50, -6}, {45, -7}, {40, -8}, {35, -9}, {32, -10}, {28, -11},
+        {25, -12}, {22, -13}, {20, -14}, {18, -15}, {16, -16},
+        {14, -17}, {13, -18}, {11, -19}, {10, -20}, {9, -21},
+        {8, -22}, {7, -23}, {6, -24}, {5, -26}, {4, -28}, {3, -30},
+        {2, -34}, {1, -40}
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+        if (pct >= t[i].pct) return t[i].db;
+    return -60;
+}
+static void render_meter_row(int y, const char *label, uint32_t pct)
+{
+    /* Row box [y, y+12): cap-centered baseline (was em-box with
+     * h=0, which put the text ~4px high, into the hairline above).
+     * Columns: label 12, track 40..175, dB right-aligned at 183,
+     * CLIP 195, LED 223..228. Track (3px) and LED (5px) share the
+     * cap center line. No letter-spacing at 9px (variant C rule). */
+    char buf[16];
+    int base = ui_cap_baseline(&FONT_PLEX500_9, y, 12);
+    ui_text(12, base, &FONT_PLEX500_9, label, UI_COL_DIM, 0);
+    ui_bar(40, y + 5, 135, 3, pct, UI_COL_TEAL);
+    if (pct == 0) snprintf(buf, sizeof(buf), "-inf dB");
+    else snprintf(buf, sizeof(buf), "%d dB", peak_db(pct));
+    int w = ui_text_w(&FONT_PLEX500_9, buf, 0);
+    ui_text(183 - w, base, &FONT_PLEX500_9, buf, UI_COL_DIM, 0);
+    ui_text(195, base, &FONT_PLEX500_9, "CLIP", UI_COL_DIM, 0);
+    ui_rrect(223, y + 4, 5, 5, 1,
+             pct >= 98u ? UI_COL_AMBER : UI_COL_EDGE);
+}
+static void render_meters(int y)
+{
+    render_meter_row(y, "IN", (flip_fx.peak_in * 100u) >> 21);
+    render_meter_row(y + 12, "OUT", (flip_fx.peak_out * 100u) >> 21);
+}
+
+/* HOME (mockup stage 1): serpentine signal chain of tall panel
+ * blocks (label 10 semibold + model 9 semibold (variant C)), IN/OUT tags, arrows,
+ * param-card between hairlines, meters, info-strip. Block labels
+ * are the real DSP chain (GATE COMP DRIVE TONE / EQ CAB DLY REV);
+ * AMP/MOD of the mockup do not exist in the DSP yet - product
+ * decision pending, never faked. Selection = block owning the
+ * selected parameter (current semantics; mockup enc=block /
+ * push=model lands with the MODEL screen stage). */
 static void render_home(void)
 {
     const flip_preset_t *preset = flip_app_current_preset();
     char buf[40];
-    fb_puts(8, 52, preset->name, COL_FG, COL_BG, 3);
-    if (preset_dirty)
-        fb_puts((uint16_t)(8 + strlen(preset->name) * 18), 52, "*",
-                COL_WARN, COL_BG, 3);
-    /* L1 signal chain (approved mockup): blocks in audio order
-     * (preset order[] permutation), linked by arrows, teal =
-     * active, slate = bypassed, cyan outline = block owning the
-     * selected parameter. Two rows of four, wrap arrow at right. */
     static const struct { uint8_t bit; const char *label; } fx_ind[] = {
         { FLIP_FX_GATE, "GATE" }, { FLIP_FX_COMP, "COMP" },
-        { FLIP_FX_DRIVE, "DRV" }, { FLIP_FX_TONE, "TONE" },
+        { FLIP_FX_DRIVE, "DRIVE" }, { FLIP_FX_TONE, "TONE" },
         { FLIP_FX_EQ, "EQ" },     { FLIP_FX_CAB, "CAB" },
         { FLIP_FX_DELAY, "DLY" }, { FLIP_FX_REVERB, "REV" },
     };
     static const int8_t param_block[FLIP_PARAM_COUNT] = {
-        2, 3, 3, 3, 0, 1, 6, 6, 7, -1 /* DRIVE BASS MID TREBLE
-                                          GATE COMP DLY DLY REV MST */
+        2, 3, 3, 3, 0, 1, 6, 6, 7, -1
     };
-    /* Display order = slot order for GATE..CAB (MOD slot reserved,
-     * no DSP yet, not shown), then DELAY/REVERB tails bus. */
     uint8_t chain[8]; uint32_t cn = 0;
     for (uint32_t i = 0; i < 8 && cn < 6; i++) {
         uint8_t m = preset->fx.order[i];
@@ -890,38 +1198,118 @@ static void render_home(void)
         for (uint32_t k = 0; k < cn; k++) dup |= chain[k] == m;
         if (!dup) chain[cn++] = m;
     }
-    chain[6] = 6; chain[7] = 7; /* DLY, REV */
-    for (uint32_t i = 0; i < 8; i++) {
-        uint8_t mod = chain[i];
-        uint16_t x = (uint16_t)(8 + (i % 4) * 58);
-        uint16_t y = (uint16_t)(84 + (i / 4) * 22);
-        bool on = (preset->fx.enabled & fx_ind[mod].bit) != 0;
-        fb_rect(x, y, 48, 16, on ? COL_ACCENT : COL_PANEL);
-        if (param_block[selected_param] == (int8_t)mod) {
-            fb_rect(x, y, 48, 2, COL_CYAN);
-            fb_rect(x, (uint16_t)(y + 14), 48, 2, COL_CYAN);
-            fb_rect(x, y, 2, 16, COL_CYAN);
-            fb_rect((uint16_t)(x + 46), y, 2, 16, COL_CYAN);
+    chain[6] = 6; chain[7] = 7;
+    const char *models[8];
+    models[0] = "THR"; /* THRESH = 38px in a 41px block */ models[1] = "LEVEL";
+    models[2] = preset->fx.drive_model == 2 ? "HI GAIN" :
+        drive_model_name(preset->fx.drive_model);
+    models[3] = "B\xC2\xB7M\xC2\xB7T"; models[4] = "3-BAND";
+    models[5] = "FIR"; models[6] = "DIGITAL"; models[7] = "STEREO";
+    /* Geometry from the CSS at 240: pad 12, io-tag 20, gaps 2,
+     * arrows ~6, blocks 41 wide, rows 36 tall, arrow-down 6. */
+    for (int row = 0; row < 2; row++) {
+        int y = 56 + row * 42;
+        const char *io = row == 0 ? "IN" : "OUT";
+        int iw = ui_text_w(&FONT_PLEX500_9, io, 0);
+        ui_text(28 - iw, ui_cap_baseline(&FONT_PLEX500_9, y, 36),
+                &FONT_PLEX500_9, io, UI_COL_DIM, 0);
+        for (int col = 0; col < 4; col++) {
+            int i = row == 0 ? col : 7 - col; /* serpentine */
+            uint8_t mod = chain[i];
+            int x = 34 + col * 51;
+            bool on = (preset->fx.enabled & fx_ind[mod].bit) != 0;
+            bool sel = param_block[selected_param] == (int8_t)mod;
+            ui_rrect(x, y, 41, 36, 4, UI_COL_PANEL);
+            ui_rrect_outline(x, y, 41, 36, 4,
+                             sel ? UI_COL_CYAN : UI_COL_LINE);
+            if (sel) ui_rrect_outline(x + 1, y + 1, 39, 34, 3,
+                                      UI_COL_CYAN);
+            ui_rect(x + 1, y + 5, 2, 26, on ? UI_COL_TEAL : UI_COL_EDGE);
+            const char *label = fx_ind[mod].label;
+            /* One weight down from variant C (Pedro: too thick);
+             * gamma levels kept, so stems stay visible at 9/10px.
+             * Tracking 0: measured width == drawn width, centered. */
+            int lw = ui_text_w(&FONT_ARCH500_10, label, 0);
+            ui_text(x + (41 - lw) / 2, y + 16, &FONT_ARCH500_10, label,
+                    sel ? UI_COL_CYAN : on ? UI_COL_INK : UI_COL_DIM, 0);
+            int mw = ui_text_w(&FONT_ARCH500_9, models[mod], 0);
+            ui_text(x + 3 + (38 - mw) / 2, y + 27, &FONT_ARCH500_9, /* clear of teal edge */
+                    models[mod],
+                    sel ? UI_COL_INK : on ? UI_COL_DIM : UI_COL_DIM, 0);
+            if (col < 3) {
+                const char *arrow = row == 0 ? "\xE2\x80\xBA" : "\xE2\x80\xB9";
+                int aw = ui_text_w(&FONT_ARCH500_10, arrow, 0);
+                ui_text(x + 41 + (10 - aw) / 2,
+                        ui_cap_baseline(&FONT_ARCH500_10, y, 36),
+                        &FONT_ARCH500_10, arrow, UI_COL_DIM, 0);
+            }
         }
-        fb_puts((uint16_t)(x + 4), (uint16_t)(y + 4), fx_ind[mod].label,
-                on ? COL_BLACK : COL_MUTED,
-                on ? COL_ACCENT : COL_PANEL, 1);
-        if (i % 4 != 3)
-            fb_puts((uint16_t)(x + 49), (uint16_t)(y + 4), ">",
-                    COL_CYAN, COL_BG, 1);
-        else if (i == 3)
-            fb_puts((uint16_t)(x + 49), (uint16_t)(y + 4), "v",
-                    COL_CYAN, COL_BG, 1);
     }
+    /* Serpentine turn at the right end: down chevron centered on
+     * the last block column (187..228), in the 6px row gap. */
+    int dw = ui_text_w(&FONT_ARCH500_10, "\xE2\x86\x93", 0);
+    ui_text(207 - dw / 2, 98, &FONT_ARCH500_10, "\xE2\x86\x93",
+            UI_COL_DIM, 0);
+    /* Param-card between hairlines. */
+    static const char *param_block_name[FLIP_PARAM_COUNT] = {
+        "DRIVE", "TONE", "TONE", "TONE", "GATE",
+        "COMP", "DLY", "DLY", "REV", "MASTER"
+    };
+    static const char *param_short[FLIP_PARAM_COUNT] = {
+        "GAIN", "BASS", "MID", "TREBLE", "THRESH",
+        "LEVEL", "TIME", "MIX", "MIX", "LEVEL"
+    };
     int value = flip_app_param_value(selected_param);
     int bar_max = (selected_param == FLIP_PARAM_DELAY_MS) ? 900 : 100;
-    snprintf(buf, sizeof(buf), "%s %d",
-             flip_app_param_name(selected_param), value);
-    fb_puts(8, 132, buf, COL_CYAN, COL_BG, 2);
-    fb_bar(8, 152, 224, 12, (uint32_t)((value * 100) / bar_max),
-           COL_CYAN);
-    render_meters(174, 150);
-    render_footer("L/R PRESET HOME MENU ENC EDIT");
+    ui_rect(12, 140, FB_W - 24, 1, UI_COL_LINE);
+    ui_rect(12, 165, FB_W - 24, 1, UI_COL_LINE);
+    int bx = 12;
+    int pbase = ui_cap_baseline(&FONT_ARCH500_9, 141, 24);
+    ui_text(bx, pbase, &FONT_ARCH500_9,
+            param_block_name[selected_param], UI_COL_CYAN, 0);
+    bx += ui_text_w(&FONT_ARCH500_9, param_block_name[selected_param], 0);
+    snprintf(buf, sizeof(buf), " \xC2\xB7 %s", param_short[selected_param]);
+    ui_text(bx, pbase, &FONT_ARCH500_9, buf, UI_COL_DIM, 0);
+    snprintf(buf, sizeof(buf), "%d", value);
+    int vw = ui_text_w(&FONT_PLEX500_14, buf, 0);
+    ui_text(228 - vw, ui_cap_baseline(&FONT_PLEX500_14, 141, 24),
+            &FONT_PLEX500_14, buf, UI_COL_INK, 0);
+    /* Grid: label zone 12..84, bar 92..196, value right at 228. */
+    ui_bar(92, 151, 104, 4,
+           (uint32_t)((value * 100) / bar_max), UI_COL_CYAN);
+    render_meters(170);
+    /* Info-strip: BPM / scene / EXP / VOL (EXP has no pedal yet). */
+    ui_rect(12, 196, FB_W - 24, 1, UI_COL_LINE);
+    /* Columns: BPM 12, SCENE 78, EXP 150, VOL right at 228.
+     * One shared cap baseline; labels Archivo 500 9, values Plex
+     * 10. Beat dot bottom sits on the baseline. */
+    int base = ui_cap_baseline(&FONT_PLEX500_10, 200, 12);
+    ui_rrect(12, base - 5, 5, 5, 1, UI_COL_EDGE);
+    snprintf(buf, sizeof(buf), "%u", ui_stub.metro_bpm);
+    ui_text(21, base, &FONT_PLEX500_10, buf, UI_COL_INK, 0);
+    int bw = ui_text_w(&FONT_PLEX500_10, buf, 0);
+    ui_text(21 + bw + 4, base, &FONT_ARCH500_9, "BPM", UI_COL_DIM, 0);
+    snprintf(buf, sizeof(buf), "SCENE %c", 'A' + (ui_stub.scene & 3u));
+    ui_text(78, base, &FONT_PLEX500_10, buf, UI_COL_TEAL, 0);
+    ui_text(150, base, &FONT_ARCH500_9, "EXP", UI_COL_DIM, 0);
+    int ew = ui_text_w(&FONT_ARCH500_9, "EXP", 0);
+    ui_text(150 + ew + 4, base, &FONT_PLEX500_10, "\xE2\x80\x94",
+            UI_COL_DIM, 0);
+    if (ui_stub.tuner_mute) {
+        int mw2 = ui_text_w(&FONT_PLEX500_10, "MUTE", 0);
+        ui_text(228 - mw2, base, &FONT_PLEX500_10, "MUTE",
+                UI_COL_AMBER, 0);
+    } else {
+        snprintf(buf, sizeof(buf), "%d",
+                 flip_app_param_value(FLIP_PARAM_MASTER));
+        int mw2 = ui_text_w(&FONT_PLEX500_10, buf, 0);
+        ui_text(228 - mw2, base, &FONT_PLEX500_10, buf, UI_COL_INK, 0);
+        int lw2 = ui_text_w(&FONT_ARCH500_9, "VOL", 0);
+        ui_text(228 - mw2 - 4 - lw2, base, &FONT_ARCH500_9, "VOL",
+                UI_COL_DIM, 0);
+    }
+    render_footer("**L/R** preset \xC2\xB7 **enc** edit",
+                  "**push** param");
 }
 
 /* CHAIN: 6-row scrolling window over the 10 editable params,
@@ -960,9 +1348,7 @@ static void render_chain(void)
         fb_puts(28, (uint16_t)(y + 4), buf, sel ? COL_BLACK : COL_FG,
                 row_bg, 2);
     }
-    render_footer(selected_param == FLIP_PARAM_DRIVE
-                  ? "ENC SELECT PUSH EDIT PARA MODEL"
-                  : "ENC SELECT PUSH EDIT L+R SAVE");
+    render_footer("**enc** select", "**push** edit \xC2\xB7 **L+R** save");
 }
 
 /* PARAM: large value, bar, range/curve from param metadata,
@@ -1007,9 +1393,7 @@ static void render_param(void)
     snprintf(buf, sizeof(buf), "> %s %d", flip_app_param_name(next),
              flip_app_param_value(next));
     fb_puts(8, 182, buf, COL_SECONDARY, COL_BG, 1);
-    render_footer(selected_param == FLIP_PARAM_DRIVE
-                  ? "ENC EDIT PARA MODEL PUSH CHAIN"
-                  : "ENC EDIT L/R PARAM PUSH CHAIN");
+    render_footer("**enc** edit \xC2\xB7 **L/R** param", "**push** chain");
 }
 
 /* TUNER: real autocorrelation pitch (flip_tools), analysis in
@@ -1044,7 +1428,7 @@ static void render_tuner(void)
     fb_puts(196, 156, "+50", COL_FG, COL_BG, 1);
     fb_puts(8, 186, ui_stub.tuner_mute ? "MUTED" : "MUTE OFF",
             ui_stub.tuner_mute ? COL_DESTRUCTIVE : COL_FG, COL_BG, 1);
-    render_footer("PUSH MUTE HOME MENU");
+    render_footer("**push** mute","**HOME** menu");
 }
 
 /* METRONOME: real click audio (flip_tools, accent on beat 1);
@@ -1066,7 +1450,7 @@ static void render_metro(void)
         fb_puts((uint16_t)(x + 6), 156, buf,
                 on ? COL_BLACK : COL_FG, on ? COL_ACCENT : COL_MUTED, 1);
     }
-    render_footer("PUSH TAP ENC BPM HOME MENU");
+    render_footer("**push** tap \xC2\xB7 **enc** BPM","**HOME** menu");
 }
 
 /* LOOPER: real transport over the flip_tools looper. State is
@@ -1093,7 +1477,7 @@ static void render_looper(void)
     else
         snprintf(buf, sizeof(buf), "NO LOOP");
     fb_puts(8, 170, buf, COL_MUTED, COL_BG, 1);
-    render_footer("PUSH REC/PLAY L+R STOP");
+    render_footer("**push** rec/play","**L+R** stop");
 }
 
 /* SCENE shell: A/B/C/D selection + morph percent are stub
@@ -1115,7 +1499,7 @@ static void render_scene(void)
              ui_stub.morph_pct);
     fb_puts(8, 140, buf, COL_FG, COL_BG, 1);
     fb_bar(8, 160, 224, 14, ui_stub.morph_pct, COL_PRIMARY);
-    render_footer("L/R SCENE ENC MORPH HOME MENU");
+    render_footer("**L/R** scene \xC2\xB7 **enc** morph","**HOME** menu");
 }
 
 /* SETTINGS: OUTPUT profile + DITHER + MASTER are real preset
@@ -1149,9 +1533,8 @@ static void render_settings(void)
         fb_puts(150, (uint16_t)(y + 7), values[i],
                 sel ? COL_BLACK : COL_CYAN, row_bg, 2);
     }
-    render_footer(ui_stub.settings_edit
-                      ? "ENC EDIT PUSH DONE HOME MENU"
-                      : "ENC SCROLL PUSH EDIT HOME MENU");
+    render_footer(ui_stub.settings_edit ? "**enc** edit" : "**enc** scroll",
+                  "**push** edit \xC2\xB7 **HOME** menu");
 }
 
 /* STAGE: high-contrast HOME -- black bg, huge preset, master
@@ -1172,8 +1555,8 @@ static void render_stage(void)
     fb_bar(8, 162, 224, 16,
            (uint32_t)flip_app_param_value(FLIP_PARAM_MASTER),
            COL_ACCENT);
-    render_meters(190, 150);
-    render_footer("L/R PRESET HOME MENU ENC EDIT");
+    render_meters(190);
+    render_footer("**L/R** preset \xC2\xB7 **enc** edit","**HOME** menu");
 }
 
 void flip_app_render_ui(void)

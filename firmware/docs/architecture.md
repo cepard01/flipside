@@ -39,14 +39,15 @@ never leak into `app/` or `dsp/`.
   Host emulator text ~42 KiB; framebuffer 115,200 B static.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
-  pi32v2 cross-build can measure the real thing): text <= 50 KiB
-  (measured 49,198 B after tuner+metronome+looper DSP + L1 UI in
-  `dsp/flip_tools.c`; budget bumped 32 -> 36 -> 44 KiB across
-  the UI blocks, 44 -> 46 -> 48 -> 50 KiB for flip_tools/UI — the app flash area
+  pi32v2 cross-build can measure the real thing): text <= 96 KiB
+  (measured 85,482 B after faithful-UI stage 0+1: 2bpp Archivo/Plex
+  bitmap fonts + HOME, docs/ui-foundation.md; budget bumped
+  32 -> 36 -> 44 -> 46 -> 48 -> 50 KiB across the DSP/UI blocks,
+  50 -> 96 KiB for the font foundation — the app flash area
   is 659,456 B and the pi32v2 cross binary is 43,672 B against the
   397,312 B load-image gate before the preset bank, so portable
-  text at 36 KiB keeps >90% flash headroom), data <= 1,536 B
-  (measured 1,192 B), BSS <= 352 KiB (real SRAM budget:
+  text at 96 KiB keeps >75% flash headroom), data <= 2,560 B
+  (measured 2,124 B, font table pointers; rodata on chip), BSS <= 352 KiB (real SRAM budget:
   docs/memory-map.md) (measured 355,630 B host proxy = framebuffer
   + chain + bank state + 132,354 B looper mu-law buffer; real
   cross .pool ~343 KiB of 368 KiB, ~22 KiB headroom left — IR or
