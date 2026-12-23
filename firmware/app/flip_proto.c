@@ -77,6 +77,44 @@ bool flip_proto_feed(flip_proto_parser_t *p, uint8_t byte,
     }
     return false;
 }
+uint16_t flip_proto_pack7(const uint8_t *src, uint16_t len,
+                          uint8_t *dst, uint16_t cap)
+{
+    if (!src || !dst) return 0;
+    uint16_t pos = 0;
+    for (uint16_t i = 0; i < len; i += 7) {
+        uint16_t n = (uint16_t)(len - i);
+        if (n > 7) n = 7;
+        if (pos + 1 + n > cap) return 0;
+        uint8_t hdr = 0;
+        for (uint16_t j = 0; j < n; j++)
+            if (src[i + j] & 0x80u) hdr |= (uint8_t)(1u << j);
+        dst[pos++] = hdr;
+        for (uint16_t j = 0; j < n; j++)
+            dst[pos++] = (uint8_t)(src[i + j] & 0x7Fu);
+    }
+    return pos;
+}
+uint16_t flip_proto_unpack7(const uint8_t *src, uint16_t len,
+                            uint8_t *dst, uint16_t cap)
+{
+    if (!src || !dst) return 0;
+    uint16_t pos = 0, i = 0;
+    while (i < len) {
+        uint8_t hdr = src[i++];
+        if (hdr & 0x80u) return 0;
+        uint16_t n = (uint16_t)(len - i);
+        if (n > 7) n = 7;
+        if (pos + n > cap) return 0;
+        for (uint16_t j = 0; j < n; j++) {
+            uint8_t b = src[i + j];
+            if (b & 0x80u) return 0;
+            dst[pos++] = (uint8_t)(b | ((hdr & (1u << j)) ? 0x80u : 0u));
+        }
+        i = (uint16_t)(i + n);
+    }
+    return pos;
+}
 int flip_proto_encode(uint8_t cmd, const uint8_t *payload, uint16_t len,
                       uint8_t *out, uint32_t out_cap)
 {

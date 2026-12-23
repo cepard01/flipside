@@ -90,12 +90,24 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   POOL, linker ASSERTs on every region), but nothing has booted on
   hardware. SPL handover, LCD init and clock inheritance remain
   UNVERIFIED; flashing stays blocked below.
-- **USB device** (MIDI EP1, CDC EP2/3, UAC EP4): a full stack
-  exists in pendel-bsp `chip/usb.c` (MPL-2.0, poll-driven at 2 kHz,
-  composite descriptors). Integrating it is a deliberate
-  vendor-BSP reuse decision (attribution, PA-MOD marking, size),
-  not done here; no fake stub pretends USB works. Editor protocol
-  transport therefore remains unbound on chip.
+- **USB device**: original FLIPSIDE stack (`hal/flip_usb_jieli.c`)
+  over the JieLi/MUSB register window (PA-MOD register facts from
+  pendel-bsp MPL-2.0; no Pendel/Onyx/stock app code). USB-MIDI
+  only: audio-control + MIDI-streaming interfaces, bulk EP1
+  OUT/IN, VID/PID 1209:4653 (provisional pid.codes PID, NOT
+  registered yet), product "FLIPSIDE Pocket AMP". EP0 standard
+  requests (descriptors, address/config/interface, status,
+  endpoint halt), bus reset/suspend/resume, editor SysEx
+  (flip_proto 7-bit packed) + CC/PC into the app handlers,
+  replies out bulk IN. Poll-driven from the HAL main loop with a
+  bounded 25 ms service window while the host is active; a silent
+  SIE (no cable) is probed once a second with bounded waits.
+  Proven in the Pocket AMP emulator only
+  (`emulator/tools/flipside-usb-check.py`, usb-scenario flipside):
+  enumeration, identity, editor round-trips. UNVERIFIED on
+  hardware: VBUS sensing (none wired; presence = SIE answers),
+  pull-up drive, USB clock domain, real-host enumeration. No CDC
+  or USB-audio (UAC) endpoints yet.
 - **Clock reprogramming** (320 MHz m-bootloader case), power
   rails (VDC14/SYSVDD raise), Bluetooth/Wi-Fi: untouched.
 - **Flashing**: blocked — see `sfc-research-notes.md` (container

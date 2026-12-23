@@ -19,7 +19,20 @@ extern "C" {
 enum {
     FLIP_CMD_PING = 0x01, FLIP_CMD_GET_PARAM = 0x10, FLIP_CMD_SET_PARAM,
     FLIP_CMD_GET_PRESET = 0x20, FLIP_CMD_SET_PRESET, FLIP_CMD_SELECT_PRESET,
-    FLIP_CMD_BACKUP = 0x30, FLIP_CMD_RESTORE, FLIP_CMD_RESPONSE = 0x7E,
+    FLIP_CMD_BACKUP = 0x30, FLIP_CMD_RESTORE,
+    FLIP_CMD_IR_CHUNK = 0x40, FLIP_CMD_IR_COMMIT,
+    /* Global (non-preset) state. Payloads documented in
+     * flip_app.h: GET/SET_GLOBAL_EQ = [enabled, gain_x2 x5]. */
+    FLIP_CMD_GET_GLOBAL_EQ = 0x50, FLIP_CMD_SET_GLOBAL_EQ,
+    /* Setlist: GET = [count, pos, active, entries...];
+     * SET = [count, entries...]; STEP = [int8 dir]. */
+    FLIP_CMD_GET_SETLIST = 0x52, FLIP_CMD_SET_SETLIST,
+    FLIP_CMD_SETLIST_STEP,
+    /* Chocolate Plus footswitch/expression assignment:
+     * GET/SET payload = [action A..D, expr_cc, expr_pid u16 LE]
+     * (action enum + defaults in flip_app.h). */
+    FLIP_CMD_GET_FOOTSWITCH = 0x55, FLIP_CMD_SET_FOOTSWITCH,
+    FLIP_CMD_RESPONSE = 0x7E,
     FLIP_CMD_ERROR = 0x7F
 };
 typedef struct {
@@ -43,6 +56,16 @@ bool flip_proto_feed(flip_proto_parser_t *p, uint8_t byte,
 int flip_proto_encode(uint8_t cmd, const uint8_t *payload, uint16_t len,
                       uint8_t *out, uint32_t out_cap);
 uint16_t flip_proto_crc16(const uint8_t *data, uint32_t len);
+/* 7-bit packing for SysEx carriage (USB/BLE-MIDI): groups of 7 raw
+ * bytes -> 1 MSB header byte + 7 low bytes, so flip_proto frames
+ * (raw CRC/payload bytes) survive 7-bit MIDI data bytes. pack7
+ * returns packed length or 0 if dst too small; unpack7 is its
+ * inverse, 0 on malformed input (MSB set / truncated / overflow).
+ * unpack7 may run in place (dst == src): writes never pass reads. */
+uint16_t flip_proto_pack7(const uint8_t *src, uint16_t len,
+                          uint8_t *dst, uint16_t cap);
+uint16_t flip_proto_unpack7(const uint8_t *src, uint16_t len,
+                            uint8_t *dst, uint16_t cap);
 #ifdef __cplusplus
 }
 #endif

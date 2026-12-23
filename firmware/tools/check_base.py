@@ -50,7 +50,25 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 96 * 1024  # 50 -> 96 KiB 2026-12-23: faithful
+TEXT_BUDGET_BYTES = 168 * 1024  # 164 -> 168 KiB 2026-12-23:
+# KEYS FM synth (dsp/flip_keys.c: 16 voices, phase/sine tables,
+# BLE/USB note dispatch; measured 167,722 B, cross bin 150,620 B
+# vs the 397,312 B load gate). 152 -> 164 KiB earlier:
+# BLE-MIDI decoder + Chocolate Plus footswitch assignment +
+# editor backup/restore + CONNECT/SYSTEM screens (measured
+# 164,170 B; cross bin vs the 397,312 B load gate is the
+# authoritative flash check). 148 -> 152 KiB earlier:
+# setlist screen/navigation/persistence/editor (measured 152,930 B).
+# 144 -> 148 KiB earlier:
+# USB-MIDI dispatch/descriptors + global 5-band EQ DSP/screen/editor
+# (measured 148,180 B; cross bin ~137 KiB vs 397,312 B load gate).
+# 128 -> 144 KiB earlier: AMP/MOD
+# DSP + model tables/descriptions + schema v2 (measured 136,524 B).
+# 112 -> 128 KiB earlier: stage C
+# 56/28px subsets + ARCH20 (measured 121,722 B; legacy 5x7 removed).
+# 96 -> 112 KiB earlier: stage B
+# PARAM 48px subset + stage A lists (the documented second bump).
+# 50 -> 96 KiB earlier: faithful
 # UI stage 0+1 (2bpp Archivo/Plex bitmap fonts + HOME; measured
 # 85,482 B; unused font sizes are compiler-dropped until their
 # stage, full set ~+28 KiB more - one more documented bump then).
@@ -59,7 +77,13 @@ TEXT_BUDGET_BYTES = 96 * 1024  # 50 -> 96 KiB 2026-12-23: faithful
 # measured 49,198 B). 46 -> 48 KiB earlier: looper
 # DSP (dsp/flip_tools.c, measured portable text 47,637 B);
 # flash gate remains 397312 B, >88% headroom.
-DATA_BUDGET_BYTES = 3072  # 2560 -> 3072 2026-12-23: stage A lists
+DATA_BUDGET_BYTES = 4608  # 4096 -> 4608 2026-12-23:
+# CONNECT/SYSTEM row tables + footswitch action names (measured
+# 4,408 B host; rodata on chip). 3584 -> 4096 earlier: AMP/MOD tables
+# (measured 3,836 B host; rodata on chip). 3072 -> 3584 earlier:
+# dialog/rename/
+# long-press state + DLY/REV model tables (measured 3,356 B host).
+# 2560 -> 3072 earlier: stage A lists
 # (more font tables + block table pointers, measured 2,800 B host;
 # rodata on chip). 1536 -> 2560 earlier: font table pointers.
 # 320 -> 352 KiB 2026-12-23: looper mu-law buffer 132,354 B in POOL
@@ -67,7 +91,16 @@ DATA_BUDGET_BYTES = 3072  # 2560 -> 3072 2026-12-23: stage A lists
 # real cross .pool 214 KiB + 129 KiB loop = ~343 KiB of 368 KiB,
 # leaving ~22 KiB POOL headroom -- IR/morph state must trade
 # against that or shrink the loop, documented in architecture.md).
-BSS_BUDGET_BYTES = 352 * 1024
+BSS_BUDGET_BYTES = 358 * 1024  # 355 -> 358 KiB 2026-12-23:
+# BLE SysEx/editor scratch (~0.75 KiB) + restore staging record
+# 768 B + session + larger USB editor reply scratch for backup
+# chunks (measured portable BSS 364,888 B, POOL headroom ~19 KiB).
+# 354 -> 355 KiB earlier:
+# USB SysEx/editor scratch + global EQ biquads (2ch x 5, ~288 B in
+# chain/POOL; measured portable BSS 362,584 B, POOL headroom ~21 KiB).
+# 352 -> 354 KiB earlier: user IR
+# (cab_hist 48->128 taps/ch + ir_taps/stage ~1.2 KiB; measured
+# portable BSS 361,112 B; POOL headroom ~21 KiB remains)
 
 BANNED_EVERYWHERE = [
     "malloc", "calloc", "realloc", "free", "alloca",

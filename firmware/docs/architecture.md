@@ -39,20 +39,34 @@ never leak into `app/` or `dsp/`.
   Host emulator text ~42 KiB; framebuffer 115,200 B static.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
-  pi32v2 cross-build can measure the real thing): text <= 96 KiB
+  pi32v2 cross-build can measure the real thing): text <= 168 KiB
   (measured 85,482 B after faithful-UI stage 0+1: 2bpp Archivo/Plex
   bitmap fonts + HOME, docs/ui-foundation.md; budget bumped
   32 -> 36 -> 44 -> 46 -> 48 -> 50 KiB across the DSP/UI blocks,
   50 -> 96 KiB for the font foundation — the app flash area
   is 659,456 B and the pi32v2 cross binary is 43,672 B against the
   397,312 B load-image gate before the preset bank, so portable
-  text at 96 KiB keeps >75% flash headroom), data <= 3,072 B
-  (measured 2,800 B after stage A lists, font/block table
-  pointers; rodata on chip), BSS <= 352 KiB (real SRAM budget:
-  docs/memory-map.md) (measured 355,630 B host proxy = framebuffer
-  + chain + bank state + 132,354 B looper mu-law buffer; real
-  cross .pool ~343 KiB of 368 KiB, ~22 KiB headroom left — IR or
-  morph state must trade against that). Headroom is small on
+  text at 128 KiB keeps >65% flash headroom; bumped 96 -> 112 ->
+  128 KiB across stages A/B/C font subsets, measured 121,722 B;
+  128 -> 144 KiB for AMP/MOD DSP + model tables + schema v2,
+  measured 136,524 B; 144 -> 148 KiB for USB-MIDI
+  dispatch/descriptors + global 5-band EQ DSP/screen/editor,
+  measured 148,180 B; 148 -> 152 KiB for setlist
+  screen/navigation/persistence/editor, measured 152,930 B,
+  cross bin ~140 KiB vs the 397,312 B gate; 152 -> 164 KiB for
+  BLE-MIDI decoder + footswitch assignment + editor
+  backup/restore + CONNECT/SYSTEM screens, measured 164,170 B,
+  docs/connect-backup.md; 164 -> 168 KiB for KEYS FM synth,
+  measured 167,722 B, cross bin 150,620 B),
+  data <= 4,608 B
+  (measured 4,408 B after CONNECT/SYSTEM row tables; rodata on
+  chip), BSS <= 358 KiB (real SRAM budget:
+  docs/memory-map.md) (measured 364,888 B host proxy after BLE
+  scratch + restore staging + USB backup-chunk reply scratch
+  biquads = framebuffer
+  + chain + bank state + 132,354 B looper mu-law buffer + user
+  IR state ~1.2 KiB; real cross .pool ~344 KiB of 368 KiB,
+  ~21 KiB headroom left — morph state must trade against that). Headroom is small on
   purpose: exceeding a
   budget means documenting the new state here and bumping the
   budget in the same commit, never silent growth.

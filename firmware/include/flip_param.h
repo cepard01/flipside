@@ -29,6 +29,9 @@ enum {
     FLIP_PID_EQ_LOW, FLIP_PID_EQ_MID, FLIP_PID_EQ_HIGH, FLIP_PID_DELAY_MS,
     FLIP_PID_DELAY_FB, FLIP_PID_DELAY_MIX, FLIP_PID_REVERB_MIX,
     FLIP_PID_REVERB_DECAY, FLIP_PID_MASTER, FLIP_PID_OUTPUT_PROFILE,
+    FLIP_PID_DELAY_MODEL, FLIP_PID_REVERB_MODEL,
+    FLIP_PID_AMP_MODEL, FLIP_PID_MOD_MODEL, FLIP_PID_MOD_RATE,
+    FLIP_PID_MOD_DEPTH, FLIP_PID_MOD_MIX, FLIP_PID_CAB_MODEL,
     FLIP_PID_COUNT
 };
 
@@ -54,7 +57,7 @@ int flip_param_set(flip_fx_params_t *p, uint16_t id, int32_t value);
 int32_t flip_param_from_cc(const flip_param_meta_t *m, uint8_t cc);
 
 /* ---- Preset schema (versioned serialization) ---- */
-#define FLIP_PRESET_SCHEMA_VERSION 1
+#define FLIP_PRESET_SCHEMA_VERSION 3
 #define FLIP_PRESET_NAME_LEN 16
 #define FLIP_SCENE_COUNT 4
 
@@ -69,7 +72,11 @@ typedef struct {
     uint8_t scene_enabled[FLIP_SCENE_COUNT];
 } flip_preset_data_t;
 
-/* Serialized size is fixed for schema v1; buffer must be >= this. */
+/* Serialized size is fixed (768 B) for every schema version so
+ * bank geometry never changes. v3 is a compact fixed layout
+ * (all params incl. AMP/MOD/CAB); v2 (25 PIDs) and v1 records
+ * still load and migrate with CAB=2X12 defaults. Old firmware
+ * rejects newer versions by version number. */
 #define FLIP_PRESET_SERIAL_SIZE 768 /* 6 param sets x 104 B + header + CRC */
 /* Serialize with magic/version/CRC32. Returns bytes written or -1. */
 int flip_preset_serialize(const flip_preset_data_t *preset,

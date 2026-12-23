@@ -52,7 +52,7 @@ static void tap(uint32_t button)
 }
 static void go_home(void)
 {
-    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++)
+    for (int i = 0; i < 16 && flip_app_ui_mode() != UI_HOME; i++)
         tap(FLIP_BTN_HOME);
 }
 
@@ -112,17 +112,23 @@ int main(void)
           flip_app_param_value(FLIP_PARAM_DRIVE) == 45,
           "navigation back loads stored values");
 
-    /* Unsaved edits are discarded by navigation (explicit save). */
+    /* Unsaved protection: navigation opens the dialog; only an
+     * explicit Discard drops the edits. */
     flip_app_edit_param(+10); /* 45 -> 55, not saved */
     tap(FLIP_BTN_PARA);
+    CHECK(flip_app_ui_stub()->dialog == 1 && flip_preset_slot == 0,
+          "unsaved dialog blocks navigation");
+    step(0, +1); /* Discard */
+    tap(FLIP_BTN_PUSH);
     tap(FLIP_BTN_LEFT);
     CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 45 &&
           !flip_app_preset_dirty(),
-          "unsaved edit discarded on navigation");
+          "dialog discard drops unsaved edit");
 
     /* Edit several params, save via API, reboot: identical params. */
     flip_app_edit_param(+5);                    /* DRIVE 50 */
-    tap(FLIP_BTN_PUSH);                         /* CHAIN EDIT */
+    tap(FLIP_BTN_HOME);                         /* CHAIN */
+    tap(FLIP_BTN_PUSH);                         /* PARAM EDIT */
     tap(FLIP_BTN_RIGHT);                        /* BASS, stays EDIT */
     step(0, -15);                               /* BASS 55 -> 40 */
     tap(FLIP_BTN_PLUS);                         /* master +5 */

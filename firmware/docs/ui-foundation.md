@@ -31,7 +31,9 @@ visual OK before the next stage pushes.
   16px + scene tag / UNSAVED (other screens: title 14 + sub 8 +
   meta), hint pill inset 12, r4, `#171e24`, 9px, left/right groups
   with semibold keys, shown 2.6 s after input.
-  Honest states: no BT/USB stack yet → both icons OFF (grey, slashed);
+  Honest states: no BT stack yet → BT icon OFF (grey, slashed);
+  USB icon follows the real device state (teal only when a host
+  configured the MIDI endpoints);
   battery channel ch9 UNVERIFIED → empty shell + `--%`, never an
   invented percent. Alerts: REC / MUTE / CLIP from real state.
 
@@ -83,7 +85,8 @@ MODEL lists the real DRIVE models (CLEAN/CRUNCH/HIGH GAIN);
 every other block honestly lists its single model. SETTINGS
 grew to 13 rows: OUTPUT/DITHER/BRIGHTNESS(stub*)/MASTER plus
 real INPUT, EQ LOW/MID/HIGH, DELAY FB, REVERB DECAY, and honest
-non-editable BLUETOOTH OFF / USB OFF / BATTERY --% status rows.
+non-editable BLUETOOTH OFF / USB OFF-WAIT-MIDI (live state) /
+BATTERY --% status rows.
 Semantics (mockup, parity tests updated intentionally): CHAIN
 encoder moves the block row, L/R moves the parameter, PARA in
 CHAIN opens MODEL (L/R there toggles block on/off, PARA cycles
@@ -93,9 +96,31 @@ untouched); encoder scrolls, L/R pages, PUSH loads to HOME.
 SYSTEM/CONNECT/MIDI/IR/FOOTSWITCH screens do not exist yet —
 their honest states live in SETTINGS until those features land.
 
-## Next stages (each gated by Pedro's visual OK)
+## Stage B — PARAM (2026-12-23)
 
-3. PARAM/EXP/EQ (tabs, 48px value).
+Tabs of the block's editable parameters (cyan underline), big
+48px Plex value + unit (/100 or ms), UNSAVED amber, thin bar,
+range row (lo / name + curve / hi), related prev/next params in
+two columns, EXP shown unassigned (no pedal yet). Header sub is
+block · model. L/R moves parameter across blocks, tabs follow.
+EXP/EQ screens do not exist yet: EQ bands are real settings rows
+(stage A), EXP has no hardware to show.
+
+## Stage C — TUNER/METRO/LOOPER/SCENE/STAGE (2026-12-23)
+
+TUNER: 56px note + cyan octave, Hz, nearest string, cents scale
+with needle, IN TUNE/FLAT/SHARP + MUTE + A440 chips (NO SIGNAL
+honest). METRO: 56px BPM, tempo name, beat dots, TAP/4/4/CLICK
+chips. LOOPER: integer-trig progress ring (amber REC, teal
+play), state/time/speed center, chips. SCENE: 2x2 cards, ACTIVE
+tag, morph labeled PARKED with its stub percent bar (interpolates
+nothing). STAGE: P## 28px cyan, name 20px, NEXT preset, block
+dots, VOL/BPM/SCENE/EXP meta-strip, meters. VOL overlay restyled
+to the mockup panel. The legacy 5x7 font is gone: every screen
+now renders in the foundation system. Dialogs/rename/long-press
+(stage 5) remain.
+
+## Next stages (each gated by Pedro's visual OK)
 4. TUNER/METRO/LOOPER/SCENE/STAGE (56px note/BPM, looper ring,
    scene cards; morph labeled parked).
 5. Dialogs: rename, save/unsaved/overwrite, overlay, toast;
@@ -157,3 +182,73 @@ grossa". Audit found real bugs, all fixed locally, frames re-gated:
   THRESH abbreviates to THR (38px in a 41px block). Generator
   reverted to role weights so regeneration matches; visibility
   comes from the gamma levels, not +100 weight.
+
+## AMP/MOD blocks (2026-12-23, local)
+
+Chain now matches the approved mockup: GATE COMP DRIVE AMP /
+MOD CAB DLY REV. DRIVE is a pedal (BOOST/OD/DIST/FUZZ), AMP
+carries 6 models (CLEAN/CRUNCH/LEAD/BRIT/TWEED/RECTO: gain
+structure + tone-stack voicing, EQ inside AMP), MOD is real
+stereo DSP (CHORUS/PHASER/TREMOLO/FLANGER, rate/depth/mix in
+PARAM). Factory CLEAN ships chorus on; other voicings MOD off.
+Preset schema v2 (compact, same 768 B record); v1 records load
+with AMP=CLEAN and MOD off (v1 EQ-enable bit not reinterpreted
+as chorus). Frames: `flipside-amp-mod-frames.png` (workspace).
+
+## CAB models, reorder, editor/MIDI (2026-12-23, local)
+
+CAB joins MODEL with 2X12 (default, original voicing) / 1X12 /
+4X12 / IR CUSTOM; HOME/CHAIN show the model name. User IR
+(<=128 taps) loads via editor protocol chunks (RAM only, falls
+back to 2X12 when empty). Preset schema v3; v2/v1 migrate.
+CHAIN long-PUSH toggles reorder mode (MOVE tag, encoder swaps
+pre-tails blocks, DLY/REV tails fixed, short PUSH done).
+Editor handler (PING/GET/SET_PARAM/GET/SELECT_PRESET/IR) is
+transport-agnostic; no USB/BLE stack yet. MIDI CC 7/21/22/23
+and PC select are real at app layer; expression assignment
+(default master) shows in PARAM, HOME EXP % after first event.
+Goldens regen: CAB label, CHAIN footer, PARAM EXP name.
+
+## USB-MIDI editor transport (2026-12-23, local)
+
+Original chip USB device stack (MIDI-streaming, bulk EP1,
+1209:4653 provisional) enumerates in the Pocket AMP emulator as
+"FLIPSIDE Pocket AMP"; editor SysEx (flip_proto, 7-bit packed),
+CC and PC reach the app handlers and replies return over bulk
+IN (`emulator/tools/flipside-usb-check.py`). Status icon and the
+SETTINGS USB row show the live state (OFF/WAIT/MIDI); the host
+emulator has no cable model and honestly stays OFF. Hardware
+UNVERIFIED (VBUS/pull-up/clock domain, PID registration).
+
+## Global EQ screen (2026-12-23, local)
+
+GLOBAL EQ joins the HOME cycle after PRESETS (append-only, panel
+parity order untouched). Five band columns (80/250/800/2.5K/8K),
+0 dB centre line, +-6 dB gridlines, dB value per band, ON/OFF
+pill and a "POST-CHAIN · PRE-MASTER" placement line: this is
+output/room correction, not preset state. Encoder edits gain
+(0.5 dB steps, +-12 dB), L/R selects band, PUSH toggles, PARA
+resets flat. DSP sits after stereo reverb, before master/soft
+ceiling; flat or disabled bypasses bit-identically. Persisted
+as a global record in reserved bank slot 126 (own magic/CRC;
+preset schema v3 untouched, no migration); UI edits
+debounce-save after 2 s, editor GET/SET_GLOBAL_EQ (0x50/0x51)
+saves at once. No preset PIDs: PIDs are per-preset and
+appending them would shift the v3 compact record layout.
+
+## Setlist screen (2026-12-23, local)
+
+SETLIST joins the HOME cycle after GLOBAL EQ. Ordered list of
+up to 32 preset entries (default P01..P04), 6-row window like
+PRESETS, ACTIVE marks the live position, CURRENT the loaded
+preset when the list is not driving. Encoder scrolls, L/R
+reorders, PARA appends the current preset, long PUSH removes,
+PUSH plays the entry and lands on STAGE. While active,
+HOME/STAGE L/R and PARA step through the list (wrapping);
+STAGE NEXT and the HOME/STAGE meta show the setlist next entry
+and SET n/N. Manual preset loads (numeric nav, PRESETS, MIDI
+PC, editor SELECT) clear active; the unsaved-edit dialog
+guards setlist steps and Cancel keeps the position. Persisted
+in reserved bank slot 127 (own magic/CRC; preset schema
+untouched); active is runtime only, boot inactive. Editor
+GET/SET_SETLIST (0x52/0x53) and SETLIST_STEP (0x54).

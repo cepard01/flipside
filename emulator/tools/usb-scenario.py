@@ -19,6 +19,7 @@ names an env var pointing at a local file (unset/missing = SKIP, unless
     STOCK_FWSC=/path/Pocket_AMP.fwsc \
     ONYX_FWSC=/path/Onyx_1.19.fwsc \
     PENDEL_BIN=/path/pendel-app.bin \
+    FLIPSIDE_BIN=/path/flipside.bin \
     python3 tools/usb-scenario.py [--only stock]
 
 Each scenario runs twice and the captured descriptor lines must be
@@ -26,8 +27,9 @@ byte-identical across the runs (deterministic enumeration). The descriptor
 structure is checked, not pinned to one firmware's bytes: device descriptor
 18 bytes/type 1 with the report's VID:PID, configuration type 2 whose
 wTotalLength is the captured length, string descriptors type 3, a non-empty
-product string, and a Configured event. FLIPSIDE has no USB stack yet, so it
-is not a scenario here (its cable/charging flag is unit-tested in fm1-soc).
+product string, and a Configured event. FLIPSIDE enumerates as a USB-MIDI
+editor device (1209:4653, provisional PID); its editor data path is proven
+separately by tools/flipside-usb-check.py.
 """
 import argparse, os, re, subprocess, sys, tempfile
 
@@ -38,6 +40,7 @@ SCENARIOS = [
     ("stock", "STOCK_FWSC", "fwsc", 3000),
     ("onyx", "ONYX_FWSC", "fwsc", 3700),
     ("pendel", "PENDEL_BIN", "bin", 3100),
+    ("flipside", "FLIPSIDE_BIN", "bin", 7000),
 ]
 
 DESC_RE = re.compile(r"^usb (.+) descriptor \((\d+) bytes\): ([0-9a-f]+)$", re.M)
@@ -59,6 +62,10 @@ EXPECT = {
              "audio_in_packets": 100, "audio_out_ack": 100,
              "audio_peak_min": 1},
     "pendel": {"midi_out_packets": 2},
+    # FLIPSIDE: probe notes are ACKed/read (no reply to notes is
+    # expected, so midi_in is not floored here; the editor reply
+    # path is flipside-usb-check.py's job).
+    "flipside": {"midi_out_packets": 1},
 }
 HEAD_RE = re.compile(
     r'^usb: cable=true configured=(true|false) address=(\d+) vid=([0-9a-f]{4}) '
@@ -99,6 +106,9 @@ def check(name, rc, log):
         errs.append("address 0 (SET_ADDRESS never landed)")
     if not product:
         errs.append("empty product string")
+    if name == "flipside" and (vid, pid, product) != \
+            ("1209", "4653", "FLIPSIDE Pocket AMP"):
+        errs.append(f"flipside identity {vid}:{pid} {product!r}")
     if "Configured {" not in log:
         errs.append("no Configured event")
     if "Failed(" in log:

@@ -208,6 +208,28 @@ void flip_hal_wdt_stop(void);
 uint32_t flip_hal_clock_check(void);
 
 /* ========================================================================
+ *  USB device (MIDI/editor, chip stack in hal/flip_usb_jieli.c)
+ * ======================================================================== */
+
+/* Honest link state for the status icon / settings row: OFF = no
+ * answering SIE/host (host emulator always OFF: it has no cable
+ * model; the chip binary in the Pocket AMP emulator is where
+ * enumeration is proven), ATTACHED = pull-up asserted / SIE
+ * answering but not configured, CONFIGURED = host set a
+ * configuration and the MIDI endpoints are live. */
+typedef enum {
+    FLIP_USB_OFF = 0, FLIP_USB_ATTACHED, FLIP_USB_CONFIGURED
+} flip_usb_state_t;
+flip_usb_state_t flip_hal_usb_state(void);
+/* Service the device stack once (main-loop context, never ISR):
+ * enumeration, bulk MIDI dispatch into the app handlers, reply
+ * queueing. Cheap and bounded when OFF (one probe per second on
+ * chip). HAL run loops call this; the chip loop additionally
+ * services a short window while flip_hal_usb_needs_service(). */
+void flip_hal_usb_poll(void);
+bool flip_hal_usb_needs_service(void);
+
+/* ========================================================================
  *  Log / console (CDC-ACM or stdout on emulator)
  * ======================================================================== */
 

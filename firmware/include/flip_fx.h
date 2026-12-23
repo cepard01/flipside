@@ -7,8 +7,9 @@
  *
  * Signal chain (per channel unless noted):
  *   input gain -> DC blocker -> noise gate -> compressor -> preamp/drive
- *   -> Bass/Mid/Treble tone stack -> 3-band parametric EQ -> cab simulation
- *   -> stereo delay (tap tempo) -> stereo reverb -> master volume
+ *   -> amp model (tone stack + 3-band EQ) -> modulation -> cab simulation
+ *   -> stereo delay (tap tempo) -> stereo reverb -> global 5-band EQ
+ *   -> master volume
  *   -> soft ceiling/limiter -> DC blocker -> optional TPDF dither
  *
  * Host samples are int16 Q15; internally everything is Q21 fixed point with
@@ -27,20 +28,62 @@
 extern "C" {
 #endif
 
-/* Drive models */
+/* Drive pedal models (mockup DRIVE block). Legacy names are
+ * aliases for the first three voicings. */
 enum {
-    FLIP_DRIVE_CLEAN = 0,
-    FLIP_DRIVE_CRUNCH = 1,
-    FLIP_DRIVE_HIGH_GAIN = 2,
-    FLIP_DRIVE_MODEL_COUNT = 3
+    FLIP_DRIVE_BOOST = 0,
+    FLIP_DRIVE_OD = 1,
+    FLIP_DRIVE_DIST = 2,
+    FLIP_DRIVE_FUZZ = 3,
+    FLIP_DRIVE_MODEL_COUNT = 4,
+    FLIP_DRIVE_CLEAN = FLIP_DRIVE_BOOST,
+    FLIP_DRIVE_CRUNCH = FLIP_DRIVE_OD,
+    FLIP_DRIVE_HIGH_GAIN = FLIP_DRIVE_DIST
+};
+/* Amp models (mockup AMP block): gain structure + tone-stack
+ * voicing. Original voicings, generic names only. */
+enum {
+    FLIP_AMP_CLEAN = 0, FLIP_AMP_CRUNCH = 1, FLIP_AMP_LEAD = 2,
+    FLIP_AMP_BRIT = 3, FLIP_AMP_TWEED = 4, FLIP_AMP_RECTO = 5,
+    FLIP_AMP_MODEL_COUNT = 6
+};
+/* Modulation models (mockup MOD block). */
+enum {
+    FLIP_MOD_CHORUS = 0, FLIP_MOD_PHASER = 1,
+    FLIP_MOD_TREMOLO = 2, FLIP_MOD_FLANGER = 3,
+    FLIP_MOD_MODEL_COUNT = 4
+};
+/* Delay models: DIGITAL ping-pong taps, ANALOG dark feedback,
+ * TAPE saturated feedback, PING-PONG full L/R alternation. */
+enum {
+    FLIP_DELAY_DIGITAL = 0, FLIP_DELAY_ANALOG = 1,
+    FLIP_DELAY_TAPE = 2, FLIP_DELAY_PINGPONG = 3,
+    FLIP_DELAY_MODEL_COUNT = 4
+};
+/* Cab models: original FIR voicings + user short IR (<=128 taps,
+ * loaded via flip_fx_load_ir / editor protocol; RAM only until a
+ * flash IR region exists -- selecting IR with none loaded falls
+ * back to 2X12, never silence). Default 2X12 = original voicing. */
+enum {
+    FLIP_CAB_2X12 = 0, FLIP_CAB_1X12 = 1, FLIP_CAB_4X12 = 2,
+    FLIP_CAB_IR = 3, FLIP_CAB_MODEL_COUNT = 4
+};
+#define FLIP_IR_MAX_TAPS 128
+/* Reverb models: HALL long, ROOM short, PLATE bright, SPRING boingy. */
+enum {
+    FLIP_REVERB_HALL = 0, FLIP_REVERB_ROOM = 1,
+    FLIP_REVERB_PLATE = 2, FLIP_REVERB_SPRING = 3,
+    FLIP_REVERB_MODEL_COUNT = 4
 };
 
 /* Effect enable bits (flip_fx_params_t.enabled) */
 #define FLIP_FX_GATE    (1u << 0)
 #define FLIP_FX_COMP    (1u << 1)
 #define FLIP_FX_DRIVE   (1u << 2)
-#define FLIP_FX_TONE    (1u << 3)
-#define FLIP_FX_EQ      (1u << 4)
+#define FLIP_FX_AMP     (1u << 3)
+#define FLIP_FX_MOD     (1u << 4)
+#define FLIP_FX_TONE    FLIP_FX_AMP /* legacy alias */
+#define FLIP_FX_EQ      FLIP_FX_MOD /* legacy alias: EQ lives in AMP */
 #define FLIP_FX_CAB     (1u << 5)
 #define FLIP_FX_DELAY   (1u << 6)
 #define FLIP_FX_REVERB  (1u << 7)
@@ -68,11 +111,34 @@ typedef struct {
     uint8_t  master;         /* master volume 0..100 */
     bool     dither;         /* TPDF dither on Q21 -> Q15 output */
     uint8_t  output_profile; /* 0 headphones, 1 amp/cab, 2 mixer/PA */
+    uint8_t  delay_model;    /* FLIP_DELAY_* */
+    uint8_t  reverb_model;   /* FLIP_REVERB_* */
+    uint8_t  amp_model;      /* FLIP_AMP_* */
+    uint8_t  mod_model;      /* FLIP_MOD_* */
+    uint8_t  mod_rate;       /* 0..100 -> ~0.05..8 Hz */
+    uint8_t  mod_depth;      /* 0..100 */
+    uint8_t  mod_mix;        /* 0..100 */
+    uint8_t  cab_model;      /* FLIP_CAB_* */
     /* Slot graph order: permutation of module IDs 0..7
-     * (GATE,COMP,DRIVE,TONE,EQ,CAB,MOD,DELAY/REVERB tails bus).
+     * (GATE,COMP,DRIVE,AMP,MOD,CAB,DELAY/REVERB tails bus).
      * Invalid permutation -> default order in set_params. */
     uint8_t  order[8];
 } flip_fx_params_t;
+
+/* Global 5-band output EQ: room/output correction, NOT preset
+ * state. It sits post-chain (after stereo reverb) and pre-master,
+ * so it survives preset changes and the master knob/ceiling still
+ * bound the result. Bands: 80 Hz low shelf, 250/800/2500 Hz
+ * peaking, 8 kHz high shelf. Gains are half-dB steps, -24..+24
+ * (+/-12 dB). Flat or disabled bypasses the biquads entirely
+ * (bit-identical output, zero realtime cost). */
+#define FLIP_GEQ_BANDS 5
+#define FLIP_GEQ_GAIN_X2_MAX 24
+typedef struct {
+    bool enabled;
+    int8_t gain_x2[FLIP_GEQ_BANDS]; /* half-dB, -24..+24 */
+} flip_global_eq_t;
+extern const uint16_t flip_geq_freq_hz[FLIP_GEQ_BANDS];
 
 /* Opaque-ish chain state; allocate statically (delay/reverb buffers inside).
  * Size is a few tens of KiB, intended for the chip POOL / emulator BSS. */
@@ -82,6 +148,9 @@ typedef struct {
 typedef struct flip_fx_chain flip_fx_chain_t;
 struct flip_fx_chain {
     flip_fx_params_t params;
+    flip_global_eq_t geq;                 /* global, not per-preset */
+    flip_biquad_t geq_biquad[2][FLIP_GEQ_BANDS];
+    bool geq_active;                      /* enabled && any gain != 0 */
 
     /* Per-channel filter/dynamics state (Q21 wide). */
     struct {
@@ -93,11 +162,13 @@ struct flip_fx_chain {
         flip_biquad_t eq[3];           /* low shelf, mid peak, high shelf */
         flip_biquad_t cab_hp;          /* cab high-pass */
         flip_biquad_t cab_pres;        /* cab presence peak */
-        int32_t cab_hist[48];          /* cab FIR history ring */
+        int32_t cab_hist[FLIP_IR_MAX_TAPS]; /* cab/IR history ring */
         uint32_t cab_pos;
     } ch[2];
 
     int32_t cab_taps[48];              /* cab FIR coefficients (Q21) */
+    int16_t ir_taps[FLIP_IR_MAX_TAPS]; /* user IR, Q15, RAM only */
+    uint16_t ir_len;                   /* 0 = none loaded */
 
     /* Mono delay line (int16 storage) with stereo ping-pong taps. */
     int16_t delay_buf[FLIP_FX_DELAY_SAMPLES];
@@ -122,6 +193,17 @@ struct flip_fx_chain {
     int32_t coef_rev_mix, coef_gate_thr, coef_comp_thr, coef_comp_makeup;
     int32_t coef_drive_gain, coef_drive_bias, coef_drive_lp, coef_drive_level;
     int32_t coef_rev_fb;
+    int32_t coef_rev_damp;   /* comb low-pass amount by model */
+    /* Modulation: stereo modulated delay (chorus/flanger),
+     * 4-stage allpass (phaser), LFO gain (tremolo). 1024-sample
+     * ring = 23 ms, enough for chorus centre + depth. */
+    int16_t mod_buf[2][1024];
+    uint32_t mod_pos;
+    uint32_t mod_phase;      /* LFO phase accumulator (turns) */
+    uint32_t coef_mod_inc;   /* phase increment per sample */
+    int32_t coef_mod_depth, coef_mod_mix;
+    int32_t mod_ap_x[2][4], mod_ap_y[2][4];
+    int32_t delay_lp;        /* analog/tape feedback filter state */
     uint32_t rng;                      /* dither LCG state */
     int32_t peak_in;                   /* Q21 peak meters, decayed by app */
     int32_t peak_out;
@@ -134,8 +216,22 @@ void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params);
  * tails running so live edits do not click or cut ambience). */
 void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params);
 
+/* Global EQ: set (clamps gains, redesigns biquads preserving
+ * state) / read. flip_fx_set_params never touches it, so preset
+ * loads keep the output correction. */
+void flip_fx_set_global_eq(flip_fx_chain_t *fx,
+                           const flip_global_eq_t *eq);
+const flip_global_eq_t *flip_fx_global_eq(const flip_fx_chain_t *fx);
+
 /* Clear delay/reverb/filter state (e.g. on preset change if desired). */
 void flip_fx_reset_tails(flip_fx_chain_t *fx);
+
+/* Load a user cab IR (int16 Q15 taps, 1..FLIP_IR_MAX_TAPS).
+ * Validates (non-NULL, non-silent), gain-stages so sum|taps| <= 2.0,
+ * clears cab history. Returns 0 ok, -1 rejected (old IR kept).
+ * RAM only: not persisted in presets (schema stores cab_model). */
+int flip_fx_load_ir(flip_fx_chain_t *fx, const int16_t *taps, uint32_t len);
+uint16_t flip_fx_ir_len(const flip_fx_chain_t *fx);
 
 /* Tap tempo: call on each tap with a monotonic millisecond clock.
  * Returns the resulting delay time in ms (unchanged on first tap). */

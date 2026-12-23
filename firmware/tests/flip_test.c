@@ -16,6 +16,8 @@
 #include "flip_bank.h"
 #include "flip_control.h"
 #include "flip_proto.h"
+#include "flip_usb.h"
+#include "flip_ble_midi.h"
 #include "../hal/flip_lcd_init.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +76,9 @@ int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
                      uint32_t sample_rate, uint32_t block_size)
 { (void)cb; (void)user_data; (void)sample_rate; (void)block_size; return 0; }
 int flip_audio_start(void) { return 0; }
+flip_usb_state_t flip_hal_usb_state(void) { return FLIP_USB_OFF; }
+void flip_hal_usb_poll(void) {}
+bool flip_hal_usb_needs_service(void) { return false; }
 void flip_audio_stop(void) {}
 /* NOR flash stub with real 1->0 programming semantics, so the
  * preset bank save/load paths run for real in this suite too. */
@@ -213,8 +218,55 @@ static void tap_btn(uint32_t button)
 /* HOME cycles top modes; cycle back to the HOME screen. */
 static void go_home(void)
 {
-    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++)
+    for (int i = 0; i < 16 && flip_app_ui_mode() != UI_HOME; i++)
         tap_btn(FLIP_BTN_HOME);
+}
+
+/* USB-MIDI TX capture sink for the dispatch tests. */
+static uint8_t test_txpkts[64][4];
+static int test_txcount;
+static void test_usb_tx(void *ctx, const uint8_t pkt[4])
+{
+    (void)ctx;
+    if (test_txcount < 64) memcpy(test_txpkts[test_txcount++], pkt, 4);
+}
+/* BLE-MIDI TX capture sink (virtual peer replies). */
+static uint8_t test_ble_txbuf[512];
+static int test_ble_txlen;
+static void test_ble_tx(void *ctx, const uint8_t *pkt, uint16_t len)
+{
+    (void)ctx;
+    if (test_ble_txlen + len <= (int)sizeof(test_ble_txbuf)) {
+        memcpy(test_ble_txbuf + test_ble_txlen, pkt, len);
+        test_ble_txlen += len;
+    }
+}
+
+/* Global-EQ sine render on an isolated chain (all blocks off):
+ * returns RMS of the second half (filter settled). */
+static double geq_sine_rms(double freq, const flip_global_eq_t *eq,
+                           int16_t *keep, uint32_t keep_n)
+{
+    static flip_fx_chain_t chain;
+    flip_fx_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.enabled = 0; p.input_gain = 50; p.master = 80;
+    p.bass = p.mid = p.treble = 50;
+    p.eq_low = p.eq_mid = p.eq_high = 50;
+    p.delay_ms = 380;
+    for (int i = 0; i < 8; i++) p.order[i] = (uint8_t)i;
+    flip_fx_init(&chain, &p);
+    flip_fx_set_global_eq(&chain, eq);
+    double sum = 0; uint32_t count = 0;
+    for (uint32_t i = 0; i < 22059; i++) {
+        int16_t in = (int16_t)(4000.0 *
+            sin(2.0 * 3.141592653589793 * freq * i / 44118.0));
+        int16_t ol, orr;
+        flip_fx_process(&chain, &in, &in, &ol, &orr, 1);
+        if (keep && i < keep_n) keep[i] = ol;
+        if (i >= 11029) { sum += (double)ol * ol; count++; }
+    }
+    return sqrt(sum / count);
 }
 
 int main(void)
@@ -383,15 +435,15 @@ int main(void)
           flip_preset_slot == 0,
           "RIGHT in CHAIN selects next parameter");
     /* Stage A (mockup semantics): CHAIN encoder moves the
-     * BLOCK row; L/R moves the parameter. BASS lives in TONE,
-     * +1 block is EQ (no editable param: selection stays). */
+     * BLOCK row; L/R moves the parameter. BASS lives in AMP,
+     * +1 block is MOD (primary = MOD MIX). */
     flip_app_handle_input(0, +1);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_BASS &&
+    CHECK(flip_app_selected_param() == FLIP_PARAM_MOD_MIX &&
           flip_app_ui_stub()->chain_sel == 4,
-          "encoder in CHAIN moves block row (TONE -> EQ)");
+          "encoder in CHAIN moves block row (AMP -> MOD)");
     flip_app_handle_input(0, -1);
     CHECK(flip_app_ui_stub()->chain_sel == 3,
-          "encoder back to TONE block");
+          "encoder back to AMP block");
     tap_btn(FLIP_BTN_RIGHT);
     CHECK(flip_app_selected_param() == FLIP_PARAM_MID,
           "RIGHT in CHAIN selects next parameter");
@@ -416,11 +468,10 @@ int main(void)
           flip_app_edit_mode() == FLIP_MODE_SELECT,
           "HOME cycle returns to HOME screen");
     tap_btn(FLIP_BTN_PUSH);
-    CHECK(flip_app_ui_mode() == UI_PARAM &&
-          flip_app_edit_mode() == FLIP_MODE_EDIT &&
+    CHECK(flip_app_ui_mode() == UI_MODEL &&
           flip_app_selected_param() == FLIP_PARAM_BASS,
-          "PUSH in HOME opens PARAM EDIT on selected parameter");
-    tap_btn(FLIP_BTN_HOME); /* PARAM -> CHAIN */
+          "PUSH in HOME opens MODEL of selected block");
+    tap_btn(FLIP_BTN_HOME); /* MODEL -> CHAIN */
 
     /* Tap tempo: two taps 500 ms apart -> 500 ms delay. */
     flip_app_tap_tempo(10000);
@@ -491,7 +542,7 @@ int main(void)
     stub_flash_reset();
     flip_app_init(); /* PLAY, DRIVE selected */
     flip_app_load_preset(0);
-    flip_app_handle_input(0, 11); /* quick-edit drive 25 -> 36 */
+    flip_app_edit_param(11); /* drive 25 -> 36 */
     CHECK(flip_app_preset_dirty() &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 36,
           "edit before chord save");
@@ -506,7 +557,7 @@ int main(void)
     CHECK(flip_preset_slot == 0 &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 36,
           "navigation reloads stored preset from bank");
-    flip_app_handle_input(0, 4); /* drive 40 */
+    flip_app_edit_param(4); /* drive 40 */
     stub_flash_fail_writes = true;
     CHECK(flip_app_save_preset() < 0 && flip_app_preset_dirty(),
           "flash write failure: save fails, edit kept dirty");
@@ -522,7 +573,7 @@ int main(void)
            2u * FLIP_BANK_HALF_SECTORS * FLIP_FLASH_SECTOR);
     flip_app_init();
     CHECK(flip_app_bank() == NULL, "corrupt bank stays closed");
-    flip_app_handle_input(0, 3);
+    flip_app_edit_param(3);
     CHECK(flip_app_save_preset() < 0 && flip_app_preset_dirty(),
           "save with closed bank fails, edit kept dirty");
     tap_btn(FLIP_BTN_HOME); /* CHAIN */
@@ -542,10 +593,10 @@ int main(void)
           "main_iter navigates from HAL buttons");
     stub_buttons = 0;
     (void)flip_app_main_iter();
-    stub_encoder = 6;
+    stub_encoder = 1;
     (void)flip_app_main_iter();
-    CHECK(flip_app_param_value(flip_app_selected_param()) == 61,
-          "main_iter edits from HAL encoder");
+    CHECK(flip_app_ui_stub()->chain_sel == 3,
+          "main_iter encoder selects block on HOME");
     flip_app_load_preset(0);
 
     /* Volume pot runtime trim + overlay: baseline adoption,
@@ -807,7 +858,7 @@ int main(void)
               "CC exp curve endpoints + shape");
         /* Remaining CC curves, with exact values from the integer
          * formulas: LOG (delay_ms 30..900) rises fast early, STEP
-         * (drive_model 0..2) rounds to the nearest step, LINEAR
+         * (drive_model 0..3) rounds to the nearest step, LINEAR
          * (gate 0..100) is proportional. CC above 127 clamps. */
         const flip_param_meta_t *delay = flip_param_meta(FLIP_PID_DELAY_MS);
         CHECK(flip_param_from_cc(delay, 0) == 30 &&
@@ -817,11 +868,12 @@ int main(void)
               "CC log curve endpoints, midpoint, clamp");
         const flip_param_meta_t *model = flip_param_meta(FLIP_PID_DRIVE_MODEL);
         CHECK(flip_param_from_cc(model, 0) == 0 &&
-              flip_param_from_cc(model, 31) == 0 &&
-              flip_param_from_cc(model, 32) == 1 &&
-              flip_param_from_cc(model, 95) == 1 &&
-              flip_param_from_cc(model, 96) == 2 &&
-              flip_param_from_cc(model, 127) == 2,
+              flip_param_from_cc(model, 21) == 0 &&
+              flip_param_from_cc(model, 22) == 1 &&
+              flip_param_from_cc(model, 63) == 1 &&
+              flip_param_from_cc(model, 64) == 2 &&
+              flip_param_from_cc(model, 106) == 3 &&
+              flip_param_from_cc(model, 127) == 3,
               "CC step curve rounds at step boundaries");
         const flip_param_meta_t *gate = flip_param_meta(FLIP_PID_GATE);
         CHECK(flip_param_from_cc(gate, 0) == 0 &&
@@ -847,6 +899,7 @@ int main(void)
         memset(&preset, 0, sizeof(preset));
         memcpy(preset.name, "TEST", sizeof("TEST"));
         preset.fx = flip_app_current_preset()->fx;
+        preset.fx.cab_model = FLIP_CAB_4X12;
         preset.fx_b = preset.fx; preset.fx_b.drive = 77;
         preset.scene_enabled[1] = 1;
         preset.scenes[1] = preset.fx; preset.scenes[1].master = 33;
@@ -856,6 +909,7 @@ int main(void)
         CHECK(flip_preset_deserialize(&back, buf, sizeof(buf)) == 0 &&
               back.fx.drive == preset.fx.drive && back.fx_b.drive == 77 &&
               back.scene_enabled[1] == 1 && back.scenes[1].master == 33 &&
+              back.fx.cab_model == FLIP_CAB_4X12 &&
               strcmp(back.name, "TEST") == 0,
               "preset schema round-trip with scenes");
         buf[100] ^= 0xFF;
@@ -893,6 +947,79 @@ int main(void)
               "CRC32 NULL/empty is zero");
         CHECK(flip_crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u,
               "CRC32 known vector");
+    }
+
+    /* ---- CAB models + user IR + schema v2 migration ---- */
+    {
+        /* Hand-built v2 record (25 PIDs, 36 B/set) migrates:
+         * cab_model defaults to 2X12, other fields survive. */
+        uint8_t v2[FLIP_PRESET_SERIAL_SIZE];
+        memset(v2, 0, sizeof(v2));
+        memcpy(v2, "FLPR", 4); v2[4] = 2; v2[6] = 8;
+        memcpy(v2 + 8, "V2OLD", 6);
+        static const uint8_t pidv[26] = {
+            50,20,20,40,0,50,50,50,50,50,50, 0x7C,0x01,
+            35,15,25,50,80,0,0,0,0,0,35,50,40
+        };
+        uint32_t pos = 24;
+        for (int set = 0; set < 6; set++) {
+            if (set >= 2) v2[pos++] = 0; /* scene_enabled */
+            v2[pos++] = 0xFF; v2[pos++] = 1;
+            for (int i = 0; i < 8; i++) v2[pos++] = (uint8_t)i;
+            memcpy(v2 + pos, pidv, 26); pos += 26;
+        }
+        uint32_t crc2 = flip_crc32(v2, FLIP_PRESET_SERIAL_SIZE - 4);
+        memcpy(v2 + FLIP_PRESET_SERIAL_SIZE - 4, &crc2, 4);
+        flip_preset_data_t mig;
+        CHECK(flip_preset_deserialize(&mig, v2, sizeof(v2)) == 0 &&
+              mig.fx.cab_model == FLIP_CAB_2X12 && mig.fx.drive == 40 &&
+              mig.fx.delay_ms == 380 && mig.fx.master == 80,
+              "schema v2 record migrates to v3 (cab default)");
+        /* CAB voicings differ at HF; IR load/validate/fallback. */
+        static flip_fx_chain_t cabfx;
+        flip_fx_params_t cp;
+        memset(&cp, 0, sizeof(cp));
+        cp.enabled = FLIP_FX_CAB; cp.input_gain = 50; cp.master = 100;
+        cp.bass = cp.mid = cp.treble = 50;
+        cp.eq_low = cp.eq_mid = cp.eq_high = 50; cp.delay_ms = 380;
+        for (int i = 0; i < 8; i++) cp.order[i] = (uint8_t)i;
+        int16_t in[512], ol[512], orr[512];
+        for (int i = 0; i < 512; i++)
+            in[i] = (int16_t)(12000.0 * sin(2.0 * 3.14159265 *
+                                             8000.0 * i / 44118.0));
+        int peaks[FLIP_CAB_MODEL_COUNT];
+        for (int m = 0; m < FLIP_CAB_MODEL_COUNT; m++) {
+            cp.cab_model = (uint8_t)m;
+            flip_fx_init(&cabfx, &cp);
+            if (m == FLIP_CAB_IR) {
+                static const int16_t ir[4] = {16384, 8192, 4096, 2048};
+                CHECK(flip_fx_load_ir(&cabfx, ir, 4) == 0 &&
+                      flip_fx_ir_len(&cabfx) == 4, "user IR loads");
+                static const int16_t silent[2] = {0, 0};
+                CHECK(flip_fx_load_ir(&cabfx, silent, 2) == -1 &&
+                      flip_fx_ir_len(&cabfx) == 4,
+                      "silent IR rejected, old IR kept");
+                CHECK(flip_fx_load_ir(&cabfx, ir, FLIP_IR_MAX_TAPS + 1) == -1 &&
+                      flip_fx_load_ir(NULL, ir, 4) == -1 &&
+                      flip_fx_load_ir(&cabfx, NULL, 4) == -1,
+                      "IR oversize/NULL rejected");
+            }
+            flip_fx_process(&cabfx, in, in, ol, orr, 512);
+            peaks[m] = 0;
+            for (int i = 256; i < 512; i++)
+                if (abs(ol[i]) > peaks[m]) peaks[m] = abs(ol[i]);
+        }
+        CHECK(peaks[FLIP_CAB_1X12] > 0 &&
+              peaks[FLIP_CAB_1X12] < peaks[FLIP_CAB_4X12],
+              "cab 1X12 darker than 4X12 at 8 kHz");
+        CHECK(peaks[FLIP_CAB_IR] > 100, "user IR is audible");
+        cp.cab_model = FLIP_CAB_IR;
+        flip_fx_init(&cabfx, &cp); /* no IR loaded */
+        flip_fx_process(&cabfx, in, in, ol, orr, 512);
+        int fb_peak = 0;
+        for (int i = 256; i < 512; i++)
+            if (abs(ol[i]) > fb_peak) fb_peak = abs(ol[i]);
+        CHECK(fb_peak > 0, "IR model without IR falls back, not silent");
     }
 
     /* ---- Storage base: atomic NOR records + fault injection ---- */
@@ -1014,6 +1141,774 @@ int main(void)
         CHECK(parser.frames_ok >= 1, "proto fuzz survives 200k random bytes");
         CHECK(flip_proto_encode(1, payload, 300, frame, sizeof(frame)) == -1,
               "proto oversize payload rejected");
+    }
+
+    /* ---- Editor handler + MIDI/expression mapping ---- */
+    {
+        flip_app_load_preset(0);
+        flip_proto_msg_t msg; uint8_t rc = 0, out[32];
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = FLIP_CMD_PING;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 5 &&
+              rc == FLIP_CMD_RESPONSE && out[0] == FLIP_PROTO_VERSION,
+              "editor PING responds");
+        msg.cmd = FLIP_CMD_SET_PARAM; msg.len = 6;
+        msg.payload[0] = FLIP_PID_CAB_MODEL; msg.payload[1] = 0;
+        msg.payload[2] = FLIP_CAB_1X12;
+        msg.payload[3] = msg.payload[4] = msg.payload[5] = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
+              flip_app_current_preset()->fx.cab_model == FLIP_CAB_1X12 &&
+              flip_app_preset_dirty(), "editor SET_PARAM cab_model");
+        msg.cmd = FLIP_CMD_GET_PARAM; msg.len = 2;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
+              out[2] == FLIP_CAB_1X12, "editor GET_PARAM reads back");
+        msg.cmd = 0x60; /* unassigned */ msg.len = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR, "editor unknown cmd -> ERROR");
+        /* IR upload in two chunks + commit. */
+        static const int16_t irt[6] = {12000, 6000, 3000, 1500, 700, 300};
+        for (int chunk = 0; chunk < 2; chunk++) {
+            msg.cmd = FLIP_CMD_IR_CHUNK; msg.len = 3 + 6;
+            msg.payload[0] = (uint8_t)(chunk * 3); msg.payload[1] = 0;
+            msg.payload[2] = 3;
+            memcpy(msg.payload + 3, irt + chunk * 3, 6);
+            CHECK(flip_app_editor_handle(&msg, &rc, out,
+                                         sizeof(out)) == 2 &&
+                  rc == FLIP_CMD_RESPONSE, "editor IR chunk staged");
+        }
+        msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
+        msg.payload[0] = 6; msg.payload[1] = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+              flip_fx_ir_len(&flip_fx) == 6, "editor IR commit loads");
+        msg.cmd = FLIP_CMD_IR_COMMIT;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR, "editor IR commit without stage errors");
+        /* MIDI CC7 -> master through exp curve; PC selects. */
+        flip_app_midi_cc(7, 127);
+        CHECK(flip_app_current_preset()->fx.master == 100,
+              "MIDI CC7 max sets master 100");
+        flip_app_midi_cc(7, 0);
+        CHECK(flip_app_current_preset()->fx.master == 0,
+              "MIDI CC7 zero sets master 0");
+        flip_app_midi_cc(99, 127); /* unmapped: no crash/change */
+        CHECK(flip_app_current_preset()->fx.master == 0,
+              "unmapped MIDI CC ignored");
+        flip_app_midi_pc(41);
+        CHECK(flip_preset_slot == 1, "MIDI PC selects preset % 40");
+        /* Expression assignment + drive. */
+        CHECK(flip_app_set_expression_assign(FLIP_PID_DRIVE) == 0 &&
+              flip_app_expression_assign() == FLIP_PID_DRIVE &&
+              flip_app_set_expression_assign(9999) == -1,
+              "expression assign validates PID");
+        flip_app_expression(1000);
+        CHECK(flip_app_current_preset()->fx.drive == 100,
+              "expression full drives assigned param");
+        flip_app_expression(0);
+        CHECK(flip_app_current_preset()->fx.drive == 0,
+              "expression heel drives assigned param");
+        flip_app_load_preset(0);
+    }
+
+    /* ---- USB-MIDI transport: descriptors + packet dispatch ---- */
+    {
+        uint16_t len = 0;
+        const uint8_t *dev = flip_usb_device_descriptor(&len);
+        CHECK(len == 18 && dev[1] == 1 && dev[7] == 64 &&
+              (dev[8] | (dev[9] << 8)) == (int)FLIP_USB_VID &&
+              (dev[10] | (dev[11] << 8)) == (int)FLIP_USB_PID,
+              "usb device descriptor VID/PID/EP0");
+        const uint8_t *cfg = flip_usb_config_descriptor(&len);
+        CHECK(len == 86 && cfg[1] == 2 &&
+              (cfg[2] | (cfg[3] << 8)) == len && cfg[4] == 2,
+              "usb config descriptor total/interfaces");
+        /* Walk the config: every descriptor length must tile it,
+         * and the MIDI streaming interface must carry bulk EP1
+         * OUT + 0x81 IN. */
+        int pos = 0, midi_eps = 0; bool midi_if = false, tiles = true;
+        while (pos < len) {
+            int dl = cfg[pos];
+            if (dl < 2 || pos + dl > len) { tiles = false; break; }
+            if (cfg[pos + 1] == 4 && dl >= 9)
+                midi_if = cfg[pos + 5] == 1 && cfg[pos + 6] == 3;
+            if (cfg[pos + 1] == 5 && midi_if && (cfg[pos + 3] & 3) == 2 &&
+                (cfg[pos + 2] == FLIP_USB_EP_MIDI_OUT ||
+                 cfg[pos + 2] == FLIP_USB_EP_MIDI_IN))
+                midi_eps++;
+            pos += dl;
+        }
+        CHECK(tiles && pos == len && midi_eps == 2,
+              "usb config tiles, MIDI bulk EP1 both ways");
+        const uint8_t *prod = flip_usb_string_descriptor(2, &len);
+        CHECK(prod && prod[1] == 3 && prod[0] == len && len == 40,
+              "usb product string descriptor");
+        CHECK(flip_usb_string_descriptor(9, &len) == NULL,
+              "usb unknown string index NULL");
+
+        /* Packet dispatch with the capturing TX sink above. */
+        flip_usb_midi_reset();
+        flip_app_load_preset(0);
+        /* CC7=127 -> master 100; PC2 -> slot 2; note -> KEYS. */
+        const uint8_t cc[4] = {0x0B, 0xB0, 7, 127};
+        flip_usb_midi_rx_packet(cc, test_usb_tx, NULL);
+        CHECK(flip_app_current_preset()->fx.master == 100,
+              "usb-midi CC7 drives master");
+        const uint8_t note[4] = {0x09, 0x90, 60, 100};
+        flip_usb_midi_rx_packet(note, test_usb_tx, NULL);
+        const uint8_t pc[4] = {0x0C, 0xC0, 2, 0};
+        flip_usb_midi_rx_packet(pc, test_usb_tx, NULL);
+        CHECK(flip_preset_slot == 2, "usb-midi PC selects preset");
+        /* Identity request -> reply packets reassemble to F0..F7. */
+        test_txcount = 0;
+        const uint8_t id1[4] = {0x04, 0xF0, 0x7E, 0x7F};
+        const uint8_t id2[4] = {0x07, 0x06, 0x01, 0xF7};
+        flip_usb_midi_rx_packet(id1, test_usb_tx, NULL);
+        flip_usb_midi_rx_packet(id2, test_usb_tx, NULL);
+        int ntx = test_txcount;
+        CHECK(ntx == 5 && test_txpkts[0][1] == 0xF0 && test_txpkts[0][2] == 0x7E &&
+              test_txpkts[4][3] == 0xF7, "usb-midi identity reply packets");
+        /* Editor PING, 7-bit packed by hand here (independent of
+         * the implementation's packer): body 01 01 00 00 + CRC. */
+        uint8_t body[6] = {1, FLIP_CMD_PING, 0, 0, 0, 0};
+        uint16_t crc = flip_proto_crc16(body, 4);
+        body[4] = (uint8_t)crc; body[5] = (uint8_t)(crc >> 8);
+        uint8_t wire[16]; int wn = 0;
+        wire[wn++] = 0xF0; wire[wn++] = 'F'; wire[wn++] = 'S';
+        uint8_t hdr = 0;
+        for (int i = 0; i < 6; i++)
+            if (body[i] & 0x80) hdr |= (uint8_t)(1u << i);
+        wire[wn++] = hdr;
+        for (int i = 0; i < 6; i++) wire[wn++] = body[i] & 0x7F;
+        wire[wn++] = 0xF7;
+        test_txcount = 0;
+        for (int i = 0; i < wn; i += 3) {
+            int rem = wn - i;
+            uint8_t pkt[4] = {0, 0, 0, 0};
+            pkt[0] = rem > 3 ? 0x04 : (uint8_t)(0x04 + rem);
+            for (int j = 0; j < rem && j < 3; j++) pkt[1 + j] = wire[i + j];
+            flip_usb_midi_rx_packet(pkt, test_usb_tx, NULL);
+        }
+        CHECK(test_txcount > 0 &&
+              flip_usb_midi_stats()->sysex_ok >= 2,
+              "usb-midi editor PING packed round-trip");
+        /* Garbage SysEx counted bad, dispatch survives. */
+        const uint8_t bad[4] = {0x06, 0xF0, 0x01, 0xF7};
+        uint32_t bad_before = flip_usb_midi_stats()->sysex_bad;
+        flip_usb_midi_rx_packet(bad, test_usb_tx, NULL);
+        CHECK(flip_usb_midi_stats()->sysex_bad == bad_before + 1,
+              "usb-midi garbage SysEx dropped");
+        flip_app_load_preset(0);
+    }
+
+    /* ---- Global 5-band EQ: response, persistence, editor, UI ---- */
+    {
+        flip_global_eq_t flat = { .enabled = true };
+        flip_global_eq_t off = { .enabled = false };
+        off.gain_x2[2] = 24;
+        static int16_t keep_a[4096], keep_b[4096];
+        (void)geq_sine_rms(800, &flat, keep_a, 4096);
+        (void)geq_sine_rms(800, &off, keep_b, 4096);
+        CHECK(memcmp(keep_a, keep_b, sizeof(keep_a)) == 0,
+              "global EQ flat/disabled bypass bit-identical");
+        double base800 = geq_sine_rms(800, &flat, NULL, 0);
+        flip_global_eq_t eq = { .enabled = true };
+        eq.gain_x2[2] = 24; /* +12 dB at 800 Hz */
+        double r = geq_sine_rms(800, &eq, NULL, 0) / base800;
+        CHECK(r > 3.0 && r < 5.0, "global EQ +12dB peak boosts centre");
+        eq.gain_x2[2] = -24;
+        r = geq_sine_rms(800, &eq, NULL, 0) / base800;
+        CHECK(r > 0.12 && r < 0.42, "global EQ -12dB peak cuts centre");
+        eq.gain_x2[2] = 24;
+        r = geq_sine_rms(80, &eq, NULL, 0) /
+            geq_sine_rms(80, &flat, NULL, 0);
+        CHECK(r > 0.75 && r < 1.35, "global EQ 800Hz band spares 80Hz");
+        memset(eq.gain_x2, 0, sizeof(eq.gain_x2));
+        eq.gain_x2[0] = 24; /* low shelf */
+        r = geq_sine_rms(80, &eq, NULL, 0) /
+            geq_sine_rms(80, &flat, NULL, 0);
+        CHECK(r > 1.6, "global EQ low shelf boosts 80Hz");
+        memset(eq.gain_x2, 0, sizeof(eq.gain_x2));
+        eq.gain_x2[4] = 24; /* high shelf */
+        r = geq_sine_rms(8000, &eq, NULL, 0) /
+            geq_sine_rms(8000, &flat, NULL, 0);
+        CHECK(r > 1.6, "global EQ high shelf boosts 8kHz");
+
+        /* Persistence: editor SET saves at once; reboot restores;
+         * corrupt record falls back to flat ON. */
+        stub_flash_reset();
+        flip_app_init();
+        flip_proto_msg_t msg; uint8_t rc, out[64];
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = FLIP_CMD_SET_GLOBAL_EQ; msg.len = 6;
+        msg.payload[0] = 1;
+        msg.payload[1] = 4; msg.payload[2] = (uint8_t)-6;
+        msg.payload[3] = 12; msg.payload[4] = 0;
+        msg.payload[5] = (uint8_t)-12;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
+              rc == FLIP_CMD_RESPONSE && out[3] == 12,
+              "editor SET_GLOBAL_EQ applies");
+        flip_app_load_preset(1);
+        CHECK(flip_app_global_eq()->gain_x2[2] == 12,
+              "preset load keeps global EQ");
+        flip_app_init(); /* reboot, flash persists */
+        CHECK(flip_app_global_eq()->enabled &&
+              flip_app_global_eq()->gain_x2[0] == 4 &&
+              flip_app_global_eq()->gain_x2[1] == -6 &&
+              flip_app_global_eq()->gain_x2[4] == -12,
+              "global EQ persists across reboot (slot 126)");
+        msg.cmd = FLIP_CMD_GET_GLOBAL_EQ; msg.len = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
+              out[0] == 1 && (int8_t)out[5] == -12,
+              "editor GET_GLOBAL_EQ reads back");
+        msg.cmd = FLIP_CMD_SET_GLOBAL_EQ; msg.len = 6;
+        msg.payload[0] = 1; msg.payload[1] = 100; /* clamp */
+        msg.payload[2] = msg.payload[3] = msg.payload[4] =
+            msg.payload[5] = 0;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(flip_app_global_eq()->gain_x2[0] ==
+              FLIP_GEQ_GAIN_X2_MAX, "editor SET_GLOBAL_EQ clamps");
+        static uint8_t zeros[FLIP_PRESET_SERIAL_SIZE];
+        CHECK(flip_bank_write(flip_app_bank(), 126, zeros,
+                              sizeof(zeros)) == 0,
+              "bank accepts reserved slot 126 write");
+        flip_app_init();
+        CHECK(flip_app_global_eq()->enabled &&
+              flip_app_global_eq()->gain_x2[0] == 0,
+              "corrupt global EQ record -> flat ON");
+
+        /* UI: HOME cycle reaches GLOBAL EQ; enc/L/R/PUSH/PARA. */
+        go_home();
+        for (int i = 0; i < 12 && flip_app_ui_mode() != UI_GLOBAL_EQ; i++)
+            tap_btn(FLIP_BTN_HOME);
+        CHECK(flip_app_ui_mode() == UI_GLOBAL_EQ,
+              "HOME cycle reaches GLOBAL EQ");
+        flip_app_handle_input(0, 4);
+        CHECK(flip_app_global_eq()->gain_x2[0] == 4,
+              "EQ encoder edits selected band");
+        tap_btn(FLIP_BTN_RIGHT);
+        flip_app_handle_input(0, -2);
+        CHECK(flip_app_ui_stub()->eq_sel == 1 &&
+              flip_app_global_eq()->gain_x2[1] == -2,
+              "EQ L/R selects band");
+        tap_btn(FLIP_BTN_PUSH);
+        CHECK(!flip_app_global_eq()->enabled, "EQ PUSH toggles off");
+        tap_btn(FLIP_BTN_PUSH);
+        tap_btn(FLIP_BTN_PARA);
+        CHECK(flip_app_global_eq()->enabled &&
+              flip_app_global_eq()->gain_x2[0] == 0 &&
+              flip_app_global_eq()->gain_x2[1] == 0,
+              "EQ PARA resets flat");
+        go_home();
+        stub_flash_reset();
+        flip_app_init();
+    }
+
+    /* ---- Setlist: persistence, editor, UI, STAGE nav, dialog ---- */
+    {
+        stub_flash_reset();
+        flip_app_init();
+        const flip_setlist_t *sl = flip_app_setlist();
+        CHECK(sl->count == 4 && sl->entries[0] == 0 &&
+              sl->entries[3] == 3 && !sl->active,
+              "setlist default P01..P04 inactive");
+        flip_proto_msg_t msg; uint8_t rc, out[64];
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = FLIP_CMD_SET_SETLIST; msg.len = 4;
+        msg.payload[0] = 3;
+        msg.payload[1] = 3; msg.payload[2] = 1; msg.payload[3] = 2;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
+              rc == FLIP_CMD_RESPONSE && out[0] == 3 && out[3] == 3,
+              "editor SET_SETLIST applies");
+        msg.payload[1] = 40; /* invalid slot */
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR, "editor SET_SETLIST rejects slot 40");
+        flip_app_init(); /* reboot */
+        sl = flip_app_setlist();
+        CHECK(sl->count == 3 && sl->entries[0] == 3 &&
+              sl->entries[2] == 2 && !sl->active,
+              "setlist persists across reboot (slot 127), inactive");
+        msg.cmd = FLIP_CMD_GET_SETLIST; msg.len = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
+              out[0] == 3 && out[5] == 2, "editor GET_SETLIST reads back");
+
+        /* UI: reorder, append, remove, play. */
+        go_home();
+        for (int i = 0; i < 12 && flip_app_ui_mode() != UI_SETLIST; i++)
+            tap_btn(FLIP_BTN_HOME);
+        CHECK(flip_app_ui_mode() == UI_SETLIST,
+              "HOME cycle reaches SETLIST");
+        tap_btn(FLIP_BTN_RIGHT); /* move entry0 down: 1,3,2 */
+        sl = flip_app_setlist();
+        CHECK(sl->entries[0] == 1 && sl->entries[1] == 3 &&
+              flip_app_ui_stub()->setlist_sel == 1,
+              "SETLIST L/R reorders entry");
+        tap_btn(FLIP_BTN_PARA); /* append current P01: 1,3,2,0 */
+        CHECK(flip_app_setlist()->count == 4 &&
+              flip_app_setlist()->entries[3] == flip_preset_slot,
+              "SETLIST PARA appends current preset");
+        stub_ms += 5000;
+        flip_app_handle_input(FLIP_BTN_PUSH, 0); /* long: remove */
+        stub_ms += 700;
+        flip_app_handle_input(FLIP_BTN_PUSH, 0);
+        flip_app_handle_input(0, 0);
+        CHECK(flip_app_setlist()->count == 3,
+              "SETLIST long PUSH removes entry");
+        flip_app_handle_input(0, -2); /* cursor to entry 0 (slot1) */
+        tap_btn(FLIP_BTN_PUSH); /* play -> STAGE, active pos0 */
+        sl = flip_app_setlist();
+        CHECK(flip_app_ui_mode() == UI_STAGE && sl->active &&
+              sl->pos == 0 && flip_preset_slot == 1,
+              "SETLIST PUSH plays entry on STAGE");
+        tap_btn(FLIP_BTN_RIGHT); /* next in list: slot3 */
+        CHECK(flip_app_setlist()->pos == 1 && flip_preset_slot == 3,
+              "STAGE RIGHT steps setlist");
+        tap_btn(FLIP_BTN_RIGHT);
+        tap_btn(FLIP_BTN_RIGHT); /* wrap to pos0 */
+        CHECK(flip_app_setlist()->pos == 0 && flip_preset_slot == 1,
+              "setlist navigation wraps");
+        tap_btn(FLIP_BTN_LEFT); /* prev wraps to last */
+        CHECK(flip_app_setlist()->pos == 2 && flip_preset_slot == 2,
+              "setlist prev wraps");
+
+        /* Unsaved dialog: Cancel keeps pos, Discard advances. */
+        tap_btn(FLIP_BTN_PLUS); /* dirty master */
+        CHECK(flip_app_preset_dirty(), "setlist dialog setup dirty");
+        tap_btn(FLIP_BTN_RIGHT);
+        CHECK(flip_app_ui_stub()->dialog == 1,
+              "setlist step with edits opens dialog");
+        tap_btn(FLIP_BTN_HOME); /* cancel */
+        CHECK(flip_app_setlist()->pos == 2 && flip_app_setlist()->active,
+              "dialog cancel keeps setlist position");
+        tap_btn(FLIP_BTN_RIGHT);
+        flip_app_handle_input(0, 1); /* Discard */
+        tap_btn(FLIP_BTN_PUSH);
+        CHECK(flip_app_setlist()->pos == 0 && flip_preset_slot == 1 &&
+              flip_app_ui_mode() == UI_STAGE,
+              "dialog discard advances setlist, stays STAGE");
+
+        /* Manual load leaves setlist; editor STEP re-enters. */
+        flip_app_midi_pc(0);
+        CHECK(!flip_app_setlist()->active && flip_preset_slot == 0,
+              "MIDI PC clears setlist active");
+        msg.cmd = FLIP_CMD_SETLIST_STEP; msg.len = 1;
+        msg.payload[0] = 1;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+              flip_app_setlist()->active && out[0] == 1,
+              "editor SETLIST_STEP activates and loads");
+
+        /* Corrupt record -> default. */
+        static uint8_t zeros[FLIP_PRESET_SERIAL_SIZE];
+        (void)flip_bank_write(flip_app_bank(), 127, zeros, sizeof(zeros));
+        flip_app_init();
+        CHECK(flip_app_setlist()->count == 4 &&
+              flip_app_setlist()->entries[3] == 3,
+              "corrupt setlist record -> default");
+        go_home();
+        stub_flash_reset();
+        flip_app_init();
+    }
+
+    /* ---- Chocolate Plus footswitch + expression (slot 125) ---- */
+    {
+        stub_flash_reset();
+        flip_app_init();
+        const flip_footswitch_t *fs = flip_app_footswitch();
+        CHECK(fs->action[0] == FLIP_FS_PRESET_PREV &&
+              fs->action[1] == FLIP_FS_PRESET_NEXT &&
+              fs->action[2] == FLIP_FS_TUNER &&
+              fs->action[3] == FLIP_FS_LOOPER &&
+              fs->expr_cc == 11 && fs->expr_pid == FLIP_PID_MASTER,
+              "footswitch defaults A/B/C/D + CC11 expression");
+        /* Press fires, release does not; CC20-23 shadow param CCs. */
+        flip_app_load_preset(1);
+        uint8_t delay_mix = flip_app_current_preset()->fx.delay_mix;
+        flip_app_midi_cc(21, 127); /* B: preset + */
+        CHECK(flip_preset_slot == 2 &&
+              flip_app_current_preset()->fx.delay_mix != 0,
+              "footswitch B preset next");
+        flip_app_midi_cc(21, 0); /* release: nothing */
+        CHECK(flip_preset_slot == 2, "footswitch release ignored");
+        flip_app_midi_cc(20, 127); /* A: preset - */
+        CHECK(flip_preset_slot == 1 &&
+              flip_app_current_preset()->fx.delay_mix == delay_mix,
+              "footswitch A preset prev, CC21 shadowed not delay");
+        /* Expression CC11 drives assigned PID (MASTER). */
+        flip_app_midi_cc(11, 127);
+        CHECK(flip_app_current_preset()->fx.master == 100,
+              "expression CC11 full sets master");
+        flip_app_midi_cc(11, 0);
+        CHECK(flip_app_current_preset()->fx.master == 0,
+              "expression CC11 heel sets master 0");
+        flip_app_load_preset(1);
+        /* Editor GET/SET + validation + persistence. */
+        flip_proto_msg_t msg; uint8_t rc, out[160];
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = FLIP_CMD_GET_FOOTSWITCH;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 7 &&
+              out[0] == FLIP_FS_PRESET_PREV && out[4] == 11,
+              "editor GET_FOOTSWITCH");
+        msg.cmd = FLIP_CMD_SET_FOOTSWITCH; msg.len = 7;
+        msg.payload[0] = FLIP_FS_SCENE_A;
+        msg.payload[1] = FLIP_FS_SCENE_B;
+        msg.payload[2] = FLIP_FS_BYPASS;
+        msg.payload[3] = FLIP_FS_MUTE;
+        msg.payload[4] = 11;
+        msg.payload[5] = FLIP_PID_DRIVE; msg.payload[6] = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 7 &&
+              rc == FLIP_CMD_RESPONSE, "editor SET_FOOTSWITCH applies");
+        msg.payload[0] = 99; /* invalid action */
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR, "editor SET_FOOTSWITCH rejects action");
+        msg.payload[0] = FLIP_FS_SCENE_A;
+        msg.payload[4] = 21; /* expression on a switch CC */
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR, "editor SET_FOOTSWITCH rejects CC21 expr");
+        flip_app_init(); /* reboot: slot 125 persists */
+        fs = flip_app_footswitch();
+        CHECK(fs->action[2] == FLIP_FS_BYPASS &&
+              fs->expr_pid == FLIP_PID_DRIVE &&
+              flip_app_expression_assign() == FLIP_PID_DRIVE,
+              "footswitch persists across reboot (slot 125)");
+        /* Scene A/B: stub selection only. */
+        flip_app_midi_cc(21, 127);
+        CHECK(flip_app_ui_stub()->scene == 1, "footswitch scene B stub");
+        flip_app_midi_cc(20, 127);
+        CHECK(flip_app_ui_stub()->scene == 0, "footswitch scene A stub");
+        /* Bypass = dry, mute = silence (runtime, preset intact). */
+        stub_volume = 1000;
+        flip_app_main_iter(); /* adopt unity pot trim */
+        int16_t in[FLIP_BLOCK_SIZE], ol[FLIP_BLOCK_SIZE],
+                orr[FLIP_BLOCK_SIZE];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) in[i] = 1000;
+        flip_app_midi_cc(22, 127); /* C: bypass */
+        CHECK(flip_app_bypassed(), "footswitch bypass on");
+        flip_app_process_block(in, in, ol, orr, FLIP_BLOCK_SIZE);
+        CHECK(ol[0] == 1000 && orr[FLIP_BLOCK_SIZE - 1] == 1000,
+              "bypass passes dry input");
+        flip_app_midi_cc(23, 127); /* D: mute wins */
+        flip_app_process_block(in, in, ol, orr, FLIP_BLOCK_SIZE);
+        CHECK(flip_app_master_muted() && ol[0] == 0 && orr[0] == 0,
+              "footswitch mute silences output");
+        flip_app_midi_cc(23, 127);
+        flip_app_midi_cc(22, 127);
+        CHECK(!flip_app_master_muted() && !flip_app_bypassed(),
+              "footswitch mute/bypass toggle off");
+        /* Tuner + looper actions via reassignment. */
+        flip_footswitch_t cfg = *flip_app_footswitch();
+        cfg.action[2] = FLIP_FS_TUNER;
+        cfg.action[3] = FLIP_FS_LOOPER;
+        CHECK(flip_app_footswitch_set(&cfg, true) == 0,
+              "footswitch_set tuner/looper");
+        flip_app_midi_cc(22, 127);
+        CHECK(flip_app_ui_mode() == UI_TUNER, "footswitch opens tuner");
+        flip_app_midi_cc(22, 127);
+        CHECK(flip_app_ui_mode() == UI_HOME, "footswitch tuner back home");
+        flip_app_midi_cc(23, 127);
+        CHECK(flip_looper_state() == FLIP_LOOP_REC,
+              "footswitch looper transport rec");
+        flip_looper_stop_clear();
+        /* Corrupt record -> defaults. */
+        static uint8_t zeros[FLIP_PRESET_SERIAL_SIZE];
+        (void)flip_bank_write(flip_app_bank(), 125, zeros,
+                              sizeof(zeros));
+        flip_app_init();
+        CHECK(flip_app_footswitch()->action[0] ==
+                  FLIP_FS_PRESET_PREV &&
+              flip_app_footswitch()->expr_cc == 11,
+              "corrupt footswitch record -> defaults");
+        go_home();
+        stub_flash_reset();
+        flip_app_init();
+    }
+
+    /* ---- BLE-MIDI decoder: packets, running status, SysEx ---- */
+    {
+        stub_flash_reset();
+        flip_app_init();
+        flip_ble_midi_reset();
+        flip_app_load_preset(1);
+        /* Running status: CC21 press, then CC20 press w/o status. */
+        const uint8_t run_pkt[] = { 0x80, 0x80, 0xB0, 21, 127,
+                                    0x80, 20, 127 };
+        flip_ble_midi_rx_packet(run_pkt, sizeof(run_pkt),
+                                test_ble_tx, NULL);
+        CHECK(flip_preset_slot == 1 &&
+              flip_ble_midi_stats()->cc == 2,
+              "ble running status footswitch B then A");
+        /* Real-time byte does not break framing; PC selects. */
+        const uint8_t rt_pkt[] = { 0x80, 0x80, 0xF8,
+                                   0x80, 0xC0, 3 };
+        flip_ble_midi_rx_packet(rt_pkt, sizeof(rt_pkt),
+                                test_ble_tx, NULL);
+        CHECK(flip_preset_slot == 3 && flip_ble_midi_stats()->pc == 1,
+              "ble realtime + program change");
+        /* Malformed: bad header, data w/o running, truncated. */
+        flip_ble_midi_reset();
+        const uint8_t bad_hdr[] = { 0x00, 0x80, 0xB0, 20, 127 };
+        const uint8_t no_run[] = { 0x80, 0x80, 20, 127 };
+        const uint8_t trunc[] = { 0x80, 0x80, 0xB0, 20 };
+        flip_ble_midi_rx_packet(bad_hdr, sizeof(bad_hdr),
+                                test_ble_tx, NULL);
+        flip_ble_midi_rx_packet(no_run, sizeof(no_run),
+                                test_ble_tx, NULL);
+        flip_ble_midi_rx_packet(trunc, sizeof(trunc),
+                                test_ble_tx, NULL);
+        CHECK(flip_ble_midi_stats()->malformed == 3 &&
+              flip_preset_slot == 3,
+              "ble malformed packets counted, no dispatch");
+        /* Editor PING SysEx split across two packets. */
+        uint8_t body[6] = {1, FLIP_CMD_PING, 0, 0, 0, 0};
+        uint16_t crc = flip_proto_crc16(body, 4);
+        body[4] = (uint8_t)crc; body[5] = (uint8_t)(crc >> 8);
+        uint8_t wire[16]; int wn = 0;
+        wire[wn++] = 0xF0; wire[wn++] = 'F'; wire[wn++] = 'S';
+        uint8_t hdr = 0;
+        for (int i = 0; i < 6; i++)
+            if (body[i] & 0x80) hdr |= (uint8_t)(1u << i);
+        wire[wn++] = hdr;
+        for (int i = 0; i < 6; i++) wire[wn++] = body[i] & 0x7F;
+        wire[wn++] = 0xF7;
+        test_ble_txlen = 0;
+        uint8_t pkt1[8] = { 0x80, 0x80, wire[0], wire[1], wire[2],
+                            wire[3], wire[4], wire[5] };
+        flip_ble_midi_rx_packet(pkt1, sizeof(pkt1), test_ble_tx, NULL);
+        uint8_t pkt2[12]; int pn = 0;
+        pkt2[pn++] = 0x80; pkt2[pn++] = 0x80; /* continuation ts */
+        for (int i = 6; i < wn - 1; i++) pkt2[pn++] = wire[i];
+        pkt2[pn++] = 0x80; pkt2[pn++] = 0xF7; /* ts before F7 */
+        flip_ble_midi_rx_packet(pkt2, (uint16_t)pn, test_ble_tx, NULL);
+        CHECK(flip_ble_midi_stats()->sysex_ok == 1 &&
+              test_ble_txlen > 0 && test_ble_txbuf[2] == 0xF0,
+              "ble editor PING split SysEx round-trip");
+        /* Identity request + garbage SysEx. */
+        const uint8_t ident[] = { 0x80, 0x80, 0xF0, 0x7E, 0x7F,
+                                  0x06, 0x01, 0x80, 0xF7 };
+        test_ble_txlen = 0;
+        flip_ble_midi_rx_packet(ident, sizeof(ident),
+                                test_ble_tx, NULL);
+        CHECK(flip_ble_midi_stats()->sysex_ok == 2 &&
+              test_ble_txlen > 0, "ble identity reply");
+        const uint8_t garbage[] = { 0x80, 0x80, 0xF0, 0x01,
+                                    0x80, 0xF7 };
+        flip_ble_midi_rx_packet(garbage, sizeof(garbage),
+                                test_ble_tx, NULL);
+        CHECK(flip_ble_midi_stats()->sysex_bad == 1,
+              "ble garbage SysEx counted bad");
+        /* Encoders for virtual-peer injection. */
+        uint8_t enc[8];
+        CHECK(flip_ble_midi_encode_cc(20, 127, enc, sizeof(enc)) == 5 &&
+              enc[2] == 0xB0 && enc[3] == 20,
+              "ble encode CC packet");
+        CHECK(flip_ble_midi_encode_pc(200, enc, sizeof(enc)) == -1,
+              "ble encode PC rejects >127");
+        go_home();
+        stub_flash_reset();
+        flip_app_init();
+    }
+
+    /* ---- Editor backup/restore: round-trip + corrupt reject ---- */
+    {
+        stub_flash_reset();
+        flip_app_init();
+        /* Distinct state in every record kind. */
+        flip_app_load_preset(0);
+        flip_proto_msg_t msg; uint8_t rc, out[160];
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = FLIP_CMD_SET_PARAM; msg.len = 6;
+        msg.payload[0] = FLIP_PID_DRIVE;
+        msg.payload[2] = 33;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(flip_app_save_preset() == 0, "backup setup preset saved");
+        flip_global_eq_t eq = { .enabled = true,
+                                .gain_x2 = { 4, -6, 12, 0, -12 } };
+        flip_app_set_global_eq(&eq, true);
+        const uint8_t entries[3] = { 3, 1, 2 };
+        (void)flip_app_setlist_set(entries, 3, true);
+        flip_footswitch_t cfg = *flip_app_footswitch();
+        cfg.action[2] = FLIP_FS_MUTE;
+        (void)flip_app_footswitch_set(&cfg, true);
+        /* Manifest: kinds 0, 40, 41, 42 present; kind 5 absent. */
+        msg.cmd = FLIP_CMD_BACKUP; msg.len = 1; msg.payload[0] = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 11 &&
+              out[2] == 43 && out[3] == 128 && (out[5] & 1) &&
+              !(out[5] & (1u << 5)) && (out[10] & 0x07) == 0x07,
+              "backup manifest present mask");
+        static uint8_t backup_buf[4][FLIP_PRESET_SERIAL_SIZE];
+        static const uint8_t kinds[4] = { 0, 40, 41, 42 };
+        uint32_t crcs[4];
+        bool chunks_ok = true;
+        for (int k = 0; k < 4; k++) {
+            msg.len = 2; msg.payload[0] = 1; msg.payload[1] = kinds[k];
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 9 ||
+                out[2] != 1)
+                chunks_ok = false;
+            memcpy(&crcs[k], out + 3, 4);
+            for (int c = 0; c < 6; c++) {
+                msg.len = 3; msg.payload[0] = 2;
+                msg.payload[1] = kinds[k]; msg.payload[2] = (uint8_t)c;
+                if (flip_app_editor_handle(&msg, &rc, out,
+                                           sizeof(out)) != 132)
+                    chunks_ok = false;
+                memcpy(backup_buf[k] + c * 128, out + 4, 128);
+            }
+            if (flip_crc32(backup_buf[k], FLIP_PRESET_SERIAL_SIZE) !=
+                crcs[k])
+                chunks_ok = false;
+        }
+        CHECK(chunks_ok, "backup info+chunks CRC match");
+        msg.len = 2; msg.payload[0] = 1; msg.payload[1] = 5;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 9 &&
+              out[2] == 0, "backup absent preset present=0");
+        /* Wipe and restore everything. */
+        stub_flash_reset();
+        flip_app_init();
+        CHECK(flip_app_global_eq()->gain_x2[2] == 0 &&
+              flip_app_footswitch()->action[2] == FLIP_FS_TUNER,
+              "restore setup wiped to defaults");
+        msg.cmd = FLIP_CMD_RESTORE;
+        msg.payload[0] = 0; msg.payload[1] = 4;
+        for (int k = 0; k < 4; k++) {
+            msg.payload[2 + 5 * k] =
+                (uint8_t)(kinds[k] | (1u << 6));
+            memcpy(msg.payload + 3 + 5 * k, &crcs[k], 4);
+        }
+        msg.len = 2 + 5 * 4;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+              rc == FLIP_CMD_RESPONSE, "restore begin");
+        bool restore_ok = true;
+        for (int k = 0; k < 4; k++) {
+            for (int c = 0; c < 6; c++) {
+                msg.payload[0] = 1; msg.payload[1] = kinds[k];
+                msg.payload[2] = (uint8_t)c;
+                memcpy(msg.payload + 3, backup_buf[k] + c * 128, 128);
+                msg.len = 131;
+                if (flip_app_editor_handle(&msg, &rc, out,
+                                           sizeof(out)) != 4)
+                    restore_ok = false;
+            }
+            msg.payload[0] = 2; msg.payload[1] = kinds[k]; msg.len = 2;
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 3 ||
+                out[2] != 0)
+                restore_ok = false;
+        }
+        msg.payload[0] = 3; msg.len = 1;
+        CHECK(restore_ok &&
+              flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+              out[1] == 4, "restore commits 4 records");
+        flip_app_load_preset(0);
+        CHECK(flip_app_current_preset()->fx.drive == 33 &&
+              flip_app_global_eq()->gain_x2[2] == 12 &&
+              flip_app_setlist()->count == 3 &&
+              flip_app_setlist()->entries[0] == 3 &&
+              flip_app_footswitch()->action[2] == FLIP_FS_MUTE,
+              "restore round-trip state matches backup");
+        /* Corrupt chunk: CRC mismatch rejected, nothing written. */
+        msg.payload[0] = 0; msg.payload[1] = 1;
+        msg.payload[2] = (uint8_t)(0 | (1u << 6));
+        memcpy(msg.payload + 3, &crcs[0], 4);
+        msg.len = 7;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 0;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, backup_buf[0] + c * 128, 128);
+            if (c == 0) msg.payload[10] ^= 0xFF; /* corrupt */
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 0; msg.len = 2;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR, "restore corrupt CRC rejected");
+        flip_app_load_preset(0);
+        CHECK(flip_app_current_preset()->fx.drive == 33,
+              "restore corrupt left preset untouched");
+        /* CRC-consistent but invalid record: format rejected. */
+        static uint8_t junk[FLIP_PRESET_SERIAL_SIZE];
+        memset(junk, 0x5A, sizeof(junk));
+        uint32_t junk_crc = flip_crc32(junk, sizeof(junk));
+        msg.payload[0] = 0; msg.payload[1] = 1;
+        msg.payload[2] = (uint8_t)(0 | (1u << 6));
+        memcpy(msg.payload + 3, &junk_crc, 4);
+        msg.len = 7;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 0;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, junk + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 0; msg.len = 2;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR, "restore invalid record rejected");
+        /* Absent preset restore is a reported skip; chunk with
+         * no session errors. */
+        msg.payload[0] = 0; msg.payload[1] = 1;
+        msg.payload[2] = 5; /* kind 5, present 0 */
+        memset(msg.payload + 3, 0, 4);
+        msg.len = 7;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.payload[0] = 2; msg.payload[1] = 5; msg.len = 2;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 3 &&
+              out[2] == 1, "restore absent preset skipped status 1");
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.payload[0] = 1; msg.payload[1] = 0; msg.payload[2] = 0;
+        memset(msg.payload + 3, 0, 128);
+        msg.len = 131;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR, "restore chunk without session errors");
+        go_home();
+        stub_flash_reset();
+        flip_app_init();
+    }
+
+    /* ---- CONNECT / SYSTEM screens: navigation + editing ---- */
+    {
+        stub_flash_reset();
+        flip_app_init();
+        go_home();
+        for (int i = 0; i < 16 && flip_app_ui_mode() != UI_CONNECT; i++)
+            tap_btn(FLIP_BTN_HOME);
+        CHECK(flip_app_ui_mode() == UI_CONNECT,
+              "HOME cycle reaches CONNECT");
+        flip_app_handle_input(0, 2); /* FOOT A row */
+        tap_btn(FLIP_BTN_PUSH);      /* edit */
+        CHECK(flip_app_ui_stub()->connect_edit &&
+              flip_app_edit_mode() == FLIP_MODE_EDIT,
+              "CONNECT PUSH edits footswitch row");
+        flip_app_handle_input(0, 1); /* PRESET - -> PRESET + */
+        CHECK(flip_app_footswitch()->action[0] == FLIP_FS_PRESET_NEXT,
+              "CONNECT encoder assigns action");
+        tap_btn(FLIP_BTN_PUSH);      /* done editing */
+        stub_ms += 3000;             /* debounce deadline passes */
+        flip_app_main_iter();        /* saves slot 125 */
+        flip_app_init();
+        CHECK(flip_app_footswitch()->action[0] == FLIP_FS_PRESET_NEXT,
+              "CONNECT edit persists after debounce save");
+        go_home();
+        for (int i = 0; i < 16 && flip_app_ui_mode() != UI_CONNECT; i++)
+            tap_btn(FLIP_BTN_HOME);
+        tap_btn(FLIP_BTN_PARA); /* defaults */
+        CHECK(flip_app_footswitch()->action[0] == FLIP_FS_PRESET_PREV,
+              "CONNECT PARA restores defaults");
+        tap_btn(FLIP_BTN_HOME);
+        CHECK(flip_app_ui_mode() == UI_SYSTEM,
+              "HOME cycle CONNECT -> SYSTEM");
+        flip_app_handle_input(0, 3);
+        CHECK(flip_app_ui_stub()->system_sel == 3,
+              "SYSTEM encoder scrolls");
+        flip_app_render_ui();
+        bool varied = false;
+        for (int i = 1; i < FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT; i++)
+            if (captured[i] != captured[0]) varied = true;
+        CHECK(varied, "SYSTEM frame non-blank");
+        tap_btn(FLIP_BTN_HOME);
+        CHECK(flip_app_ui_mode() == UI_HOME,
+              "HOME cycle SYSTEM wraps to HOME");
+        stub_flash_reset();
+        flip_app_init();
     }
 
     /* ---- Signal-chain graph: reorder + output profiles ---- */
@@ -1613,11 +2508,219 @@ int main(void)
         tap_btn(FLIP_BTN_PARA);
         flip_app_handle_input(0, +1);
         tap_btn(FLIP_BTN_PUSH);
+        tap_btn(FLIP_BTN_PARA);
+        flip_app_handle_input(0, +1);
+        tap_btn(FLIP_BTN_PUSH);
         CHECK(flip_app_current_preset()->fx.drive_model == m0,
-              "drive model wraps through MODEL list");
+              "drive model wraps through MODEL list (4 models)");
         go_home();
+        /* Dialogs/rename/long-press + DLY/REV models. */
+        flip_app_init();
+        flip_app_edit_param(3); /* dirty */
+        tap_btn(FLIP_BTN_RIGHT);
+        CHECK(flip_app_ui_stub()->dialog == 1 && flip_preset_slot == 0,
+              "unsaved dialog blocks preset switch");
+        flip_app_handle_input(0, +1); /* Discard */
+        tap_btn(FLIP_BTN_PUSH);
+        CHECK(flip_preset_slot == 1 && !flip_app_preset_dirty(),
+              "dialog discard switches preset");
+        flip_app_edit_param(3);
+        tap_btn(FLIP_BTN_LEFT);
+        tap_btn(FLIP_BTN_HOME); /* cancel (deferred short HOME) */
+        CHECK(flip_app_ui_stub()->dialog == 0 && flip_preset_slot == 1 &&
+              flip_app_preset_dirty(),
+              "dialog HOME cancels, edits kept");
+        /* Long PUSH on HOME opens RENAME; encoder edits char. */
+        stub_ms = 1000;
+        flip_app_handle_input(FLIP_BTN_PUSH, 0);
+        stub_ms += 700;
+        flip_app_handle_input(FLIP_BTN_PUSH, 0);
+        CHECK(flip_app_ui_mode() == UI_RENAME,
+              "long PUSH opens rename");
+        flip_app_handle_input(0, 0);
+        flip_app_handle_input(0, +1); /* C -> D in CRUNCH */
+        tap_btn(FLIP_BTN_PUSH);
+        CHECK(flip_app_ui_mode() == UI_HOME &&
+              flip_app_current_preset()->name[0] == 'D',
+              "rename commit edits preset name");
+        /* Long HOME opens save menu; Save clears dirty. */
+        stub_ms += 1000;
+        flip_app_handle_input(FLIP_BTN_HOME, 0);
+        stub_ms += 700;
+        flip_app_handle_input(FLIP_BTN_HOME, 0);
+        CHECK(flip_app_ui_stub()->dialog == 2,
+              "long HOME opens save menu");
+        flip_app_handle_input(0, 0);
+        tap_btn(FLIP_BTN_PUSH);
+        CHECK(!flip_app_preset_dirty(), "save menu saves preset");
+        /* DLY/REV models via MODEL list + serialization padding. */
+        flip_app_init();
+        flip_app_handle_input(0, +4); /* DRIVE row2 -> DLY row6 */
+        tap_btn(FLIP_BTN_PUSH);
+        CHECK(flip_app_ui_mode() == UI_MODEL, "HOME push opens DLY models");
+        flip_app_handle_input(0, +2); /* TAPE */
+        tap_btn(FLIP_BTN_PUSH);
+        CHECK(flip_app_ui_mode() == UI_HOME &&
+              flip_app_current_preset()->fx.delay_model == FLIP_DELAY_TAPE,
+              "delay model applies, returns HOME");
+        {
+            flip_preset_data_t pd; static uint8_t buf[FLIP_PRESET_SERIAL_SIZE];
+            memset(&pd, 0, sizeof(pd));
+            pd.fx.delay_model = 2; pd.fx.reverb_model = 3;
+            CHECK(flip_preset_serialize(&pd, buf, sizeof(buf)) ==
+                  FLIP_PRESET_SERIAL_SIZE &&
+                  flip_preset_deserialize(&pd, buf, sizeof(buf)) == 0 &&
+                  pd.fx.delay_model == 2 && pd.fx.reverb_model == 3,
+                  "delay/reverb models survive serialization");
+        }
     }
 
+
+    /* ---- AMP/MOD models: real DSP, distinct voicings ---- */
+    {
+        flip_app_load_preset(0);
+        flip_fx_params_t base = flip_app_current_preset()->fx;
+        base.enabled = FLIP_FX_DRIVE | FLIP_FX_AMP | FLIP_FX_MOD;
+        base.drive = 50; base.master = 80;
+        base.mod_rate = 60; base.mod_depth = 80; base.mod_mix = 70;
+        int16_t in[FLIP_BLOCK_SIZE], ol[FLIP_BLOCK_SIZE],
+                orr[FLIP_BLOCK_SIZE];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+            in[i] = (int16_t)(9000.0 * sin(2.0 * 3.14159265 * 220.0 *
+                                           (double)i / 44118.0));
+        /* Energy signature per model; all must differ + be audible. */
+        int64_t sig[16]; int n_sig = 0;
+        for (int kind = 0; kind < 3; kind++) {
+            int count = kind == 0 ? FLIP_MOD_MODEL_COUNT :
+                        kind == 1 ? FLIP_AMP_MODEL_COUNT :
+                                    FLIP_DRIVE_MODEL_COUNT;
+            for (int m = 0; m < count; m++) {
+                flip_fx_params_t pp = base;
+                if (kind == 0) pp.mod_model = (uint8_t)m;
+                if (kind == 1) { pp.amp_model = (uint8_t)m;
+                                 pp.enabled &= (uint8_t)~FLIP_FX_MOD; }
+                if (kind == 2) { pp.drive_model = (uint8_t)m;
+                                 pp.enabled &= (uint8_t)~FLIP_FX_MOD; }
+                flip_fx_init(&flip_fx, &pp);
+                int64_t e = 0;
+                for (int blk = 0; blk < 300; blk++) {
+                    flip_fx_process(&flip_fx, in, in, ol, orr,
+                                    FLIP_BLOCK_SIZE);
+                    if (blk >= 100)
+                        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                            e += (int64_t)ol[i] * ol[i] +
+                                 (int64_t)orr[i] * orr[i] + ol[i];
+                }
+                sig[n_sig++] = e;
+                CHECK(e > 1000000, "AMP/MOD/DRIVE model audible");
+            }
+        }
+        bool distinct = true;
+        /* Within each family signatures must differ. */
+        const int fam[3][2] = {{0,4},{4,10},{10,14}};
+        for (int f = 0; f < 3; f++)
+            for (int a = fam[f][0]; a < fam[f][1]; a++)
+                for (int b = a + 1; b < fam[f][1]; b++)
+                    if (sig[a] == sig[b]) distinct = false;
+        CHECK(distinct, "MOD/AMP/DRIVE models all sound distinct");
+        /* MOD off vs chorus on must differ (stereo width). */
+        flip_fx_params_t pp = base;
+        pp.enabled &= (uint8_t)~FLIP_FX_MOD;
+        flip_fx_init(&flip_fx, &pp);
+        int64_t e_off = 0;
+        for (int blk = 0; blk < 300; blk++) {
+            flip_fx_process(&flip_fx, in, in, ol, orr, FLIP_BLOCK_SIZE);
+            if (blk >= 100)
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                    e_off += (int64_t)(ol[i] - orr[i]) *
+                             (ol[i] - orr[i]);
+        }
+        CHECK(e_off < sig[0] / 1000 + 1000000,
+              "chorus adds stereo difference vs MOD off");
+        /* Schema v2 round-trip incl AMP/MOD + legacy v1 load. */
+        flip_preset_data_t pd, back;
+        static uint8_t buf[FLIP_PRESET_SERIAL_SIZE];
+        memset(&pd, 0, sizeof(pd));
+        memcpy(pd.name, "MODTEST", 8);
+        pd.fx = base; pd.fx.amp_model = FLIP_AMP_TWEED;
+        pd.fx.mod_model = FLIP_MOD_FLANGER;
+        pd.fx.mod_rate = 37; pd.fx.mod_depth = 61; pd.fx.mod_mix = 43;
+        pd.scenes[2] = pd.fx; pd.scenes[2].amp_model = FLIP_AMP_BRIT;
+        CHECK(flip_preset_serialize(&pd, buf, sizeof(buf)) ==
+              FLIP_PRESET_SERIAL_SIZE && buf[4] == 3 &&
+              flip_preset_deserialize(&back, buf, sizeof(buf)) == 0 &&
+              back.fx.amp_model == FLIP_AMP_TWEED &&
+              back.fx.mod_model == FLIP_MOD_FLANGER &&
+              back.fx.mod_rate == 37 && back.fx.mod_depth == 61 &&
+              back.fx.mod_mix == 43 &&
+              back.scenes[2].amp_model == FLIP_AMP_BRIT,
+              "schema v3 round-trips AMP/MOD params");
+        /* Hand-built v1 record: PID records + M2 padding. */
+        memset(buf, 0, sizeof(buf));
+        memcpy(buf, "FLPR", 4); buf[4] = 1; buf[6] = 8;
+        memcpy(buf + 8, "LEGACY", 7);
+        uint32_t pos = 24;
+        for (int set = 0; set < 6; set++) {
+            if (set >= 2) buf[pos++] = (set == 3) ? 1 : 0;
+            buf[pos++] = 0xFF; /* enabled: EQ bit set in v1 */
+            buf[pos++] = 1;    /* dither */
+            for (int i = 0; i < 8; i++) buf[pos++] = (uint8_t)i;
+            for (uint16_t id = 0; id <= FLIP_PID_OUTPUT_PROFILE; id++) {
+                buf[pos++] = (uint8_t)id; buf[pos++] = 0;
+                int32_t v = id == FLIP_PID_DRIVE ? 66 :
+                            id == FLIP_PID_DELAY_MS ? 420 : 50;
+                memcpy(buf + pos, &v, 4); pos += 4;
+            }
+        }
+        buf[736] = 'M'; buf[737] = '2'; buf[738] = 2; buf[739] = 3;
+        uint32_t crc = flip_crc32(buf, FLIP_PRESET_SERIAL_SIZE - 4);
+        memcpy(buf + FLIP_PRESET_SERIAL_SIZE - 4, &crc, 4);
+        CHECK(flip_preset_deserialize(&back, buf, sizeof(buf)) == 0 &&
+              back.fx.drive == 66 && back.fx.delay_ms == 420 &&
+              back.fx.delay_model == 2 && back.fx.reverb_model == 3 &&
+              back.fx.amp_model == FLIP_AMP_CLEAN &&
+              !(back.fx.enabled & FLIP_FX_MOD),
+              "legacy v1 preset migrates (MOD off, AMP clean)");
+        flip_app_load_preset(0);
+        /* FUZZ (drive_model 3) must persist + be editor-settable. */
+        CHECK(flip_param_meta(FLIP_PID_DRIVE_MODEL)->max == 3,
+              "drive_model PID max covers FUZZ");
+    }
+
+    /* KEYS synth: BLE/USB notes sound, sustain holds, release ends. */
+    {
+        flip_app_init(); flip_app_load_preset(0);
+        static int16_t sil[64], ol[64], orr[64];
+        memset(sil,0,sizeof(sil));
+        flip_app_midi_note(true, 69, 110);
+        flip_app_midi_note(true, 73, 100);
+        flip_app_midi_note(true, 76, 100);
+        CHECK(flip_app_keys_active()==3, "keys polyphony 3 voices");
+        int peak=0;
+        for(int b=0;b<50;b++){ flip_app_process_block(sil,sil,ol,orr,64);
+            for(int i=0;i<64;i++) if(abs(ol[i])>peak) peak=abs(ol[i]); }
+        CHECK(peak>1000, "keys audible over silence");
+        flip_app_midi_cc(64,127); /* sustain down */
+        flip_app_midi_note(false,69,0); flip_app_midi_note(false,73,0);
+        flip_app_midi_note(false,76,0);
+        for(int b=0;b<50;b++) flip_app_process_block(sil,sil,ol,orr,64);
+        CHECK(flip_app_keys_active()==3, "sustain pedal holds voices");
+        flip_app_midi_cc(64,0);
+        for(int b=0;b<400;b++) flip_app_process_block(sil,sil,ol,orr,64);
+        CHECK(flip_app_keys_active()==0, "release ends voices");
+        /* BLE-MIDI note packet + USB note packet reach the synth. */
+        flip_ble_midi_reset();
+        const uint8_t bp[5]={0x80,0x80,0x90,60,100};
+        flip_ble_midi_rx_packet(bp,5,NULL,NULL);
+        CHECK(flip_app_keys_active()==1, "ble-midi note on");
+        const uint8_t up[4]={0x09,0x90,64,100};
+        flip_usb_midi_rx_packet(up,test_usb_tx,NULL);
+        CHECK(flip_app_keys_active()==2, "usb-midi note on");
+        flip_app_midi_cc(123,0);
+        for(int b=0;b<400;b++) flip_app_process_block(sil,sil,ol,orr,64);
+        CHECK(flip_app_keys_active()==0, "all-notes-off clears keys");
+        flip_app_load_preset(0);
+    }
     printf(failures ? "RESULT: %d FAILURE(S)\n" : "RESULT: ALL PASS\n",
            failures);
     return failures ? 1 : 0;

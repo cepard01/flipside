@@ -433,6 +433,10 @@ pub struct Usb {
     out_q: VecDeque<[u8; 4]>,
     in_q: VecDeque<[u8; 4]>,
     rx_sysex: Vec<u8>,
+    /// SysEx reassembly for the report's midi_received decode
+    /// (separate from rx_sysex, which midi_take owns: decoding
+    /// each packet against a clone lost multi-packet SysEx).
+    report_sysex: Vec<u8>,
     /// USB audio: the rate to record at (`audio_record`), the stream found, where it is.
     audio_want: Option<u32>,
     pub audio_stream: Option<AudioStream>,
@@ -532,6 +536,7 @@ impl Usb {
         self.probe = old.probe;
         self.probe_errors = std::mem::take(&mut old.probe_errors);
         self.midi_received = std::mem::take(&mut old.midi_received);
+        self.report_sysex = std::mem::take(&mut old.report_sysex);
         (self.audio_out_packets, self.audio_out_ack, self.audio_out_nak,
          self.audio_out_stall, self.audio_out_bytes) =
             (old.audio_out_packets, old.audio_out_ack, old.audio_out_nak,
@@ -1440,10 +1445,12 @@ impl Usb {
                 for p in d.chunks_exact(4) {
                     self.in_q.push_back([p[0], p[1], p[2], p[3]]);
                     let mut msgs = Vec::new();
-                    // decode a copy for the report; in_q stays the
-                    // front end's to drain via midi_take
-                    let mut sx = self.rx_sysex.clone();
+                    // decode for the report with its own reassembly
+                    // state; in_q stays the front end's to drain via
+                    // midi_take (which decodes again, independently)
+                    let mut sx = std::mem::take(&mut self.report_sysex);
                     midi_from_packet(&[p[0], p[1], p[2], p[3]], &mut sx, &mut msgs);
+                    self.report_sysex = sx;
                     for m in msgs {
                         if self.midi_received.len() < 32 {
                             self.midi_received.push(m);

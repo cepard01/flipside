@@ -808,9 +808,11 @@ int flip_hal_init(void)
     return 0;
 }
 
+void flip_usb_jieli_stop(void); /* hal/flip_usb_jieli.c */
 void flip_hal_deinit(void)
 {
     if (!hal_initialized) return;
+    flip_usb_jieli_stop();
     flip_audio_stop();
     fm1_wdt_stop();
     hal_initialized = false;
@@ -843,6 +845,22 @@ int flip_hal_run(void)
             static const int8_t lut[16] = {0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0};
             encoder_delta += lut[(last_pc << 2) | pc];
             last_pc = pc;
+        }
+
+        /* USB device service (poll-driven, main-loop context):
+         * one poll per iteration, plus a bounded 1 ms-step window
+         * while enumeration/replies are in flight, so a control
+         * transfer completes in milliseconds instead of one step
+         * per ~150 ms UI render. Audio ISR preempts throughout. */
+        flip_hal_usb_poll();
+        if (flip_hal_usb_needs_service()) {
+            uint32_t start = flip_hal_ms();
+            while (flip_hal_usb_needs_service() &&
+                   (uint32_t)(flip_hal_ms() - start) < 25u) {
+                uint32_t t = flip_hal_ms();
+                while (flip_hal_ms() == t) flip_hal_wdt_feed();
+                flip_hal_usb_poll();
+            }
         }
 
         if (flip_app_main_iter() < 0) break;

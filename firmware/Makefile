@@ -55,10 +55,11 @@ HOST_SRCS := \
 	$(APPDIR)/flip_store_hal.c \
 	$(APPDIR)/flip_bank.c \
 	$(APPDIR)/flip_control.c \
-	$(APPDIR)/flip_proto.c \
+	$(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
+	$(APPDIR)/flip_ble_midi.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
-	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
+	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
 	$(EMUDIR)/flip_emu.c
 
 HOST_OBJS := $(patsubst %.c,$(BUILDDIR)/host/%.o,$(HOST_SRCS))
@@ -100,11 +101,12 @@ CROSS_SRCS := \
 	$(APPDIR)/flip_store_hal.c \
 	$(APPDIR)/flip_bank.c \
 	$(APPDIR)/flip_control.c \
-	$(APPDIR)/flip_proto.c \
+	$(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
+	$(APPDIR)/flip_ble_midi.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
-	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
-	hal/hal_jieli.c
+	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
+	hal/hal_jieli.c hal/flip_usb_jieli.c
 
 CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS)) \
               $(BUILDDIR)/cross/hal/crt0.o
@@ -168,8 +170,9 @@ $(BUILDDIR)/cross/hal/crt0.o: hal/crt0.S
 TEST_BIN := $(BUILDDIR)/flip_test
 TEST_SRCS := $(APPDIR)/flip_app.c $(APPDIR)/flip_store.c \
              $(APPDIR)/flip_store_hal.c $(APPDIR)/flip_bank.c \
-             $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
-             $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
+             $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
+	$(APPDIR)/flip_ble_midi.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
+             $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
              tests/flip_test.c
 
 $(TEST_BIN): $(TEST_SRCS)
@@ -205,8 +208,9 @@ SCRIPT_BIN := $(BUILDDIR)/flip_scripted_input_test
 SCRIPT_SRCS := $(HOST_SRCS) tests/flip_scripted_input_test.c
 $(SCRIPT_BIN): $(SCRIPT_SRCS)
 	@$(MKDIR) $(dir $@)
-	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(SCRIPT_SRCS) \
-	    $(HOST_LDFLAGS)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN \
+	    -UFLIP_GIT_HASH -DFLIP_GIT_HASH=\"test\" \
+	    -o $@ $(SCRIPT_SRCS) $(HOST_LDFLAGS)
 
 # Preset bank wired into the app: save/navigation/reboot/corruption/
 # power-loss through the real emulator flash.
@@ -234,6 +238,7 @@ test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN)
 	./$(BANK_APP_BIN)
 	./$(PARITY_BIN)
 	python3 tools/test_make_fwsc.py
+	python3 tools/test_flash_plan.py
 	@python3 -c "import wave,math,struct; w=wave.open('$(BUILDDIR)/di_test.wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(44100); w.writeframes(b''.join(struct.pack('<h',int(12000*math.sin(2*math.pi*110*i/44100)*math.exp(-i/22050))) for i in range(22050))); w.close()"
 	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render1.wav --preset 1 > $(BUILDDIR)/render1.log
 	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render2.wav --preset 1 > $(BUILDDIR)/render2.log
@@ -262,7 +267,9 @@ $(STORE_HAL_SAN_BIN): $(STORE_HAL_SRCS)
 SCRIPT_SAN_BIN := $(BUILDDIR)/flip_scripted_input_test_san
 $(SCRIPT_SAN_BIN): $(SCRIPT_SRCS)
 	@$(MKDIR) $(dir $@)
-	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN \
+	    -UFLIP_GIT_HASH -DFLIP_GIT_HASH=\"test\" \
+	    -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(SCRIPT_SRCS) $(HOST_LDFLAGS)
 BANK_APP_SAN_BIN := $(BUILDDIR)/flip_bank_app_test_san

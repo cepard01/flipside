@@ -25,6 +25,7 @@
 
 #include "flip_hal.h"
 #include "flip_app.h"
+#include "flip_ble_midi.h"
 #include "flip_emu.h"
 
 #include <stdio.h>
@@ -769,6 +770,14 @@ static int emu_dump_ppm(const char *path)
  * per UI frame (~60 fps windowed, every iteration headless), push
  * the framebuffer, until Esc/window close, the app asks to exit
  * (flip_app_main_iter < 0), or the --frames limit is reached. */
+/* USB: the host emulator has no cable/host model, so the honest
+ * state is OFF and polling is a no-op. Enumeration is proven by
+ * running the chip binary in the Pocket AMP emulator instead
+ * (emulator/tools/flipside-usb-check.py). */
+flip_usb_state_t flip_hal_usb_state(void) { return FLIP_USB_OFF; }
+void flip_hal_usb_poll(void) { }
+bool flip_hal_usb_needs_service(void) { return false; }
+
 int flip_hal_run(void)
 {
     if (!emu_initialized) return -1; /* init first: contract */
@@ -777,6 +786,7 @@ int flip_hal_run(void)
     while (emu_running) {
         if (!emu_headless && emu_dpy) emu_pump_events();
         emu_audio_pump();
+        flip_hal_usb_poll();
 
         uint32_t now_ms = flip_hal_ms();
         if (emu_headless || now_ms - last_ms >= 16) { /* ~60 fps UI */
@@ -1167,25 +1177,145 @@ static int emu_dump_screens(const char *dir)
         { "settings", { FLIP_BTN_HOME, 0, 0 } },
         { "stage",    { FLIP_BTN_HOME, 0, 0 } },
         { "presets",  { FLIP_BTN_HOME, 0, 0 } },
+        { "global-eq", { FLIP_BTN_HOME, 0, 0 } },
+        { "setlist",  { FLIP_BTN_HOME, 0, 0 } },
+        { "connect",  { FLIP_BTN_HOME, 0, 0 } },
+        { "system",   { FLIP_BTN_HOME, 0, 0 } },
     };
+    /* Extra gate frames after the walk: unsaved dialog, rename
+     * (long PUSH), DLY model list (HOME enc=block, PUSH=model). */
     for (size_t i = 0; i < sizeof(walk) / sizeof(walk[0]); i++) {
         for (int t = 0; t < 3 && walk[i].taps[t]; t++)
             if (flip_emu_gesture_tap(walk[i].taps[t]) < 0)
                 return -1;
+        if (strcmp(walk[i].name, "setlist") == 0) {
+            /* Ordered list with a live position for the frame. */
+            const uint8_t entries[5] = { 0, 2, 1, 3, 5 };
+            (void)flip_app_setlist_set(entries, 5, false);
+            flip_app_setlist_step(1); /* active, pos 1, P03 */
+        }
+        if (strcmp(walk[i].name, "global-eq") == 0) {
+            /* Non-flat curve so the frame shows bars both ways. */
+            flip_global_eq_t eq = { .enabled = true,
+                .gain_x2 = { 8, 4, -6, 6, 10 } };
+            flip_app_set_global_eq(&eq, false);
+        }
         flip_app_main_iter();
         char path[512];
         snprintf(path, sizeof(path), "%s/%s.ppm", dir, walk[i].name);
         if (emu_dump_ppm(path) < 0) return -1;
         flip_log("emu: screen %s mode %d -> %s\n", walk[i].name,
                  (int)flip_app_ui_mode(), path);
+        if (strcmp(walk[i].name, "setlist") == 0)
+            flip_app_load_preset(0); /* restore for extra frames */
+    }
+    {
+        char path[512];
+        (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* -> HOME */
+        (void)flip_emu_gesture_encoder(1); /* DRIVE -> AMP block */
+        (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* MODEL AMP */
+        flip_app_main_iter();
+        snprintf(path, sizeof(path), "%s/model-amp.ppm", dir);
+        if (emu_dump_ppm(path) < 0) return -1;
+        (void)flip_emu_gesture_tap(FLIP_BTN_PARA); /* next: MOD */
+        flip_app_main_iter();
+        snprintf(path, sizeof(path), "%s/model-mod.ppm", dir);
+        if (emu_dump_ppm(path) < 0) return -1;
+        (void)flip_emu_gesture_tap(FLIP_BTN_PARA); /* next: CAB */
+        flip_app_main_iter();
+        snprintf(path, sizeof(path), "%s/model-cab.ppm", dir);
+        if (emu_dump_ppm(path) < 0) return -1;
+        (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* apply, HOME */
+        (void)flip_emu_gesture_encoder(1); /* AMP -> MOD block */
+        (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* CHAIN */
+        (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* PARAM MOD */
+        flip_app_main_iter();
+        snprintf(path, sizeof(path), "%s/param-mod.ppm", dir);
+        if (emu_dump_ppm(path) < 0) return -1;
+        (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* back CHAIN */
+        (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* TUNER */
+        /* Walk HOME cycle back to HOME for the dialog frames
+         * (TUNER..SYSTEM = 11 taps). */
+        for (int k = 0; k < 11; k++)
+            (void)flip_emu_gesture_tap(FLIP_BTN_HOME);
+        (void)flip_emu_gesture_tap(FLIP_BTN_PLUS); /* dirty */
+        (void)flip_emu_gesture_tap(FLIP_BTN_RIGHT); /* dialog */
+        flip_app_main_iter();
+        snprintf(path, sizeof(path), "%s/dialog.ppm", dir);
+        if (emu_dump_ppm(path) < 0) return -1;
+        (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* cancel */
+        (void)flip_emu_gesture_hold(FLIP_BTN_PUSH, 700); /* rename */
+        flip_app_main_iter();
+        snprintf(path, sizeof(path), "%s/rename.ppm", dir);
+        if (emu_dump_ppm(path) < 0) return -1;
+        (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* cancel */
+        (void)flip_emu_gesture_encoder(4); /* DRIVE -> DLY block */
+        (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* MODEL */
+        flip_app_main_iter();
+        snprintf(path, sizeof(path), "%s/model-dly.ppm", dir);
+        if (emu_dump_ppm(path) < 0) return -1;
+        (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* apply, HOME */
+        (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* CHAIN */
+        (void)flip_emu_gesture_encoder(-4); /* MASTER -> MOD row */
+        (void)flip_emu_gesture_hold(FLIP_BTN_PUSH, 700); /* move */
+        flip_app_main_iter();
+        snprintf(path, sizeof(path), "%s/chain-move.ppm", dir);
+        if (emu_dump_ppm(path) < 0) return -1;
     }
     return 0;
+}
+
+
+/* Virtual BLE peer check (--ble-check): inject BLE-MIDI packets
+ * through the real decoder (no radio exists; see
+ * flip_ble_midi.h) and verify Chocolate Plus CC20-23,
+ * expression CC11, PC and malformed counting end to end. */
+static void emu_ble_tx(void *ctx, const uint8_t *pkt, uint16_t len)
+{
+    (void)ctx;
+    printf("emu: ble tx");
+    for (uint16_t i = 0; i < len; i++) printf(" %02x", pkt[i]);
+    printf("\n");
+}
+static int emu_ble_check(void)
+{
+    uint8_t pkt[8];
+    flip_ble_midi_reset();
+    flip_app_load_preset(1);
+    /* CC21 press = footswitch B (preset +): P02 -> P03. */
+    int n = flip_ble_midi_encode_cc(21, 127, pkt, sizeof(pkt));
+    flip_ble_midi_rx_packet(pkt, (uint16_t)n, emu_ble_tx, NULL);
+    bool ok = flip_preset_slot == 2;
+    /* CC20 press = footswitch A (preset -): back to P02. */
+    n = flip_ble_midi_encode_cc(20, 127, pkt, sizeof(pkt));
+    flip_ble_midi_rx_packet(pkt, (uint16_t)n, emu_ble_tx, NULL);
+    ok = ok && flip_preset_slot == 1;
+    /* Expression CC11 full -> assigned PID (MASTER) at max. */
+    n = flip_ble_midi_encode_cc(11, 127, pkt, sizeof(pkt));
+    flip_ble_midi_rx_packet(pkt, (uint16_t)n, emu_ble_tx, NULL);
+    ok = ok && flip_app_current_preset()->fx.master == 100;
+    /* PC 4 -> P05; garbage packet counted malformed. */
+    n = flip_ble_midi_encode_pc(4, pkt, sizeof(pkt));
+    flip_ble_midi_rx_packet(pkt, (uint16_t)n, emu_ble_tx, NULL);
+    const uint8_t garbage[3] = { 0x00, 0x80, 0xB0 };
+    flip_ble_midi_rx_packet(garbage, sizeof(garbage),
+                            emu_ble_tx, NULL);
+    const flip_ble_midi_stats_t *st = flip_ble_midi_stats();
+    ok = ok && flip_preset_slot == 4 && st->cc == 3 && st->pc == 1 &&
+         st->malformed == 1;
+    printf("emu: ble-check %s (rx %u cc %u pc %u malformed %u, "
+           "radio UNVERIFIED, virtual peer only)\n",
+           ok ? "PASS" : "FAIL", (unsigned)st->rx_packets,
+           (unsigned)st->cc, (unsigned)st->pc,
+           (unsigned)st->malformed);
+    return ok ? 0 : 1;
 }
 
 int main(int argc, char **argv)
 {
     const char *di_path = NULL, *render_path = NULL;
     const char *dump_screens_dir = NULL;
+    bool ble_check = false;
     int render_preset = -1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--di") == 0 && i + 1 < argc)
@@ -1194,6 +1324,7 @@ int main(int argc, char **argv)
             render_path = argv[++i];
         else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc)
             render_preset = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ble-check") == 0) ble_check = true;
         else if (strcmp(argv[i], "--headless") == 0) emu_headless = true;
         else if (strcmp(argv[i], "--no-audio") == 0) emu_no_audio = true;
         else if (strcmp(argv[i], "--tone") == 0) emu_tone = true;
@@ -1206,7 +1337,7 @@ int main(int argc, char **argv)
         else {
             fprintf(stderr, "usage: %s [--headless] [--frames N] "
                     "[--dump-frame out.ppm] [--tone] [--no-audio] "
-                    "[--dump-screens dir] [--di in.wav --render out.wav [--preset N]]\n",
+                    "[--dump-screens dir] [--ble-check] [--di in.wav --render out.wav [--preset N]]\n",
                     argv[0]);
             return 2;
         }
@@ -1226,6 +1357,12 @@ int main(int argc, char **argv)
     }
 
     flip_app_init();
+
+    if (ble_check) {
+        int rc = emu_ble_check();
+        flip_hal_deinit();
+        return rc;
+    }
 
     flip_audio_setup(emu_audio_adapter, NULL, FLIP_SAMPLE_RATE,
                      FLIP_BLOCK_SIZE);

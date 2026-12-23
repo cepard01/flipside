@@ -16,10 +16,10 @@
  * press opens the chain list, encoder moves selection in CHAIN,
  * knob PUSH enters edit mode (PARAM screen), VOL+/- steps of
  * exactly 5, edit marks the preset dirty, held buttons fire once.
- * Remaining divergences pinned below: HOME cycles 8 top modes
- * (9-screen UI spec) instead of toggling back, PARA is a legacy
- * emulator-only next-preset alias (no chip pin, ignored in CHAIN),
- * the encoder quick-edits in PLAY (no select mode there), saving
+ * Remaining divergences pinned below: HOME cycles 13 top modes
+ * (16 screens) instead of toggling back, PARA is a legacy
+ * emulator-only alias (opens MODEL in CHAIN), the encoder
+ * selects a block in HOME/STAGE/CHAIN and PUSH opens MODEL, saving
  * is an explicit LEFT+RIGHT chord inside CHAIN (in PLAY the chord
  * is just navigation), VOL+/- edits the preset MASTER parameter
  * (dirty, overlay shows the preset percent) while the volume pot
@@ -56,7 +56,7 @@ static void tap(uint32_t button)
 }
 static void go_home(void)
 {
-    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++)
+    for (int i = 0; i < 16 && flip_app_ui_mode() != UI_HOME; i++)
         tap(FLIP_BTN_HOME);
 }
 static void boot(void)
@@ -106,16 +106,20 @@ int main(void)
     /* Navigation discards unsaved edits and clears dirty, and
      * stays on PLAY. */
     int drive_clean = flip_app_param_value(FLIP_PARAM_DRIVE);
-    step(0, 3);
+    flip_app_edit_param(3); step(0, 0);
     CHECK(flip_app_preset_dirty() &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == drive_clean + 3,
-          "PLAY encoder quick-edit applies and marks dirty");
-    tap(FLIP_BTN_RIGHT);
+          "edit applies and marks dirty");
+    tap(FLIP_BTN_RIGHT); /* unsaved dialog, not silent discard */
+    CHECK(flip_app_ui_stub()->dialog == 1 && flip_preset_slot == 0,
+          "DIVERGENCE: unsaved dialog guards navigation");
+    step(0, 1); /* Discard */
+    tap(FLIP_BTN_PUSH);
     tap(FLIP_BTN_LEFT);
     CHECK(!flip_app_preset_dirty() &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == drive_clean &&
           flip_app_screen() == FLIP_SCREEN_PLAY,
-          "navigation discards unsaved edit, stays in PLAY");
+          "dialog discard drops edit, stays in PLAY");
     /* HOME toggles the chain list, never navigates; PARA and
      * LEFT/RIGHT do not navigate inside CHAIN. */
     tap(FLIP_BTN_HOME);
@@ -236,8 +240,8 @@ int main(void)
     for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++)
         values0[i] = flip_app_param_value(i);
     /* Stage A (mockup semantics): the CHAIN encoder moves the
-     * BLOCK row (DRIVE row 2 -> CAB row 5); EQ/CAB have no
-     * editable param, so the parameter selection stays. L/R
+     * BLOCK row (DRIVE row 2 -> CAB row 5); CAB has no editable
+     * param, so selection stays; MOD primary is MOD MIX. L/R
      * still moves the parameter one entry per tap. */
     step(0, 3);
     CHECK(flip_app_ui_stub()->chain_sel == 5 &&
@@ -246,12 +250,14 @@ int main(void)
     step(0, -1);
     CHECK(flip_app_ui_stub()->chain_sel == 4,
           "encoder -1 moves block row back exactly one entry");
+    CHECK(flip_app_selected_param() == FLIP_PARAM_MOD_MIX,
+          "encoder to MOD selects its primary (MOD MIX)");
     tap(FLIP_BTN_RIGHT);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_BASS &&
-          flip_app_ui_stub()->chain_sel == 3,
+    CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE &&
+          flip_app_ui_stub()->chain_sel == 2,
           "RIGHT moves parameter, block row follows");
     tap(FLIP_BTN_LEFT);
-    CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE,
+    CHECK(flip_app_selected_param() == FLIP_PARAM_MOD_MIX,
           "LEFT/RIGHT move parameter one entry per tap");
     bool values_kept = true;
     for (uint8_t i = 0; i < FLIP_PARAM_COUNT; i++)
@@ -260,23 +266,24 @@ int main(void)
           "selection alone changes no value, stays clean");
     /* Full block cycle (9 rows) wraps; LEFT param wraps. */
     step(0, 9);
-    CHECK(flip_app_ui_stub()->chain_sel == 2 &&
-          flip_app_selected_param() == FLIP_PARAM_DRIVE,
+    CHECK(flip_app_ui_stub()->chain_sel == 4 &&
+          flip_app_selected_param() == FLIP_PARAM_MOD_MIX,
           "block row wraps after a full encoder cycle");
+    tap(FLIP_BTN_RIGHT); /* MOD MIX -> DRIVE (wrap) */
     tap(FLIP_BTN_LEFT);
     CHECK(flip_app_selected_param() == FLIP_PARAM_COUNT - 1 &&
-          flip_app_ui_stub()->chain_sel == 8,
-          "parameter selection wraps first -> last (MASTER row)");
+          flip_app_ui_stub()->chain_sel == 4,
+          "parameter selection wraps first -> last (MOD row)");
     /* Extreme encoder deltas clamp to +-1000 steps, then wrap
      * over 9 rows (1000 % 9 == 1) and can never overflow. */
-    step(0, INT32_MAX);
-    CHECK(flip_app_ui_stub()->chain_sel == 0 &&
-          flip_app_selected_param() == FLIP_PARAM_GATE &&
+    step(0, INT32_MAX); /* row 4 + 1 (1000 % 9) = CAB, sel stays */
+    CHECK(flip_app_ui_stub()->chain_sel == 5 &&
+          flip_app_selected_param() == FLIP_PARAM_MOD_MIX &&
           !flip_app_preset_dirty(),
           "encoder slam in SELECT clamps/wraps safely, no edit");
     step(0, INT32_MIN);
-    CHECK(flip_app_ui_stub()->chain_sel == 8 &&
-          flip_app_selected_param() == FLIP_PARAM_MASTER,
+    CHECK(flip_app_ui_stub()->chain_sel == 4 &&
+          flip_app_selected_param() == FLIP_PARAM_MOD_MIX,
           "negative encoder slam in SELECT clamps/wraps safely");
     /* Every selectable entry has a distinct non-empty label. */
     bool labels_ok = true;
@@ -296,24 +303,30 @@ int main(void)
     boot();
     int drive0 = flip_app_param_value(FLIP_PARAM_DRIVE);
     uint32_t frame_clean = flip_emu_frame_hash();
-    step(0, 1);
-    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == drive0 + 1 &&
+    step(0, 1); /* HOME encoder selects next block (mockup) */
+    CHECK(flip_app_ui_stub()->chain_sel == 3 &&
           flip_app_screen() == FLIP_SCREEN_PLAY,
-          "DIVERGENCE: PLAY encoder quick-edits, no select mode");
+          "DIVERGENCE: PLAY encoder selects block");
+    step(0, -1);
+    flip_app_edit_param(1); step(0, 0);
     CHECK(flip_app_selected_param() == FLIP_PARAM_DRIVE,
-          "quick-edit never moves selection");
+          "block select returns to DRIVE param");
     CHECK(flip_app_preset_dirty() &&
           flip_emu_frame_hash() != frame_clean,
           "dirty marker appears on first edit");
-    step(0, -1);
+    flip_app_edit_param(-1); step(0, 0);
     CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == drive0 &&
           flip_app_preset_dirty(),
           "editing back to the original value stays dirty until save");
     tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_mode() == UI_MODEL,
+          "DIVERGENCE: PUSH in PLAY opens MODEL of selected block");
+    tap(FLIP_BTN_HOME); /* MODEL -> CHAIN */
+    tap(FLIP_BTN_PUSH); /* CHAIN -> PARAM */
     CHECK(flip_app_screen() == FLIP_SCREEN_CHAIN &&
           flip_app_edit_mode() == FLIP_MODE_EDIT &&
           flip_app_selected_param() == FLIP_PARAM_DRIVE,
-          "PUSH in PLAY opens CHAIN EDIT on selected parameter");
+          "PUSH in CHAIN opens PARAM EDIT on selected parameter");
     step(0, 5);
     CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == drive0 + 5 &&
           flip_app_selected_param() == FLIP_PARAM_DRIVE,
@@ -349,10 +362,10 @@ int main(void)
     step(FLIP_BTN_PUSH, 2);
     step(0, 0);
     /* Stage A: encoder in SELECT moves block rows (DRIVE row 2
-     * -> EQ row 4); EQ has no param, selection stays DRIVE. */
+     * -> MOD row 4); MOD primary MOD MIX becomes selected. */
     CHECK(flip_app_edit_mode() == FLIP_MODE_SELECT &&
           flip_app_ui_stub()->chain_sel == 4 &&
-          flip_app_selected_param() == sel_before &&
+          flip_app_selected_param() == FLIP_PARAM_MOD_MIX &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == drive_before,
           "same-frame PUSH+encoder selects block in SELECT mode");
     /* Same-frame HOME+encoder acts on the new screen: CHAIN
@@ -366,6 +379,11 @@ int main(void)
           flip_app_param_value(FLIP_PARAM_DRIVE) == drive_before,
           "DIVERGENCE: HOME cycles to TUNER, encoder inert");
     go_home();
+    tap(FLIP_BTN_HOME); /* CHAIN */
+    /* Deferred HOME + encoder moved DRIVE -> AMP; reselect. */
+    while (flip_app_selected_param() != FLIP_PARAM_DRIVE)
+        tap(FLIP_BTN_LEFT);
+    tap(FLIP_BTN_PUSH); /* PARAM on DRIVE */
     /* Edit clamps at the parameter rails, neighbours untouched. */
     int bass0 = flip_app_param_value(FLIP_PARAM_BASS);
     step(0, 100000);
@@ -376,10 +394,8 @@ int main(void)
     CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 0,
           "encoder slam clamps at 0");
     /* DELAY MS edits in 10 ms detents, clamped 30..900. */
-    tap(FLIP_BTN_HOME);
     while (flip_app_selected_param() != FLIP_PARAM_DELAY_MS)
-        step(0, 1);
-    tap(FLIP_BTN_PUSH);
+        tap(FLIP_BTN_RIGHT);
     int delay0 = flip_app_param_value(FLIP_PARAM_DELAY_MS);
     step(0, 2);
     CHECK(flip_app_param_value(FLIP_PARAM_DELAY_MS) == delay0 + 20,
@@ -480,15 +496,14 @@ int main(void)
      * chord is just navigation; entering CHAIN with the chord
      * already held does not save. */
     boot();
-    step(0, 4);
+    flip_app_edit_param(4); step(0, 0);
     CHECK(flip_app_preset_dirty(), "edit before save is dirty");
-    int drive_edited = flip_app_param_value(FLIP_PARAM_DRIVE);
-    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* PLAY: nav edges */
+    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* PLAY: nav edge */
     step(0, 0);
-    CHECK(flip_preset_slot == 0 && !flip_app_preset_dirty() &&
-          flip_app_param_value(FLIP_PARAM_DRIVE) == drive_edited - 4,
-          "DIVERGENCE: PLAY chord navigates/discards, never saves");
-    step(0, 4); /* re-apply the discarded edit */
+    CHECK(flip_preset_slot == 0 && flip_app_ui_stub()->dialog == 1 &&
+          flip_app_preset_dirty(),
+          "DIVERGENCE: PLAY chord opens unsaved dialog, never saves");
+    tap(FLIP_BTN_HOME); /* cancel dialog, edits kept */
     tap(FLIP_BTN_HOME); /* CHAIN SELECT */
     uint8_t sel_chord = flip_app_selected_param();
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
@@ -521,13 +536,14 @@ int main(void)
      * quick-edit there still holding it, enter CHAIN still
      * holding it -- release and press again inside CHAIN. */
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* chord held in PARAM */
-    for (int i = 0; i < 9 && flip_app_ui_mode() != UI_HOME; i++) {
+    for (int i = 0; i < 16 && flip_app_ui_mode() != UI_HOME; i++) {
         step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT | FLIP_BTN_HOME, 0);
         step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     }
     CHECK(flip_app_ui_mode() == UI_HOME,
           "HOME cycle with chord held reaches HOME screen");
-    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 3); /* quick-edit, held */
+    flip_app_edit_param(3); /* edit while chord held */
+    step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     CHECK(flip_app_preset_dirty(), "edit with chord held in HOME");
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT | FLIP_BTN_HOME, 0);
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* still held in CHAIN */
@@ -577,13 +593,13 @@ int main(void)
           replay_mode[0] == replay_mode[1],
           "stock-trace replay is deterministic");
     /* Stage A divergence: encoder moves blocks, so +3/-1 from
-     * DRIVE lands on EQ and PUSH opens its MODEL list (EQ has
-     * no editable parameter yet) instead of CHAIN EDIT. */
+     * DRIVE lands on MOD and PUSH opens PARAM on MOD MIX,
+     * encoder +2 edits it (CHAIN EDIT, not MODEL). */
     CHECK(replay_slot[0] == 0 &&
-          replay_sel[0] == FLIP_PARAM_DRIVE &&
+          replay_sel[0] == FLIP_PARAM_MOD_MIX &&
           replay_screen[0] == FLIP_SCREEN_CHAIN &&
-          replay_mode[0] == FLIP_MODE_SELECT,
-          "replay lands in EQ MODEL list (block semantics)");
+          replay_mode[0] == FLIP_MODE_EDIT,
+          "replay lands in MOD PARAM edit (block semantics)");
 
     flip_emu_set_virtual_clock(false);
     printf(failures ? "RESULT: %d FAILURES\n"

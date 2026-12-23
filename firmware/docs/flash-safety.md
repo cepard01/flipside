@@ -152,6 +152,17 @@ until real-hardware flashing is explicitly cleared:
 
 ---
 
+## Dry-run planner (exists today, writes nothing)
+
+`tools/flash_plan.py --backup1 A --backup2 B --image app.bin`
+machine-checks the plan before any future write: both backups
+exactly 1 MiB and byte-identical (SHA-256 printed), image inside
+the app area and ending before the preset bank (bank preservation
+is not implemented, so overlap is refused), no head/protected
+region touched, sector erase list printed. It has no write mode
+and no device access; a passing dry run is not permission to
+flash. Tests: `tools/test_flash_plan.py` (in `make test`).
+
 ## Checklist before any future real flash
 
 Every box, every time. If any item cannot be checked, do not flash.

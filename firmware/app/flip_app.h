@@ -5,13 +5,13 @@
  * flip_app.h — Application: presets, parameter editing, UI, audio
  * Open-source firmware for M-VAVE / Donner Pocket AMP (JieLi AC791N / pi32v2)
  *
- * UI: eleven screens (ui_mode_t below; docs/ui-foundation.md).
+ * UI: sixteen screens (ui_mode_t below; docs/ui-foundation.md).
  * Faithful-mockup plan: stage 0 foundation (2bpp Archivo/Plex
  * fonts, exact tokens, status bar/topbar/hint pill), stage 1
- * HOME and stage A lists (CHAIN blocks, PRESETS, MODEL,
- * SETTINGS) landed 2026-12-23; PARAM/TUNER/METRO/LOOPER/
- * SCENE/STAGE bodies still use the legacy 5x7 font until
- * their stage.
+ * HOME, stage A lists (CHAIN blocks, PRESETS, MODEL,
+ * SETTINGS), stage B PARAM and stage C TUNER/METRO/LOOPER/
+ * SCENE/STAGE landed 2026-12-23; every screen renders in the
+ * foundation system (legacy 5x7 font removed).
  * HOME (boot) is the play screen, CHAIN the block list,
  * PRESETS the 40-slot list, MODEL the per-block model list,
  * PARAM the large-value editor; TUNER (autocorrelation pitch)
@@ -26,19 +26,25 @@
  * Controls (emulator keys in parentheses):
  *   HOME (h)              cycle top modes HOME -> CHAIN -> TUNER
  *                         -> METRO -> LOOPER -> SCENE -> SETTINGS
- *                         -> STAGE -> PRESETS -> HOME; in PARAM
+ *                         -> STAGE -> PRESETS -> GLOBAL EQ
+ *                         -> SETLIST -> CONNECT -> SYSTEM
+ *                         -> HOME; in PARAM
  *                         or MODEL, HOME returns to CHAIN. (Divergence from the earlier
  *                         PLAY<->CHAIN toggle and from stock HOME:
  *                         first press still opens the chain list.)
- *   PUSH (Enter)          HOME/STAGE/CHAIN: open PARAM editor on
- *                         the selected parameter (EQ/CAB in
- *                         CHAIN open MODEL: no editable param);
- *                         PARAM/MODEL: back to CHAIN (MODEL
- *                         applies the picked drive model);
+ *   PUSH (Enter)          HOME/STAGE: open MODEL of the selected
+ *                         block (mockup semantics; short action
+ *                         on release, long-press >=600 ms opens
+ *                         RENAME); CHAIN: open PARAM editor
+ *                         (CAB opens MODEL: no editable param);
+ *                         PARAM: back to CHAIN; MODEL: apply
+ *                         model, back to the opening screen;
  *                         PRESETS: load slot, back to HOME;
  *                         TUNER: mute toggle;
  *                         METRO: tap tempo; LOOPER:
  *                         transport rec/play/overdub;
+ *                         GLOBAL EQ: on/off toggle;
+ *                         SETLIST: play entry (long: remove);
  *                         SCENE: next
  *                         scene (stub); SETTINGS: toggle edit.
  *   LEFT / RIGHT          HOME/STAGE: previous / next preset;
@@ -46,18 +52,24 @@
  *                         PRESETS: page -/+ 6 slots; MODEL:
  *                         toggle block on/off; METRO: BPM -/+ 1;
  *                         LOOPER: speed -/+ 5; SCENE: scene -/+;
+ *                         GLOBAL EQ: select band;
+ *                         SETLIST: move entry up/down;
  *                         SETTINGS: scroll.
  *   PARA (p)              HOME/STAGE: next preset (legacy
  *                         emulator alias; no PARA pin on chip);
  *                         CHAIN: open MODEL for the selected
  *                         block; MODEL: next block; PARAM on
- *                         DRIVE: cycle drive model; LOOPER:
+ *                         DRIVE: cycle drive model;
+ *                         GLOBAL EQ: reset flat;
+ *                         SETLIST: append current preset; LOOPER:
  *                         reverse toggle; ignored elsewhere.
- *   encoder (up/down)     HOME/STAGE quick-edit and PARAM: edit
- *                         the selected parameter; CHAIN: move
+ *   encoder (up/down)     HOME/STAGE/CHAIN: move block row
+ *                         (mockup enc=block); PARAM: edit
+ *                         the selected parameter;
  *                         block row (wraps); PRESETS: scroll
  *                         slots; MODEL: pick model; METRO: BPM;
- *                         LOOPER:
+ *                         GLOBAL EQ: edit band gain;
+ *                         SETLIST: scroll entries; LOOPER:
  *                         speed; SCENE: morph % (stub);
  *                         SETTINGS: scroll, or edit when editing.
  *   VOL- / VOL+ (- / +)   preset master -/+ 5, every screen
@@ -66,6 +78,13 @@
  *                         selection/nav suppressed while held).
  *                         Elsewhere the chord is just its two
  *                         navigation edges; save from CHAIN/PARAM.
+ *
+ * Long HOME (>=600 ms) opens the save menu (Save/Rename/
+ * Cancel); short HOME cycles on release. Preset change with
+ * unsaved edits opens the unsaved dialog (Save and switch /
+ * Discard / Cancel) instead of silently discarding. DRIVE,
+ * DLY (DIGITAL/ANALOG/TAPE/PING-PONG) and REV (HALL/ROOM/
+ * PLATE/SPRING) have real DSP models; MOD does not exist yet.
  *
  * Same-frame order is defined: save-chord latch, HOME, PUSH,
  * LEFT/RIGHT/PARA, VOL-/+, then the encoder in the resulting
@@ -91,7 +110,7 @@
  * Presets persist in the flash bank (flip_bank.h): boot/navigation
  * loads the stored record, falling back to the factory preset when
  * the slot is empty or corrupt. Edits are explicit-save only: an
- * unsaved edit (UI shows "*") is discarded by navigating away.
+ * unsaved edit (UI shows UNSAVED) guards navigation via dialog.
  * 40 user slots are exposed (P01..P40, stock user-slot parity);
  * only 4 factory voicings exist, so an empty/corrupt slot N falls
  * back to voicing N mod 4 (P01/P05/... CLEAN, P02/P06/... CRUNCH,
@@ -108,6 +127,7 @@
 #include "flip_fx.h"
 #include "flip_bank.h"
 #include "flip_tools.h"
+#include "flip_proto.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -134,6 +154,9 @@ enum {
     FLIP_PARAM_DELAY_MIX,
     FLIP_PARAM_REVERB_MIX,
     FLIP_PARAM_MASTER,
+    FLIP_PARAM_MOD_RATE,
+    FLIP_PARAM_MOD_DEPTH,
+    FLIP_PARAM_MOD_MIX,
     FLIP_PARAM_COUNT
 };
 
@@ -176,7 +199,8 @@ uint8_t flip_app_selected_param(void);
 typedef enum {
     UI_HOME = 0, UI_CHAIN, UI_PARAM, UI_TUNER, UI_METRO,
     UI_LOOPER, UI_SCENE, UI_SETTINGS, UI_STAGE, UI_PRESETS,
-    UI_MODEL, UI_MODE_COUNT
+    UI_MODEL, UI_RENAME, UI_GLOBAL_EQ, UI_SETLIST,
+    UI_CONNECT, UI_SYSTEM, UI_MODE_COUNT
 } ui_mode_t;
 typedef enum { FLIP_SCREEN_PLAY = 0, FLIP_SCREEN_CHAIN } flip_screen_t;
 typedef enum { FLIP_MODE_SELECT = 0, FLIP_MODE_EDIT } flip_edit_mode_t;
@@ -198,9 +222,18 @@ typedef struct {
     uint8_t settings_sel;
     bool settings_edit;
     uint8_t chain_sel;    /* CHAIN row 0..7 blocks (chain order), 8 = MASTER */
+    bool chain_move;      /* CHAIN reorder mode (long PUSH) */
     uint8_t presets_sel;  /* PRESETS cursor slot 0..39 */
     uint8_t model_sel;    /* MODEL cursor (DRIVE models; else 0) */
     uint8_t brightness;    /* 0..100 stub, no backlight driver yet */
+    uint8_t dialog;        /* 0 none, 1 unsaved, 2 save menu */
+    uint8_t dialog_sel;    /* dialog cursor */
+    uint8_t rename_cursor; /* 0..14 char position */
+    uint8_t eq_sel;       /* GLOBAL EQ band cursor 0..4 */
+    uint8_t setlist_sel;  /* SETLIST cursor entry 0..count-1 */
+    uint8_t connect_sel;  /* CONNECT row cursor */
+    bool connect_edit;    /* CONNECT: encoder edits the row */
+    uint8_t system_sel;   /* SYSTEM row cursor (scroll only) */
 } flip_ui_stub_t;
 const flip_ui_stub_t *flip_app_ui_stub(void);
 /* Latest tuner reading (runs pending analysis; main loop only). */
@@ -214,6 +247,111 @@ const char *flip_app_param_name(uint8_t param);
 int flip_app_param_value(uint8_t param);
 void flip_app_edit_param(int32_t delta);
 void flip_app_tap_tempo(uint32_t now_ms);
+
+/* Global 5-band EQ (output correction, not preset state):
+ * persisted in reserved bank slot 126 with its own magic/CRC
+ * record, so the preset schema is untouched and preset loads
+ * never change it. UI edits debounce-save 2 s after the last
+ * edit; editor SET and flip_app_global_eq_save() write at once.
+ * Editor payload GET/SET_GLOBAL_EQ: [enabled, gain_x2 x5]
+ * (int8 half-dB, clamped to +/-24). No preset PIDs: PIDs are
+ * per-preset parameters and appending them would shift the
+ * schema-v3 compact record layout. */
+const flip_global_eq_t *flip_app_global_eq(void);
+void flip_app_set_global_eq(const flip_global_eq_t *eq, bool save_now);
+int flip_app_global_eq_save(void); /* 0 ok, <0 bank unavailable */
+
+/* Setlist: ordered preset list for live use (max 32 entries,
+ * slots 0..39). Persisted in reserved bank slot 127 (own
+ * magic/CRC record; preset schema untouched). Active/pos are
+ * runtime: boot is inactive with the stored position, PUSH on
+ * SETLIST or L/R/PARA on HOME/STAGE while active steps through
+ * the list (wrapping); a manual preset load (numeric nav,
+ * PRESETS, MIDI PC, editor SELECT) clears active. Unsaved-edit
+ * dialog guards setlist steps too: position commits only on
+ * the actual load, Cancel keeps it. Editor GET/SET_SETLIST
+ * (0x52/0x53, SET saves at once) and SETLIST_STEP (0x54,
+ * explicit load discarding unsaved edits, like SELECT_PRESET). */
+#define FLIP_SETLIST_MAX 32
+typedef struct {
+    uint8_t count;                 /* 1..32 */
+    uint8_t pos;                   /* current entry index */
+    bool active;                   /* runtime only */
+    uint8_t entries[FLIP_SETLIST_MAX];
+} flip_setlist_t;
+const flip_setlist_t *flip_app_setlist(void);
+int flip_app_setlist_set(const uint8_t *entries, uint8_t count,
+                         bool save_now); /* 0 ok, -1 invalid */
+int flip_app_setlist_save(void);
+void flip_app_setlist_step(int dir); /* activate + load next/prev */
+
+/* Editor protocol handler (transport-agnostic: USB-MIDI SysEx
+ * carries flip_proto frames 7-bit packed via flip_usb_midi.c;
+ * BLE-MIDI / UART could carry the same frames). Handles PING,
+ * GET/SET_PARAM (stable PIDs), GET_PRESET summary,
+ * SELECT_PRESET (explicit editor action: discards unsaved edits),
+ * GET/SET_GLOBAL_EQ, GET/SET_SETLIST, SETLIST_STEP,
+ * GET/SET_FOOTSWITCH, BACKUP/RESTORE (chunked record protocol,
+ * documented at editor_backup in flip_app.c), IR_CHUNK/IR_COMMIT
+ * (user cab IR, RAM only). Writes the response
+ * payload, returns its length and sets *resp_cmd
+ * (FLIP_CMD_RESPONSE/ERROR); -1 on NULL/undersized output. */
+int flip_app_editor_handle(const flip_proto_msg_t *msg,
+                           uint8_t *resp_cmd,
+                           uint8_t *out, uint32_t out_cap);
+/* MIDI mapping (events arrive from the USB-MIDI transport in
+ * flip_usb_midi.c and the BLE-MIDI decoder in flip_ble_midi.c;
+ * both feed the same handlers). CCs follow flip_param metadata
+ * (master 7, delay mix 21, reverb mix 22, mod mix 23) EXCEPT
+ * CC20-23, which are the Chocolate Plus footswitches A-D and
+ * win over the parameter CCs they shadow (21/22/23; those
+ * parameters stay editable via UI/editor), and the expression
+ * CC (default CC11, the standard expression-controller number).
+ * Unmapped CCs are ignored. PC selects preset program % 40,
+ * discarding unsaved edits (live switch). Expression permille
+ * drives the assigned PID (default MASTER) through its curve.
+ *
+ * Footswitch assignment (action per switch + expression CC/PID)
+ * persists in reserved bank slot 125 (own magic/CRC record;
+ * preset schema untouched), is editable on the CONNECT screen
+ * and via editor GET/SET_FOOTSWITCH (0x55/0x56, SET saves at
+ * once). A press fires on value >= 64; release is ignored.
+ * SCENE_A/B only move the stub scene selection: morph is
+ * parked, so they change no DSP (never faked). TUNER enters
+ * the tuner screen (press again: HOME); BYPASS toggles every
+ * block off/on (runtime mask, preset untouched); MUTE toggles
+ * a runtime output mute. Preset/setlist steps go through the
+ * unsaved-edit dialog like panel navigation. */
+enum {
+    FLIP_FS_NONE = 0, FLIP_FS_PRESET_PREV, FLIP_FS_PRESET_NEXT,
+    FLIP_FS_SCENE_A, FLIP_FS_SCENE_B, FLIP_FS_TUNER,
+    FLIP_FS_LOOPER, FLIP_FS_BYPASS, FLIP_FS_MUTE,
+    FLIP_FS_SETLIST_PREV, FLIP_FS_SETLIST_NEXT,
+    FLIP_FS_ACTION_COUNT
+};
+#define FLIP_FOOTSWITCH_COUNT 4
+#define FLIP_FOOTSWITCH_CC_BASE 20 /* A=20 B=21 C=22 D=23 */
+#define FLIP_EXPRESSION_CC_DEFAULT 11
+typedef struct {
+    uint8_t action[FLIP_FOOTSWITCH_COUNT]; /* FLIP_FS_* */
+    uint8_t expr_cc;                       /* 0..127 */
+    uint16_t expr_pid;                     /* expression target */
+} flip_footswitch_t;
+const flip_footswitch_t *flip_app_footswitch(void);
+int flip_app_footswitch_set(const flip_footswitch_t *cfg,
+                            bool save_now); /* 0 ok, -1 invalid */
+int flip_app_footswitch_save(void);
+const char *flip_app_footswitch_action_name(uint8_t action);
+bool flip_app_master_muted(void);   /* runtime MUTE action state */
+bool flip_app_bypassed(void);       /* runtime BYPASS action state */
+void flip_app_midi_cc(uint8_t cc, uint8_t value);
+void flip_app_midi_note(bool on, uint8_t note, uint8_t velocity);
+void flip_app_midi_pitch_bend(int16_t bend);
+uint8_t flip_app_keys_active(void);
+void flip_app_midi_pc(uint8_t program);
+void flip_app_expression(uint16_t permille);
+int flip_app_set_expression_assign(uint16_t pid); /* 0 ok, -1 bad */
+uint16_t flip_app_expression_assign(void);
 
 #ifdef __cplusplus
 }

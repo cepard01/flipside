@@ -11,7 +11,7 @@ static const flip_param_meta_t param_table[FLIP_PID_COUNT] = {
     { FLIP_PID_GATE, FLIP_MOD_GATE, "gate", 0, 100, 20, FLIP_CURVE_LINEAR, 20, 0xFF, true },
     { FLIP_PID_COMP, FLIP_MOD_COMP, "comp", 0, 100, 20, FLIP_CURVE_LINEAR, 20, 0xFF, true },
     { FLIP_PID_DRIVE, FLIP_MOD_DRIVE, "drive", 0, 100, 40, FLIP_CURVE_EXP, 15, 0xFF, true },
-    { FLIP_PID_DRIVE_MODEL, FLIP_MOD_DRIVE, "drive_model", 0, 2, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_DRIVE_MODEL, FLIP_MOD_DRIVE, "drive_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
     { FLIP_PID_BASS, FLIP_MOD_TONE, "bass", 0, 100, 50, FLIP_CURVE_LINEAR, 15, 0xFF, true },
     { FLIP_PID_MID, FLIP_MOD_TONE, "mid", 0, 100, 50, FLIP_CURVE_LINEAR, 15, 0xFF, true },
     { FLIP_PID_TREBLE, FLIP_MOD_TONE, "treble", 0, 100, 50, FLIP_CURVE_LINEAR, 15, 0xFF, true },
@@ -25,6 +25,14 @@ static const flip_param_meta_t param_table[FLIP_PID_COUNT] = {
     { FLIP_PID_REVERB_DECAY, FLIP_MOD_REVERB, "reverb_decay", 0, 100, 50, FLIP_CURVE_LINEAR, 30, 0xFF, true },
     { FLIP_PID_MASTER, FLIP_MOD_MASTER, "master", 0, 100, 80, FLIP_CURVE_EXP, 10, 7, true },
     { FLIP_PID_OUTPUT_PROFILE, FLIP_MOD_MASTER, "output_profile", 0, 2, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_DELAY_MODEL, FLIP_MOD_DELAY, "delay_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_REVERB_MODEL, FLIP_MOD_REVERB, "reverb_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_AMP_MODEL, FLIP_MOD_TONE, "amp_model", 0, 5, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_MOD_MODEL, FLIP_MOD_MOD, "mod_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_MOD_RATE, FLIP_MOD_MOD, "mod_rate", 0, 100, 35, FLIP_CURVE_LOG, 20, 0xFF, true },
+    { FLIP_PID_MOD_DEPTH, FLIP_MOD_MOD, "mod_depth", 0, 100, 50, FLIP_CURVE_LINEAR, 20, 0xFF, true },
+    { FLIP_PID_MOD_MIX, FLIP_MOD_MOD, "mod_mix", 0, 100, 40, FLIP_CURVE_LINEAR, 20, 23, true },
+    { FLIP_PID_CAB_MODEL, FLIP_MOD_CAB, "cab_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
 };
 
 const flip_param_meta_t *flip_param_meta(uint16_t id)
@@ -54,6 +62,14 @@ static uint8_t *param_field(flip_fx_params_t *p, uint16_t id)
     case FLIP_PID_REVERB_DECAY: return &p->reverb_decay;
     case FLIP_PID_MASTER: return &p->master;
     case FLIP_PID_OUTPUT_PROFILE: return &p->output_profile;
+    case FLIP_PID_DELAY_MODEL: return &p->delay_model;
+    case FLIP_PID_REVERB_MODEL: return &p->reverb_model;
+    case FLIP_PID_AMP_MODEL: return &p->amp_model;
+    case FLIP_PID_MOD_MODEL: return &p->mod_model;
+    case FLIP_PID_MOD_RATE: return &p->mod_rate;
+    case FLIP_PID_MOD_DEPTH: return &p->mod_depth;
+    case FLIP_PID_MOD_MIX: return &p->mod_mix;
+    case FLIP_PID_CAB_MODEL: return &p->cab_model;
     default: return NULL;
     }
 }
@@ -124,10 +140,9 @@ uint32_t flip_crc32(const uint8_t *data, uint32_t len)
 
 /* ---- Preset serialization ----
  * Layout: magic "FLPR" | u16 version | u16 header_len | name[16] |
- * fx params as (pid u16, value i32) records for every known PID |
- * fx_b records | 4 scene records (enabled u8 + params) | u32 CRC32.
- * Record-based (not struct dump) so schema can grow append-only and
- * old firmware rejects newer versions instead of misreading them. */
+ * fx | fx_b | 4 scenes (enabled u8 + params) | u32 CRC32.
+ * v3/v2 params are compact fixed layout; v1 (PID records + M2
+ * padding) still loads. Old firmware rejects v2 by version. */
 #define PRESET_MAGIC0 'F'
 static void put_u16(uint8_t *o, uint32_t *pos, uint16_t v)
 {
@@ -137,11 +152,15 @@ static void put_u32(uint8_t *o, uint32_t *pos, uint32_t v)
 {
     for (int i = 0; i < 4; i++) o[(*pos)++] = (uint8_t)(v >> (8 * i));
 }
-static int write_params(const flip_fx_params_t *p, uint8_t *out,
-                        uint32_t cap, uint32_t *pos)
+/* Schema v3 compact params: enabled, dither, order[8], every
+ * PID as u8 in ID order (delay_ms as u16). 37 B per set.
+ * v2 wrote 25 PIDs (36 B); its reader uses that fixed count so
+ * old records migrate (new PIDs keep defaults). */
+#define FLIP_PID_COUNT_V2 25
+static int write_params_v2(const flip_fx_params_t *p, uint8_t *out,
+                           uint32_t cap, uint32_t *pos)
 {
-    if (*pos + 2 > cap) return -1;
-    if (*pos + 10 > cap) return -1;
+    if (*pos + 10 + FLIP_PID_COUNT + 1 > cap) return -1;
     out[(*pos)++] = p->enabled;
     out[(*pos)++] = ((const uint8_t *)p)[offsetof(flip_fx_params_t, dither)] ? 1 : 0;
     memcpy(out + *pos, p->order, 8);
@@ -149,9 +168,30 @@ static int write_params(const flip_fx_params_t *p, uint8_t *out,
     for (uint16_t id = 0; id < FLIP_PID_COUNT; id++) {
         int32_t v = 0;
         if (flip_param_get(p, id, &v) != 0) return -1;
-        if (*pos + 6 > cap) return -1;
-        put_u16(out, pos, id);
-        put_u32(out, pos, (uint32_t)v);
+        if (id == FLIP_PID_DELAY_MS) put_u16(out, pos, (uint16_t)v);
+        else out[(*pos)++] = (uint8_t)v;
+    }
+    return 0;
+}
+static uint16_t compact_pid_count; /* set by deserialize per version */
+static int read_params_v2(flip_fx_params_t *p, const uint8_t *in,
+                          uint32_t len, uint32_t *pos)
+{
+    if (*pos + 10 + compact_pid_count + 1 > len) return -1;
+    memset(p, 0, sizeof(*p));
+    for (uint16_t id = 0; id < FLIP_PID_COUNT; id++)
+        flip_param_set(p, id, flip_param_meta(id)->def);
+    p->enabled = in[(*pos)++] & FLIP_FX_ALL;
+    p->dither = in[(*pos)++] != 0;
+    memcpy(p->order, in + *pos, 8);
+    *pos += 8;
+    for (uint16_t id = 0; id < compact_pid_count; id++) {
+        int32_t v;
+        if (id == FLIP_PID_DELAY_MS) {
+            v = in[*pos] | (in[*pos + 1] << 8);
+            *pos += 2;
+        } else v = in[(*pos)++];
+        flip_param_set(p, id, v); /* clamps */
     }
     return 0;
 }
@@ -168,14 +208,14 @@ int flip_preset_serialize(const flip_preset_data_t *preset,
     put_u16(out, &pos, 8); /* header len */
     memcpy(out + pos, preset->name, FLIP_PRESET_NAME_LEN);
     pos += FLIP_PRESET_NAME_LEN;
-    if (write_params(&preset->fx, out, FLIP_PRESET_SERIAL_SIZE - 4, &pos) != 0)
+    if (write_params_v2(&preset->fx, out, FLIP_PRESET_SERIAL_SIZE - 4, &pos) != 0)
         return -1;
-    if (write_params(&preset->fx_b, out, FLIP_PRESET_SERIAL_SIZE - 4, &pos) != 0)
+    if (write_params_v2(&preset->fx_b, out, FLIP_PRESET_SERIAL_SIZE - 4, &pos) != 0)
         return -1;
     for (int s = 0; s < FLIP_SCENE_COUNT; s++) {
         if (pos + 1 > FLIP_PRESET_SERIAL_SIZE - 4) return -1;
         out[pos++] = preset->scene_enabled[s] ? 1 : 0;
-        if (write_params(&preset->scenes[s], out,
+        if (write_params_v2(&preset->scenes[s], out,
                          FLIP_PRESET_SERIAL_SIZE - 4, &pos) != 0)
             return -1;
     }
@@ -195,11 +235,12 @@ static int read_params(flip_fx_params_t *p, const uint8_t *in,
     for (uint16_t id = 0; id < FLIP_PID_COUNT; id++)
         flip_param_set(p, id, flip_param_meta(id)->def);
     if (*pos + 10 > len) return -1;
-    p->enabled = in[(*pos)++] & FLIP_FX_ALL;
+    p->enabled = in[(*pos)++] & FLIP_FX_ALL & (uint8_t)~FLIP_FX_MOD;
+    /* v1 bit4 was EQ enable; EQ now lives in AMP, MOD starts off. */
     p->dither = in[(*pos)++] != 0;
     memcpy(p->order, in + *pos, 8);
     *pos += 8;
-    for (uint16_t n = 0; n < FLIP_PID_COUNT; n++) {
+    for (uint16_t n = 0; n <= FLIP_PID_OUTPUT_PROFILE; n++) {
         if (*pos + 6 > len) return -1;
         uint16_t id = (uint16_t)(in[*pos] | (in[*pos + 1] << 8));
         uint32_t raw = (uint32_t)in[*pos + 2] |
@@ -232,13 +273,27 @@ int flip_preset_deserialize(flip_preset_data_t *preset,
     preset->name[FLIP_PRESET_NAME_LEN - 1] = '\0';
     uint32_t pos = 8 + FLIP_PRESET_NAME_LEN;
     uint32_t body_len = FLIP_PRESET_SERIAL_SIZE - 4;
-    if (read_params(&preset->fx, in, body_len, &pos) != 0) return -1;
-    if (read_params(&preset->fx_b, in, body_len, &pos) != 0) return -1;
+    compact_pid_count = version >= 3 ? FLIP_PID_COUNT
+                                     : FLIP_PID_COUNT_V2;
+    int (*reader)(flip_fx_params_t *, const uint8_t *, uint32_t,
+                  uint32_t *) = version >= 2 ? read_params_v2 : read_params;
+    if (reader(&preset->fx, in, body_len, &pos) != 0) return -1;
+    if (reader(&preset->fx_b, in, body_len, &pos) != 0) return -1;
     for (int s = 0; s < FLIP_SCENE_COUNT; s++) {
         if (pos + 1 > body_len) return -1;
         preset->scene_enabled[s] = in[pos++] ? 1 : 0;
-        if (read_params(&preset->scenes[s], in, body_len, &pos) != 0)
+        if (reader(&preset->scenes[s], in, body_len, &pos) != 0)
             return -1;
+    }
+    if (version == 1 && in[736] == 'M' && in[737] == '2') {
+        flip_fx_params_t *sets[6] = {
+            &preset->fx, &preset->fx_b, &preset->scenes[0],
+            &preset->scenes[1], &preset->scenes[2], &preset->scenes[3]
+        };
+        for (int i = 0; i < 6; i++) {
+            sets[i]->delay_model = in[738 + i * 2] & 3u;
+            sets[i]->reverb_model = in[739 + i * 2] & 3u;
+        }
     }
     return 0;
 }
