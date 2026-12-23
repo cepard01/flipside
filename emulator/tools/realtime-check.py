@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""FLIPSIDE chip-path real-time check across the factory presets.
+
+Real-time was first proven on preset 1 (CLEAN) only. The other
+factory voicings run the same block graph with different drive
+models and mixes, so each one gets its own run: tap RIGHT (PA3)
+to the preset, inject DI 440 Hz, run 6000 ms, and assert the
+audio half count keeps up with the modeled rate.
+
+Expected steady state: 64-frame halves at 24 MHz/544 =
+44117.6 Hz -> 2067 halves per 3000 ms. A cold 6000 ms run
+loses the ~320 ms boot offset (~220 halves), so the floor is
+4134 - 320 = 3814 halves; the measured CLEAN run lands ~3915.
+UI must stay alive too (>= 30 LCD frames; the starved build
+managed 3), and the WAV must be audible (peak > 500).
+
+    FLIPSIDE_BIN=/path/flipside.bin python3 tools/realtime-check.py
+"""
+import os, re, struct, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PRESETS = ["CLEAN", "CRUNCH", "HIGH GAIN", "LEAD"]
+MS = 6000
+HALVES_FLOOR = 3814  # 2*2067 steady minus boot-offset allowance
+FRAMES_FLOOR = 30
+PEAK_FLOOR = 500
+
+
+def run_preset(emu, xip, index):
+    taps = [f"{800 + 300 * i}:PA3" for i in range(index)]
+    keys = ",".join(taps + ["1700:di:440"])
+    with tempfile.TemporaryDirectory(prefix="realtime-") as d:
+        wav = os.path.join(d, "out.wav")
+        r = subprocess.run(
+            [emu, "--fast", "--ms", str(MS), "--keys", keys,
+             "--wav", wav, "--bin", xip, "--board", "pocketamp",
+             "--entry", "02000120"],
+            capture_output=True, timeout=600)
+        report = (r.stdout + r.stderr).decode(errors="replace")
+        data = open(wav, "rb").read()
+    samples = struct.unpack_from(f"<{(len(data) - 44) // 2}h", data, 44)
+    peak = max((abs(s) for s in samples), default=0)
+    halves = int(re.search(r"(\d+) audio halves", report).group(1))
+    frames = int(re.search(r"lcd frames=(\d+)", report).group(1))
+    return halves, frames, peak
+
+
+def main():
+    emu = os.path.abspath(os.environ.get(
+        "FM1_EMU", os.path.join(ROOT, "target", "release", "fm1-emu")))
+    fw = os.environ.get("FLIPSIDE_BIN", "")
+    if not os.path.exists(emu) or not os.path.exists(fw):
+        print("FAIL: emulator or $FLIPSIDE_BIN missing")
+        return 1
+    fd, xip = tempfile.mkstemp(suffix="-xip.bin")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(b"\0" * 0x120 + open(fw, "rb").read())
+    ok = True
+    try:
+        for i, name in enumerate(PRESETS):
+            halves, frames, peak = run_preset(emu, xip, i)
+            good = (halves >= HALVES_FLOOR and frames >= FRAMES_FLOOR
+                    and peak >= PEAK_FLOOR)
+            ok &= good
+            print(f"{'PASS' if good else 'FAIL'} preset {i + 1} {name}: "
+                  f"{halves} halves/{MS} ms (floor {HALVES_FLOOR}), "
+                  f"{frames} lcd frames, wav peak {peak}")
+    finally:
+        os.remove(xip)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

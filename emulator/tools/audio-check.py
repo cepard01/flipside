@@ -37,7 +37,7 @@ FIRMWARES = [("stock", "STOCK_FWSC", "fwsc"), ("onyx", "ONYX_FWSC", "fwsc"),
              ("pendel", "PENDEL_BIN", "bin"), ("flipside", "FLIPSIDE_BIN", "bin")]
 # FLIPSIDE chip audio was wired 2026-12-23 (callback registration,
 # ICFG nibble, icfg master enable, ISR rti wrapper): DI 440 Hz now
-# reaches TX in the emulator (peak ~7k at 250 permille). It is not
+# reaches TX in the emulator (peak ~7k at 250 permille). It is
 # real-time since the DSP optimization block (branch-light clamp,
 # symmetric cab FIR, 32-bit divisions, stereo reverb one pass):
 # 2068 halves in the 3000-6000 ms window (2067 expected), UI at
