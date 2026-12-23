@@ -57,6 +57,16 @@ static int16_t tail_store(int32_t q21)
     return flip_q21_to_q15(q21);
 }
 
+/* Per-sample Q21 constants (q21_of values, precomputed so the
+ * audio path never touches double math on chip). */
+#define Q21_0_25 524288
+#define Q21_0_35 734003
+#define Q21_0_5  1048576
+#define Q21_0_6  1258291
+#define Q21_0_7  1468006
+#define Q21_0_85 1782579
+#define Q21_0_9  1887437
+
 static int32_t q21_of(double v)
 {
     double s = v * (double)FLIP_Q21_ONE;
@@ -385,7 +395,7 @@ static int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
     int32_t y = mul_wide(x, fx->coef_drive_gain);
     y = add_wide(y, fx->coef_drive_bias);
     y = soft_shape(y);
-    y = add_wide(y, -mul_wide(fx->coef_drive_bias, q21_of(0.6)));
+    y = add_wide(y, -mul_wide(fx->coef_drive_bias, Q21_0_6));
     /* Post-drive one-pole low-pass (fizz control). */
     fx->ch[c].drive_lp = add_wide(fx->ch[c].drive_lp,
         mul_wide(add_wide(y, -fx->ch[c].drive_lp), fx->coef_drive_lp));
@@ -402,10 +412,13 @@ static int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
     fx->ch[c].cab_hist[fx->ch[c].cab_pos] = x;
     int64_t acc = 0;
     for (int i = 0; i < CAB_TAPS; i++) {
-        uint32_t idx = (fx->ch[c].cab_pos + CAB_TAPS - (uint32_t)i) % CAB_TAPS;
+        /* cab_pos < CAB_TAPS and i < CAB_TAPS: one conditional
+         * subtract replaces a per-tap modulo (division) on chip. */
+        uint32_t idx = fx->ch[c].cab_pos + CAB_TAPS - (uint32_t)i;
+        if (idx >= CAB_TAPS) idx -= CAB_TAPS;
         acc += ((int64_t)fx->cab_taps[i] * fx->ch[c].cab_hist[idx]) >> 21;
     }
-    fx->ch[c].cab_pos = (fx->ch[c].cab_pos + 1) % CAB_TAPS;
+    fx->ch[c].cab_pos = fx->ch[c].cab_pos + 1 == CAB_TAPS ? 0 : fx->ch[c].cab_pos + 1;
     return biquad_wide(&fx->ch[c].cab_pres, clamp_wide(acc));
 }
 
@@ -424,15 +437,15 @@ static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
         /* Damped feedback (one-pole in the loop). */
         fx->comb_lp[i] = add_wide(fx->comb_lp[i],
                                   mul_wide(out - fx->comb_lp[i],
-                                           q21_of(0.35)));
+                                           Q21_0_35));
         if (channel == 0) {
-            int32_t write = add_wide(mul_wide(in, q21_of(0.25)),
+            int32_t write = add_wide(mul_wide(in, Q21_0_25),
                                      mul_wide(fx->comb_lp[i], fb));
             fx->comb_buf[comb_off[i] + pos] = tail_store(
-                flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
+                flip_soft_ceiling(write, Q21_0_9, FLIP_Q21_ONE - 1));
         }
         if (channel == 0) {
-            fx->comb_pos[i] = (pos + 1) % comb_len[i];
+            fx->comb_pos[i] = pos + 1 == comb_len[i] ? 0 : pos + 1;
             if ((i & 1) == 0) sum += out;
         } else {
             if ((i & 1) == 1) sum += out;
@@ -443,11 +456,11 @@ static int32_t reverb_process(flip_fx_chain_t *fx, int32_t in, int channel)
         uint32_t pos = fx->ap_pos[i];
         int32_t buf = flip_q15_to_q21(fx->ap_buf[ap_off[i] + pos]);
         int32_t out = add_wide(-y, buf);
-        int32_t write = add_wide(y, mul_wide(buf, q21_of(0.5)));
+        int32_t write = add_wide(y, mul_wide(buf, Q21_0_5));
         if (channel == 0) {
             fx->ap_buf[ap_off[i] + pos] = tail_store(
-                flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
-            fx->ap_pos[i] = (pos + 1) % ap_len[i];
+                flip_soft_ceiling(write, Q21_0_9, FLIP_Q21_ONE - 1));
+            fx->ap_pos[i] = pos + 1 == ap_len[i] ? 0 : pos + 1;
         }
         y = out;
     }
@@ -534,20 +547,26 @@ void flip_fx_process(flip_fx_chain_t *fx,
 
         /* Stereo delay from a mono line (ping-pong taps). */
         if (p->enabled & FLIP_FX_DELAY) {
-            uint32_t read = (fx->delay_pos + FLIP_FX_DELAY_SAMPLES -
-                             fx->delay_len) % FLIP_FX_DELAY_SAMPLES;
-            uint32_t read_half = (fx->delay_pos + FLIP_FX_DELAY_SAMPLES -
-                                  fx->delay_len / 2) % FLIP_FX_DELAY_SAMPLES;
+            /* delay_pos and delay_len are both < DELAY_SAMPLES:
+             * conditional subtract instead of per-sample modulo. */
+            uint32_t read = fx->delay_pos + FLIP_FX_DELAY_SAMPLES -
+                            fx->delay_len;
+            if (read >= FLIP_FX_DELAY_SAMPLES)
+                read -= FLIP_FX_DELAY_SAMPLES;
+            uint32_t read_half = fx->delay_pos + FLIP_FX_DELAY_SAMPLES -
+                                 fx->delay_len / 2;
+            if (read_half >= FLIP_FX_DELAY_SAMPLES)
+                read_half -= FLIP_FX_DELAY_SAMPLES;
             int32_t d = flip_q15_to_q21(fx->delay_buf[read]);
             int32_t d_half = flip_q15_to_q21(fx->delay_buf[read_half]);
             int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) / 2);
             int32_t write = add_wide(mono, mul_wide(d, dly_fb));
             fx->delay_buf[fx->delay_pos] = tail_store(
-                flip_soft_ceiling(write, q21_of(0.9), FLIP_Q21_ONE - 1));
-            fx->delay_pos = (fx->delay_pos + 1) % FLIP_FX_DELAY_SAMPLES;
+                flip_soft_ceiling(write, Q21_0_9, FLIP_Q21_ONE - 1));
+            fx->delay_pos = fx->delay_pos + 1 == FLIP_FX_DELAY_SAMPLES ? 0 : fx->delay_pos + 1;
             wet[0] = add_wide(wet[0], mul_wide(d, dly_mix));
             wet[1] = add_wide(wet[1],
-                              mul_wide(d_half, mul_wide(dly_mix, q21_of(0.7))));
+                              mul_wide(d_half, mul_wide(dly_mix, Q21_0_7)));
         }
 
         /* Stereo reverb. */
@@ -561,7 +580,7 @@ void flip_fx_process(flip_fx_chain_t *fx,
 
         for (int c = 0; c < 2; c++) {
             int32_t x = mul_wide(wet[c], master);
-            x = flip_soft_ceiling(x, q21_of(0.85), FLIP_Q21_ONE - 1);
+            x = flip_soft_ceiling(x, Q21_0_85, FLIP_Q21_ONE - 1);
             x = dc_block(&fx->ch[c].dc_out_x, &fx->ch[c].dc_out_y, x);
             if (abs32(x) > fx->peak_out) fx->peak_out = abs32(x);
             if (p->dither) x = add_wide(x, dither_tpdf(fx));

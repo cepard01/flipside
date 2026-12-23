@@ -39,6 +39,24 @@ _start:
 	goto .			/* flip_cstart never returns */
 
 /*
+ * Audio ISR entry: the vector must land here, not on the C
+ * function. Interrupt entry sets reti to the interrupted pc and
+ * the handler must save {psr, rets, reti} plus every register the
+ * C code may clobber, then return with rti. Pointing the vector
+ * at a plain C function returns with rts, the interrupt level
+ * stays latched, and IRQ 11 fires exactly once (silent device,
+ * found in the Pocket AMP emulator).
+ */
+	.globl flip_audio_isr_entry
+flip_audio_isr_entry:
+	[--sp] = {psr, rets, reti}
+	[--sp] = {r15-r0}
+	call flip_audio_isr_c
+	{r15-r0} = [sp++]
+	{psr, rets, reti} = [sp++]
+	rti
+
+/*
  * 128 fatal-vector stubs, 6 bytes each: VEC[n] points at
  * flip_fatal_stubs + 6*n. The call leaves rets = stub + 6, so
  * the common handler recovers n from the saved frame.

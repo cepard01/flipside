@@ -622,7 +622,9 @@ static int32_t encoder_delta = 0;
 static uint32_t adc_values[4] = {2048, 2048, 2048, 2048};
 
 /* ---- Audio ISR ---- */
-static void audio_isr(void)
+void flip_audio_isr_c(void);
+void flip_audio_isr_entry(void); /* hal/crt0.S: save/restore + rti */
+void flip_audio_isr_c(void)
 {
     uint8_t pending = PA_ALNK_CON2;
     uint32_t half;
@@ -635,7 +637,7 @@ static void audio_isr(void)
     if (pending & PA_AUDIO_OUT) {
         PA_ALNK_CON2 |= 1u << 0;
         half = ((PA_ALNK_CON0 >> 12) & 1u) ^ 1u;
-        if (audio_cb && audio_user_data) {
+        if (audio_cb) {
             /* One 64-frame DMA half = whole FLIP_BLOCK_SIZE blocks,
              * the same contract the emulator pumps. */
             for (uint32_t base = 0; base < AUDIO_HALF_FRAMES;
@@ -777,8 +779,14 @@ int flip_hal_init(void)
     PA_ALNK_CON2 = 0x0Fu;
 
     /* Attach ISR */
-    FM1_VEC[FM1_IRQ_ALNK0] = (uint32_t)(uintptr_t)audio_isr;
-    FM1_ICFG(FM1_IRQ_ALNK0) = (FM1_ICFG(FM1_IRQ_ALNK0) & ~0xFu) | ((((3 & 7) << 1) | 1u) << 0);
+    FM1_VEC[FM1_IRQ_ALNK0] = (uint32_t)(uintptr_t)flip_audio_isr_entry;
+    /* ICFG packs 8 sources per word, one nibble each: IRQ 11 is
+     * nibble 3 of word 1. Writing the low nibble enabled IRQ 8
+     * instead and the ALNK interrupt never fired (silent device,
+     * found in the Pocket AMP emulator). */
+    FM1_ICFG(FM1_IRQ_ALNK0) =
+        (FM1_ICFG(FM1_IRQ_ALNK0) & ~(0xFu << ((FM1_IRQ_ALNK0 & 7u) * 4u))) |
+        ((((3u & 7u) << 1) | 1u) << ((FM1_IRQ_ALNK0 & 7u) * 4u));
 
     /* Enable ALNK0 */
     PA_ALNK_CON0 |= 0x800u;
@@ -859,7 +867,14 @@ int flip_audio_start(void)
     if (audio_running) return -1;
     audio_running = true;
     FM1_ILAT_CLR = 0xFFu;
-    __asm__ volatile("csync\n\tsti" ::: "memory");
+    /* icfg bit 8 is the software master enable and bit 9 the
+     * global enable sti sets; both must be on or no interrupt is
+     * ever taken (the SPL handover leaves bit 8 clear for us;
+     * found silent in the Pocket AMP emulator). */
+    uint32_t icfg;
+    __asm__ volatile("%0 = icfg" : "=r"(icfg));
+    irq_restore(icfg | 0x300u);
+    FM1_IRQ_ON();
     return 0;
 }
 
@@ -1011,6 +1026,18 @@ static void flip_irq_init(void)
     REG32(0x1EEF0D0u) &= ~(1u << 2);      /* EMU_CON */
 }
 
+/* Chip audio path: the app DSP entry point has no user_data, so
+ * adapt it to the HAL callback contract here. Registration lives
+ * in flip_cstart (chip only); the host emulator registers its own
+ * adapter, so flip_app_init must not do this. */
+static void flip_chip_audio_cb(const int16_t *in_l, const int16_t *in_r,
+                               int16_t *out_l, int16_t *out_r,
+                               uint32_t nframes, void *user_data)
+{
+    (void)user_data;
+    flip_app_process_block(in_l, in_r, out_l, out_r, nframes);
+}
+
 void flip_cstart(void)
 {
     flip_irq_init();
@@ -1025,6 +1052,14 @@ void flip_cstart(void)
         for (;;) { }
     }
     flip_app_init();
+    /* Register and start audio before the UI loop: without this
+     * the ALNK ISR runs with no callback and the device is silent
+     * (found by booting the cross binary in the Pocket AMP
+     * emulator). Setup/start failure is not fatal to the UI loop,
+     * which stays up for diagnosis. */
+    if (flip_audio_setup(flip_chip_audio_cb, NULL, FLIP_SAMPLE_RATE,
+                         FLIP_BLOCK_SIZE) == 0)
+        (void)flip_audio_start();
     (void)flip_hal_run();
     for (;;) { }
 }
