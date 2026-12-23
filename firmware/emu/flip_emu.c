@@ -1150,9 +1150,43 @@ static int emu_render_di(const char *in_path, const char *out_path,
     return 0;
 }
 
+
+/* Deterministic screen dumps: walk HOME -> CHAIN -> PARAM ->
+ * CHAIN -> TUNER -> METRO -> LOOPER -> SCENE -> SETTINGS ->
+ * STAGE with scripted taps and dump one PPM per screen. */
+static int emu_dump_screens(const char *dir)
+{
+    static const char *names[] = {
+        "home", "chain", "param", "tuner", "metro",
+        "looper", "scene", "settings", "stage"
+    };
+    /* Button to tap BEFORE each dump (0 = boot screen). */
+    static const uint32_t steps[] = {
+        0, FLIP_BTN_HOME, FLIP_BTN_PUSH, FLIP_BTN_PUSH,
+        FLIP_BTN_HOME, FLIP_BTN_HOME, FLIP_BTN_HOME,
+        FLIP_BTN_HOME, FLIP_BTN_HOME
+    };
+    /* steps[3] PUSH returns PARAM->CHAIN, then HOME->TUNER. */
+    for (int i = 0; i < 9; i++) {
+        if (steps[i] && flip_emu_gesture_tap(steps[i]) < 0)
+            return -1;
+        if (i == 3) { /* CHAIN again: advance to TUNER, no dump */
+            if (flip_emu_gesture_tap(FLIP_BTN_HOME) < 0) return -1;
+        }
+        flip_app_main_iter();
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s.ppm", dir, names[i]);
+        if (emu_dump_ppm(path) < 0) return -1;
+        flip_log("emu: screen %s mode %d -> %s\n", names[i],
+                 (int)flip_app_ui_mode(), path);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *di_path = NULL, *render_path = NULL;
+    const char *dump_screens_dir = NULL;
     int render_preset = -1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--di") == 0 && i + 1 < argc)
@@ -1168,10 +1202,12 @@ int main(int argc, char **argv)
             emu_max_frames = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc)
             emu_dump_path = argv[++i];
+        else if (strcmp(argv[i], "--dump-screens") == 0 && i + 1 < argc)
+            dump_screens_dir = argv[++i];
         else {
             fprintf(stderr, "usage: %s [--headless] [--frames N] "
                     "[--dump-frame out.ppm] [--tone] [--no-audio] "
-                    "[--di in.wav --render out.wav [--preset N]]\n",
+                    "[--dump-screens dir] [--di in.wav --render out.wav [--preset N]]\n",
                     argv[0]);
             return 2;
         }
@@ -1195,6 +1231,13 @@ int main(int argc, char **argv)
     flip_audio_setup(emu_audio_adapter, NULL, FLIP_SAMPLE_RATE,
                      FLIP_BLOCK_SIZE);
     flip_audio_start();
+
+    if (dump_screens_dir) {
+        int rc = emu_dump_screens(dump_screens_dir);
+        flip_audio_stop();
+        flip_hal_deinit();
+        return rc < 0 ? 1 : 0;
+    }
 
     flip_log("emu: running. Keys: h=HOME p=PARA -/+=vol L/R arrows up/down=encoder Enter=PUSH ESC=quit\n");
 
