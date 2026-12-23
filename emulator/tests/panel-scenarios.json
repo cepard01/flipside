@@ -1,0 +1,182 @@
+{
+  "comment": "Scripted Pocket AMP panel scenarios. Firmware binaries are never committed: point the env var at a local file. Hashes are sha256 of the whole BMP snapshot (work/lcd_<ms>.bmp); null = not recorded yet (run tools/panel-scenarios.py --record). Panel pins: PA0 VOL+, PA1 LEFT, PA3 RIGHT, PH6 PUSH, PH8 HOME, PH9 VOL-. Status 2026-12-23: stock/onyx/pendel/flipside PASS with recorded hashes. Pendel built from source (161044 B) after ALNK pend bit7 fix (PocketAmp no longer pends channel 3; Pendel acks only ch0/1 and IRQ 11 stormed). Onyx chain-right re-recorded: PA3 now lands as preset P01->P02 (frame reviewed), other Onyx hashes unchanged. Clock: scenarios run at the Pocket AMP stock clock, 360 MHz (Board::cpu_mhz; --clock-mhz pins another). At 360 the stock hashes are unchanged (121 frames vs 129 at 240, BLE ready 1222 ms vs 1243); FLIPSIDE home/preset-next/param were re-recorded after visual review (same screens, redraw phase: 1215 frames vs 810, WAV byte-identical). Pendel splash-or-home/home re-recorded at 360 MHz (2026-12-23 continuation): same HOME screen reviewed visually, waveform redraw phase only; --clock-mhz 240 reproduces the old hashes exactly, 360 is deterministic x2 (112 frames vs 113, WAV clock-dependent). LCD DMA timed by default on the Pocket AMP board (2026-12-23 continuation): SPI1 transfers take their wire time (60 MHz/(BAUD+1)) as on the SMK-37, FM1_LCD_INSTANT forces the old instant model, FM-1 default unchanged. Frames: stock 121->114 (BLE ready 1222->1242 ms), Onyx 72, Pendel 112->114, FLIPSIDE 1215->93 (its redraw is DMA-bound on hardware). 10 of 20 hashes re-recorded after visual review of every frame (same screens/navigation, redraw/meter phase only).",
+  "scenarios": [
+    {
+      "distinct": [
+        [
+          "home",
+          "preset-next"
+        ]
+      ],
+      "ble_state": "advertising-ready",
+      "env": "STOCK_FWSC",
+      "keys": "1400:PA3,1900:PH6,2400:PA3,2900:PH8,900:di:440",
+      "kind": "fwsc",
+      "ms": 3300,
+      "name": "stock",
+      "snaps": [
+        {
+          "ms": 1200,
+          "label": "home",
+          "sha256": "2b1b6a160f4555934d8abd9394c80f6e2b41c039e1d1b4c0b2d77ea8fb3d2241"
+        },
+        {
+          "ms": 1700,
+          "label": "preset-next",
+          "sha256": "79ef823e0f44e6b9d3e6fb74838ebe7877cc09173b3554afcf6f0445ddbf5787"
+        },
+        {
+          "ms": 2200,
+          "label": "push",
+          "sha256": "bebfd0bed8a7b4af22dd953859142c83e400d8f5258b0ad8aa0f60e0762cb880"
+        },
+        {
+          "ms": 2700,
+          "label": "push-right",
+          "sha256": "af6e69d3f14e6ec39c3556801b3b1b5b1f6e0ba8c74cbffca432e404577b54f2"
+        },
+        {
+          "ms": 3200,
+          "label": "home-again",
+          "sha256": "3ba92aef28b0b473229d26b9d1eefea8c880b80f5fceb72c5f0e00085fd32560"
+        }
+      ]
+    },
+    {
+      "distinct": [
+        [
+          "chain",
+          "chain-right"
+        ]
+      ],
+      "env": "ONYX_FWSC",
+      "keys": "1800:PA3,2300:PH6,2800:PA1,3300:PH8,900:di:440",
+      "kind": "fwsc",
+      "ms": 3700,
+      "name": "onyx",
+      "snaps": [
+        {
+          "ms": 1600,
+          "label": "chain",
+          "sha256": "16e48123f8fce5eedd07435f8e6c937f17b90983bc98cdebf8df5f190cc245e4"
+        },
+        {
+          "ms": 2100,
+          "label": "chain-right",
+          "sha256": "d336fbe56de2b510a4d1235ee56324128f0689dbd278d7331231120afb114a28"
+        },
+        {
+          "ms": 2600,
+          "label": "push",
+          "sha256": "8a6fbac1f4c8c1517299b060150e7dc8a51433dc233ab552662f7b3e6a64360e"
+        },
+        {
+          "ms": 3100,
+          "label": "left",
+          "sha256": "0fe31bd814b008315105c5709314dc6a4c445787c018e8f3f86d7a27a4c2dacb"
+        },
+        {
+          "ms": 3600,
+          "label": "home",
+          "sha256": "b9c16a5fe1717cdfa62b3b1e46b479fa038aa57581f18c2975bed79b5f555837"
+        }
+      ]
+    },
+    {
+      "distinct": [
+        [
+          "splash-or-home",
+          "push"
+        ],
+        [
+          "push",
+          "right"
+        ],
+        [
+          "right",
+          "home"
+        ]
+      ],
+      "env": "PENDEL_BIN",
+      "keys": "1500:PH6,2100:PA3,2600:PH8,900:di:440",
+      "kind": "bin",
+      "ms": 3100,
+      "name": "pendel",
+      "snaps": [
+        {
+          "ms": 1200,
+          "label": "splash-or-home",
+          "sha256": "4460666e66e7729999a7cde670a3d86ed2668216d730a8b39a0cd2a95409b2e0"
+        },
+        {
+          "ms": 1900,
+          "label": "push",
+          "sha256": "295478057d1e38705ad032a237df2d50f60e8d2dc320244cd2d45e5f9d4b523a"
+        },
+        {
+          "ms": 2400,
+          "label": "right",
+          "sha256": "78ca3e491737a42bb85f076822e099a21e71c3206147c96d2a29f2195dd8ba61"
+        },
+        {
+          "ms": 3000,
+          "label": "home",
+          "sha256": "7289d4e65ea46cfdec2aac14a73260ceb08eb34323079e4719e85a44f012234b"
+        }
+      ]
+    },
+    {
+      "distinct": [
+        [
+          "home",
+          "preset-next"
+        ],
+        [
+          "preset-next",
+          "chain"
+        ],
+        [
+          "chain",
+          "param"
+        ]
+      ],
+      "env": "FLIPSIDE_BIN",
+      "keys": "1000:PA3,1600:PH8,2100:PA3,2600:PH6,3000:PA3,700:di:440",
+      "kind": "bin",
+      "ms": 3400,
+      "name": "flipside",
+      "snaps": [
+        {
+          "ms": 800,
+          "label": "home",
+          "sha256": "a84b544c67cf262ddb682e2d01cbd6ad05b144aa5f0814800b88d6aa95319f0d"
+        },
+        {
+          "ms": 1400,
+          "label": "preset-next",
+          "sha256": "604a16244a05fd700849e11eaf00d80ebddf81a3f7479664d360d866feb6205b"
+        },
+        {
+          "ms": 1900,
+          "label": "chain",
+          "sha256": "953b108c2f7207d7713705ca2009eb5515f91e08585dec7e399951beeecd3d98"
+        },
+        {
+          "ms": 2400,
+          "label": "chain-nav",
+          "sha256": "f5df7fdcca270f1de20b7d1b4cbb5562c12d48fecda25445eb3d8280751f03be"
+        },
+        {
+          "ms": 2900,
+          "label": "param",
+          "sha256": "64eff509f6ffecae520f6b0ef65b0e898847a47e8268e8ec3f2309067c41cbd7"
+        },
+        {
+          "ms": 3300,
+          "label": "param-next",
+          "sha256": "7c8e02d64d2ef7a67e45f26190ace482cd478f4606b5ef40a288cd990bc4f305"
+        }
+      ]
+    }
+  ]
+}

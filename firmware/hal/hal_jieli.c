@@ -69,7 +69,9 @@
 #define FM1_CLK_CON0    REG32(0x10004u)
 #define FM1_CLK_CON1    REG32(0x10008u)
 #define FM1_CLK_CON2    REG32(0x1000Cu)
+#define FM1_T4_CON      REG32(0x10800u)
 #define FM1_T4_CNT      REG32(0x10804u)          /* TIMER4, 24 MHz free-running */
+#define FM1_T4_PRD      REG32(0x10808u)
 
 /* ALNK0 (audio link) */
 #define PA_ALNK         0x12E00u
@@ -671,6 +673,17 @@ static void audio_isr(void)
 int flip_hal_init(void)
 {
     if (hal_initialized) return 0;
+
+    /* TIMER4 free-running 24 MHz: do not assume the SPL left it
+     * running (found by booting in the Pocket AMP emulator: the LCD
+     * delay spun forever on a stopped counter). Same setup the
+     * stock-derived bench code uses: source 2, enable, clear pend. */
+    if ((FM1_T4_CON & 0xFu) != ((2u << 2) | 1u)) {
+        FM1_T4_CON = 0;
+        FM1_T4_PRD = 0xFFFFFFFFu;
+        FM1_T4_CNT = 0;
+        FM1_T4_CON = (2u << 2) | 1u | (1u << 14);
+    }
 
     /* GPIO: Buttons */
     FM1_PR(FM1_PA, FM1_DIR) |= (1u << 0) | (1u << 1) | (1u << 3);
