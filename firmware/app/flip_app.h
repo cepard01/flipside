@@ -7,9 +7,11 @@
  *
  * UI: nine screens (ui_mode_t below; docs/firmware-design.md).
  * HOME (boot) is the play screen, CHAIN the parameter list,
- * PARAM the large-value editor; TUNER/METRO/LOOPER/SCENE are
- * shells over stub state until their DSP features land (never
- * faked), SETTINGS edits real output/dither plus stub
+ * PARAM the large-value editor; TUNER (autocorrelation pitch)
+ * and METRO (click audio) are real DSP (flip_tools.h);
+ * LOOPER/SCENE are shells over stub state until their DSP
+ * features land (never faked), SETTINGS edits real
+ * output/dither plus stub
  * brightness, STAGE is a high-contrast HOME. Original FLIPSIDE
  * design; stock panel behavior was study-only input to the
  * semantics (docs/parity-map.md), no stock UI/code/assets copied.
@@ -23,8 +25,8 @@
  *                         first press still opens the chain list.)
  *   PUSH (Enter)          HOME/STAGE/CHAIN: open PARAM editor on
  *                         the selected parameter; PARAM: back to
- *                         CHAIN; TUNER: mute toggle (stub);
- *                         METRO: tap tempo (stub); LOOPER:
+ *                         CHAIN; TUNER: mute toggle;
+ *                         METRO: tap tempo; LOOPER:
  *                         transport cycle (stub); SCENE: next
  *                         scene (stub); SETTINGS: toggle edit.
  *   LEFT / RIGHT          HOME/STAGE: previous / next preset;
@@ -87,6 +89,7 @@
 #include "flip_dsp.h"
 #include "flip_fx.h"
 #include "flip_bank.h"
+#include "flip_tools.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -178,6 +181,8 @@ typedef struct {
     uint8_t brightness;    /* 0..100 stub, no backlight driver yet */
 } flip_ui_stub_t;
 const flip_ui_stub_t *flip_app_ui_stub(void);
+/* Latest tuner reading (runs pending analysis; main loop only). */
+const flip_tuner_result_t *flip_app_tuner(void);
 /* Runtime volume-pot trim in permille (0..1000, 1000 = unity
  * before the first main-iteration sample) and VOL overlay
  * visibility (expiry is evaluated in flip_app_main_iter). */

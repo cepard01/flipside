@@ -7,6 +7,7 @@
 
 #include "flip_app.h"
 #include "flip_param.h"
+#include "flip_tools.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -206,6 +207,7 @@ void flip_app_init(void)
     if (!bank_open)
         flip_log("flip_app: preset bank unavailable, factory only\n");
     flip_fx_init(&flip_fx, &current_preset.fx);
+    flip_tools_init();
     flip_preset_slot = 0;
     selected_param = FLIP_PARAM_DRIVE;
     prev_buttons = 0;
@@ -237,6 +239,15 @@ void flip_app_process_block(const int16_t *in_l, const int16_t *in_r,
                             uint32_t nframes)
 {
     flip_fx_process(&flip_fx, in_l, in_r, out_l, out_r, nframes);
+    /* Tuner capture / metronome click behind their screens. The
+     * click mixes over the chain output; tuner mute silences it
+     * (capture still hears the dry input). */
+    flip_tools_audio(in_l, in_r, out_l, out_r, nframes,
+                     ui_mode == UI_TUNER, ui_mode == UI_METRO,
+                     ui_stub.metro_bpm, ui_stub.metro_sig);
+    if (ui_mode == UI_TUNER && ui_stub.tuner_mute && out_l && out_r) {
+        for (uint32_t i = 0; i < nframes; i++) out_l[i] = out_r[i] = 0;
+    }
     /* Runtime pot trim, separate from preset MASTER: integer
      * pot/1000 scaling, saturation-safe (gain <= 1000 can only
      * shrink, |sample| <= 32768, product fits int32). Unity gain
@@ -281,6 +292,10 @@ flip_edit_mode_t flip_app_edit_mode(void)
                ? FLIP_MODE_EDIT : FLIP_MODE_SELECT;
 }
 const flip_ui_stub_t *flip_app_ui_stub(void) { return &ui_stub; }
+const flip_tuner_result_t *flip_app_tuner(void)
+{
+    return flip_tools_poll();
+}
 uint32_t flip_app_pot_permille(void) { return pot_gain; }
 bool flip_app_overlay_visible(void) { return overlay_visible; }
 
@@ -891,36 +906,52 @@ static void render_param(void)
     render_footer("ENC EDIT L/R PARAM PUSH CHAIN");
 }
 
-/* TUNER shell: no pitch detector yet -- renders NO SIGNAL and a
- * centred needle, never a fake note. Mute is stub state. */
+/* TUNER: real autocorrelation pitch (flip_tools), analysis in
+ * the main loop. No confident pitch renders NO SIGNAL, never a
+ * fake note. PUSH toggles output mute. */
 static void render_tuner(void)
 {
-    fb_puts(84, 64, "--", COL_FG, COL_BG, 3);
-    fb_puts(72, 104, "NO SIGNAL", COL_WARN, COL_BG, 1);
+    static const char *names[12] = {
+        "C", "C#", "D", "D#", "E", "F",
+        "F#", "G", "G#", "A", "A#", "B"
+    };
+    const flip_tuner_result_t *t = flip_tools_poll();
+    char buf[40];
+    if (t->valid) {
+        snprintf(buf, sizeof(buf), "%s%u", names[t->midi % 12u],
+                 (unsigned)(t->midi / 12u) - 1u);
+        fb_puts(84, 64, buf, COL_FG, COL_BG, 3);
+        snprintf(buf, sizeof(buf), "%u.%u HZ %+dC",
+                 (unsigned)(t->freq_mhz / 1000u),
+                 (unsigned)((t->freq_mhz % 1000u) / 100u),
+                 (int)t->cents);
+        fb_puts(64, 104, buf, COL_CYAN, COL_BG, 1);
+    } else {
+        fb_puts(84, 64, "--", COL_FG, COL_BG, 3);
+        fb_puts(72, 104, "NO SIGNAL", COL_WARN, COL_BG, 1);
+    }
     fb_bar(20, 140, 200, 10, 50, COL_PRIMARY);
-    fb_rect(118, 132, 4, 26, COL_ACCENT); /* needle at 0 cents */
+    int needle = 118 + (t->valid ? (int)t->cents * 2 : 0);
+    fb_rect((uint16_t)needle, 132, 4, 26, COL_ACCENT);
     fb_puts(20, 156, "-50", COL_FG, COL_BG, 1);
     fb_puts(104, 156, "0", COL_FG, COL_BG, 1);
     fb_puts(196, 156, "+50", COL_FG, COL_BG, 1);
-    fb_puts(8, 186, ui_stub.tuner_mute ? "MUTED (SHELL)"
-                                       : "MUTE OFF (SHELL)",
+    fb_puts(8, 186, ui_stub.tuner_mute ? "MUTED" : "MUTE OFF",
             ui_stub.tuner_mute ? COL_DESTRUCTIVE : COL_FG, COL_BG, 1);
     render_footer("PUSH MUTE HOME MENU");
 }
 
-/* METRONOME shell: BPM/tap are real UI state, no click audio
- * yet. Beat LEDs derive from the HAL clock (deterministic
- * under the emulator virtual clock). */
+/* METRONOME: real click audio (flip_tools, accent on beat 1);
+ * beat indicator follows the audio beat counter. */
 static void render_metro(void)
 {
     char buf[40];
     snprintf(buf, sizeof(buf), "%u", ui_stub.metro_bpm);
     fb_puts(64, 64, buf, COL_FG, COL_BG, 3);
     fb_puts(150, 84, "BPM", COL_CYAN, COL_BG, 2);
-    snprintf(buf, sizeof(buf), "%u/4 SHELL", ui_stub.metro_sig);
+    snprintf(buf, sizeof(buf), "%u/4", ui_stub.metro_sig);
     fb_puts(88, 116, buf, COL_FG, COL_BG, 1);
-    uint32_t beat_ms = 60000u / ui_stub.metro_bpm;
-    uint32_t beat = (flip_hal_ms() / beat_ms) % ui_stub.metro_sig;
+    uint32_t beat = flip_tools_metro_beat() % ui_stub.metro_sig;
     for (uint8_t i = 0; i < ui_stub.metro_sig; i++) {
         uint16_t x = (uint16_t)(72 + i * 28);
         bool on = i == beat;

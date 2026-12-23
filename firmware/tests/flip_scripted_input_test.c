@@ -334,19 +334,19 @@ int main(void)
     check_golden("param-edit-bass", 0xc4664677u);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
     check_golden("chain-after-param", 0xc23d37f8u);
-    /* Shell screens: HOME cycles CHAIN -> TUNER -> METRO ->
-     * LOOPER -> SCENE; stub state changes, no fake DSP. */
+    /* TUNER/METRO are real DSP now (flip_tools; goldens regen
+     * 2026-12-23, SHELL labels gone); LOOPER/SCENE still shells. */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_TUNER, "HOME cycles to TUNER");
-    check_golden("tuner-shell", 0x759e81d2u);
+    check_golden("tuner", 0x3a8ad60eu);
     tap(FLIP_BTN_PUSH);
-    CHECK(flip_app_ui_stub()->tuner_mute, "tuner mute stub toggles");
+    CHECK(flip_app_ui_stub()->tuner_mute, "tuner mute toggles");
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_METRO, "HOME cycles to METRO");
     step(0, 10);
     CHECK(flip_app_ui_stub()->metro_bpm == 130,
-          "encoder sets metronome BPM stub");
-    check_golden("metro-shell", 0x759740e5u);
+          "encoder sets metronome BPM");
+    check_golden("metro", 0x3dd367d3u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_LOOPER, "HOME cycles to LOOPER");
     tap(FLIP_BTN_PUSH);

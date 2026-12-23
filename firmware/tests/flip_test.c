@@ -1420,6 +1420,105 @@ int main(void)
         }
     }
 
+
+    /* Tuner + metronome (flip_tools): real DSP behind the screens. */
+    {
+        static int16_t tin[FLIP_BLOCK_SIZE], tout_l[FLIP_BLOCK_SIZE],
+                       tout_r[FLIP_BLOCK_SIZE];
+        flip_app_init();
+        tap_btn(FLIP_BTN_HOME); /* CHAIN */
+        tap_btn(FLIP_BTN_HOME); /* TUNER */
+        CHECK(flip_app_ui_mode() == UI_TUNER, "tuner screen reached");
+        struct { double hz; int midi; int cents_lo, cents_hi; } cases[] = {
+            {82.41, 40, -15, 15},    /* low E string */
+            {110.0, 45, -10, 10},    /* A string */
+            {440.0, 69, -10, 10},    /* A4 */
+            {452.0, 69, 35, 55},     /* sharp A4 ~ +47 cents */
+            {196.0, 55, -10, 10},    /* G string */
+        };
+        for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            /* Re-enter TUNER to reset capture between cases. */
+            go_home();
+            tap_btn(FLIP_BTN_HOME);
+            tap_btn(FLIP_BTN_HOME);
+            for (uint32_t n = 0; n < 44118u / 4u; n += FLIP_BLOCK_SIZE) {
+                for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                    tin[i] = (int16_t)(9000.0 * sin(2.0 * 3.141592653589793 *
+                        cases[c].hz * (n + i) / 44118.0) +
+                        3000.0 * sin(4.0 * 3.141592653589793 *
+                        cases[c].hz * (n + i) / 44118.0));
+                flip_app_process_block(tin, tin, tout_l, tout_r,
+                                       FLIP_BLOCK_SIZE);
+            }
+            const flip_tuner_result_t *t = flip_app_tuner();
+            CHECK(t->valid && t->midi == cases[c].midi &&
+                  t->cents >= cases[c].cents_lo &&
+                  t->cents <= cases[c].cents_hi,
+                  "tuner detects pitch/note/cents");
+            if (!(t->valid && t->midi == cases[c].midi &&
+                  t->cents >= cases[c].cents_lo &&
+                  t->cents <= cases[c].cents_hi))
+                printf("  tuner case %.2f Hz: valid=%d midi=%u "
+                       "cents=%d freq=%u mHz\n", cases[c].hz,
+                       (int)t->valid, t->midi, t->cents, t->freq_mhz);
+        }
+        /* Silence: no fake note. */
+        go_home(); tap_btn(FLIP_BTN_HOME); tap_btn(FLIP_BTN_HOME);
+        memset(tin, 0, sizeof(tin));
+        for (int n = 0; n < 300; n++)
+            flip_app_process_block(tin, tin, tout_l, tout_r,
+                                   FLIP_BLOCK_SIZE);
+        CHECK(!flip_app_tuner()->valid, "tuner silence = NO SIGNAL");
+        /* Mute silences output but capture still works. */
+        tap_btn(FLIP_BTN_PUSH);
+        for (uint32_t n = 0; n < 44118u / 4u; n += FLIP_BLOCK_SIZE) {
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                tin[i] = (int16_t)(9000.0 * sin(2.0 * 3.141592653589793 *
+                    440.0 * (n + i) / 44118.0));
+            flip_app_process_block(tin, tin, tout_l, tout_r,
+                                   FLIP_BLOCK_SIZE);
+        }
+        int muted_peak = 0;
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+            if (abs(tout_l[i]) > muted_peak) muted_peak = abs(tout_l[i]);
+        CHECK(muted_peak == 0 && flip_app_tuner()->valid,
+              "tuner mute silences out, capture alive");
+        tap_btn(FLIP_BTN_PUSH); /* unmute */
+
+        /* Metronome: click over silence, accent > beat, gap quiet.
+         * Fresh init so the fx delay/reverb tail of the tuner
+         * cases cannot fill the gap. */
+        flip_app_init();
+        tap_btn(FLIP_BTN_HOME); /* CHAIN */
+        tap_btn(FLIP_BTN_HOME); /* TUNER */
+        tap_btn(FLIP_BTN_HOME); /* METRO */
+        CHECK(flip_app_ui_mode() == UI_METRO, "metro screen reached");
+        memset(tin, 0, sizeof(tin));
+        /* 120 BPM: beat = 22059 samples. Peak in first 40 ms of
+         * beat 0 (accent), of beat 1, and in a mid-beat gap. */
+        int peak_accent = 0, peak_beat = 0, peak_gap = 0;
+        for (uint32_t n = 0; n < 44118u; n += FLIP_BLOCK_SIZE) {
+            flip_app_process_block(tin, tin, tout_l, tout_r,
+                                   FLIP_BLOCK_SIZE);
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                uint32_t at = n + i;
+                int a = abs(tout_l[i]);
+                if (at < 1764u && a > peak_accent) peak_accent = a;
+                if (at >= 22059u && at < 22059u + 1764u &&
+                    a > peak_beat) peak_beat = a;
+                if (at >= 8000u && at < 20000u && a > peak_gap)
+                    peak_gap = a;
+            }
+        }
+        CHECK(peak_accent > 8000, "metronome accent click audible");
+        CHECK(peak_beat > 4000 && peak_beat < peak_accent,
+              "metronome beat click softer than accent");
+        CHECK(peak_gap < 500, "metronome gap quiet between clicks");
+        printf("  metro peaks accent=%d beat=%d gap=%d\n",
+               peak_accent, peak_beat, peak_gap);
+        go_home();
+    }
+
     printf(failures ? "RESULT: %d FAILURE(S)\n" : "RESULT: ALL PASS\n",
            failures);
     return failures ? 1 : 0;

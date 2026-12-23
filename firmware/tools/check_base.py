@@ -50,7 +50,9 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 44 * 1024  # bumped for 9-screen device UI (flash gate is 397312 B)
+TEXT_BUDGET_BYTES = 46 * 1024  # 44 -> 46 KiB 2026-12-23: tuner +
+# metronome DSP (dsp/flip_tools.c, measured portable text 45,230 B);
+# flash gate remains 397312 B, >88% headroom.
 DATA_BUDGET_BYTES = 1536
 BSS_BUDGET_BYTES = 320 * 1024
 

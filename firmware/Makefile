@@ -58,7 +58,7 @@ HOST_SRCS := \
 	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
-	$(DSPDIR)/flip_param.c \
+	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
 	$(EMUDIR)/flip_emu.c
 
 HOST_OBJS := $(patsubst %.c,$(BUILDDIR)/host/%.o,$(HOST_SRCS))
@@ -103,7 +103,7 @@ CROSS_SRCS := \
 	$(APPDIR)/flip_proto.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
-	$(DSPDIR)/flip_param.c \
+	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
 	hal/hal_jieli.c
 
 CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS)) \
@@ -169,7 +169,7 @@ TEST_BIN := $(BUILDDIR)/flip_test
 TEST_SRCS := $(APPDIR)/flip_app.c $(APPDIR)/flip_store.c \
              $(APPDIR)/flip_store_hal.c $(APPDIR)/flip_bank.c \
              $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
-             $(DSPDIR)/flip_param.c \
+             $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
              tests/flip_test.c
 
 $(TEST_BIN): $(TEST_SRCS)
@@ -192,7 +192,7 @@ $(HAL_TEST_BIN): $(HAL_TEST_SRCS)
 STORE_HAL_BIN := $(BUILDDIR)/flip_store_hal_test
 STORE_HAL_SRCS := $(EMUDIR)/flip_emu.c $(APPDIR)/flip_store.c \
                   $(APPDIR)/flip_store_hal.c $(APPDIR)/flip_bank.c \
-                  $(DSPDIR)/flip_param.c \
+                  $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
                   tests/flip_store_hal_test.c
 $(STORE_HAL_BIN): $(STORE_HAL_SRCS)
 	@$(MKDIR) $(dir $@)

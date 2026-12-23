@@ -18,7 +18,8 @@ bring-up to prove).
 | 20 amp models | base-ready (3) | Drive models clean/crunch/high-gain in Q21; model = parameter set, adding models is data + voicing, not architecture. |
 | 20 cab sims + user IR loading | interface | FIR cab today (48 taps). IR region in flash layout; IR length budget: 512 taps @44.1kHz max by CPU (measure on chip), stored int16. |
 | FX (gate/comp/drive), MOD, DLY, REV | base-ready (no MOD yet) | Gate/comp/drive/tone/EQ/cab/delay/reverb running; MOD slot reserved in graph + parameter system. |
-| Tuner | interface | Input tap point defined (pre-gate dry); algorithm lands as feature through gate. |
+| Tuner | base-ready | Autocorrelation pitch 65-1200 Hz on dry input (`dsp/flip_tools.c`), analysis in main loop (ISR only captures), note/cents/Hz on screen, PUSH mute. Host-pinned 82/110/196/440/452 Hz; chip-path realtime via `emulator/tools/tools-check.py`. |
+| Metronome | base-ready | Click audio in ISR (accent beat 1, 40-240 BPM, tap tempo), beat indicator from audio counter; same tools-check. |
 | Bluetooth audio (backing track) | research | Radio/BLE stack on AC791N via pendel-bsp study; CPU budget must reserve mixing + resampling. Not promised until measured. |
 | BLE app control / editor | interface | Versioned protocol spec (framing, CRC, bounds-checked parser, fuzzed). Transport (BLE vs USB) is below the protocol. |
 | USB audio / OTG recording | interface | Dry+wet path defined in graph; HAL audio contract covers block IO. Chip USB device bring-up is hardware work. |
