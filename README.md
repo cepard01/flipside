@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/banner.png" alt="FLIPSIDE — Flip your tone." width="100%"></p>
+<p align="center"><img src="assets/banner.svg" alt="FLIPSIDE — Flip your tone." width="100%"></p>
 
 <p align="center">
   <img alt="License GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-22D3EE">
@@ -18,7 +18,6 @@ emulator so everything is proven on PC before any hardware is touched.
 > until a 1 MiB backup exists and recovery is rehearsed —
 > see [`firmware/docs/flash-safety.md`](firmware/docs/flash-safety.md).
 
-<p align="center"><img src="assets/screens.png" alt="FLIPSIDE screens" width="100%"></p>
 
 ## Stock coverage — measured 2026-12-23
 
@@ -96,7 +95,6 @@ Cyan/teal on slate, no red. Color means state: cyan = selection,
 teal = active, amber = warning. Archivo + IBM Plex Mono, sentence case,
 hairlines over fills — tuned for a 240×240 ST7789, not for HTML.
 
-<p align="center"><img src="assets/home.png" alt="FLIPSIDE HOME" width="420"></p>
 
 ## Legal
 
