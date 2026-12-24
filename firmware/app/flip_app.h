@@ -13,11 +13,11 @@
  * SCENE/STAGE landed 2026-12-23; every screen renders in the
  * foundation system (legacy 5x7 font removed).
  * HOME (boot) is the play screen, CHAIN the block list,
- * PRESETS the 40-slot list, MODEL the per-block model list,
+ * PRESETS the 80-slot list, MODEL the per-block model list,
  * PARAM the large-value editor; TUNER (autocorrelation pitch)
  * METRO (click audio) and LOOPER (3 s mu-law loop) are real
- * DSP (flip_tools.h); SCENE is a shell over stub state until
- * morph lands (never faked), SETTINGS edits real
+ * DSP (flip_tools.h); SCENE applies the real A-D parameter
+ * snapshots (morph parked, never faked), SETTINGS edits real
  * output/dither plus stub
  * brightness, STAGE is a high-contrast HOME. Original FLIPSIDE
  * design; stock panel behavior was study-only input to the
@@ -45,13 +45,14 @@
  *                         transport rec/play/overdub;
  *                         GLOBAL EQ: on/off toggle;
  *                         SETLIST: play entry (long: remove);
- *                         SCENE: next
- *                         scene (stub); SETTINGS: toggle edit.
+ *                         SCENE: apply next scene;
+ *                         SETTINGS: toggle edit.
  *   LEFT / RIGHT          HOME/STAGE: previous / next preset;
  *                         CHAIN/PARAM: move parameter selection;
  *                         PRESETS: page -/+ 6 slots; MODEL:
  *                         toggle block on/off; METRO: BPM -/+ 1;
- *                         LOOPER: speed -/+ 5; SCENE: scene -/+;
+ *                         LOOPER: speed -/+ 5; SCENE: apply
+ *                         prev/next scene;
  *                         GLOBAL EQ: select band;
  *                         SETLIST: move entry up/down;
  *                         SETTINGS: scroll.
@@ -62,7 +63,8 @@
  *                         DRIVE: cycle drive model;
  *                         GLOBAL EQ: reset flat;
  *                         SETLIST: append current preset; LOOPER:
- *                         reverse toggle; ignored elsewhere.
+ *                         reverse toggle; SCENE: snapshot live
+ *                         sound into next scene; ignored elsewhere.
  *   encoder (up/down)     HOME/STAGE/CHAIN: move block row
  *                         (mockup enc=block); PARAM: edit
  *                         the selected parameter;
@@ -70,7 +72,7 @@
  *                         slots; MODEL: pick model; METRO: BPM;
  *                         GLOBAL EQ: edit band gain;
  *                         SETLIST: scroll entries; LOOPER:
- *                         speed; SCENE: morph % (stub);
+ *                         speed; SCENE: morph % (parked);
  *                         SETTINGS: scroll, or edit when editing.
  *   VOL- / VOL+ (- / +)   preset master -/+ 5, every screen
  *   LEFT+RIGHT chord      CHAIN/PARAM only: save current preset
@@ -84,7 +86,8 @@
  * unsaved edits opens the unsaved dialog (Save and switch /
  * Discard / Cancel) instead of silently discarding. DRIVE,
  * DLY (DIGITAL/ANALOG/TAPE/PING-PONG) and REV (HALL/ROOM/
- * PLATE/SPRING) have real DSP models; MOD does not exist yet.
+ * PLATE/SPRING) and MOD (CHORUS/PHASER/TREMOLO/FLANGER)
+ * have real DSP models.
  *
  * Same-frame order is defined: save-chord latch, HOME, PUSH,
  * LEFT/RIGHT/PARA, VOL-/+, then the encoder in the resulting
@@ -118,7 +121,8 @@
  * 20 built-in cab models. An empty/corrupt slot falls back to
  * its factory preset; a saved record always wins. The bank
  * journal holds 128 slots: presets 0..79,
- * spare 80..124, reserved global records 125..127. A bank written
+ * spare 80..123, user IR 124, reserved globals 125..127.
+ * A bank written
  * by the 40-preset build opens unchanged (same region, record
  * format and slot numbering); P41..P80 start at their factory
  * presets until saved.
@@ -193,6 +197,26 @@ void flip_app_load_preset(uint8_t slot);
 int flip_app_save_preset(void);
 /* True when the current preset has unsaved edits. */
 bool flip_app_preset_dirty(void);
+/* Scenes A-D: parameter snapshots inside the preset record.
+ * Scene A is the preset base (schema fx); loading a preset
+ * starts on A. Selecting a scene writes the live parameters
+ * back into the active snapshot, then applies the target set
+ * (delay/reverb tails keep running); a never-used scene clones
+ * the live sound on first select and marks the preset dirty,
+ * while switching between enabled scenes dirties nothing by
+ * itself. Edits belong to the active scene and persist with
+ * the preset on save; the active scene itself is runtime only.
+ * Morph A<->B is parked; side B data is preserved on save.
+ * select/capture return 0 ok, -1 scene out of range. */
+uint8_t flip_app_scene_active(void); /* 0..3 = A..D */
+bool flip_app_scene_enabled(uint8_t scene);
+const flip_fx_params_t *flip_app_scene_params(uint8_t scene);
+int flip_app_scene_select(uint8_t scene);
+int flip_app_scene_capture(uint8_t scene); /* snapshot live -> scene */
+/* User cab IR length in taps (0 = none). The authored taps
+ * persist in spare bank slot 124 via editor IR_CHUNK/IR_COMMIT
+ * and reload at boot; see flip_app_editor_handle. */
+uint16_t flip_app_ir_len(void);
 /* Open bank for tests/editor, NULL when unavailable (factory-only). */
 flip_bank_t *flip_app_bank(void);
 uint8_t flip_app_selected_param(void);
@@ -211,9 +235,8 @@ typedef enum { FLIP_MODE_SELECT = 0, FLIP_MODE_EDIT } flip_edit_mode_t;
 ui_mode_t flip_app_ui_mode(void);
 flip_screen_t flip_app_screen(void);
 flip_edit_mode_t flip_app_edit_mode(void);
-/* Shell state for screens whose DSP feature does not exist yet
- * (tuner/metronome/looper/scene morph) plus settings UI state.
- * Rendered clearly as shells; never presented as live DSP. */
+/* UI state for the tool screens plus settings; morph_pct is
+ * parked shell state, rendered as such, never as live DSP. */
 typedef struct {
     bool tuner_mute;
     uint16_t metro_bpm;    /* 40..240 */
@@ -221,8 +244,8 @@ typedef struct {
     uint8_t looper_state;  /* flip_looper_state_t mirror */
     uint8_t looper_speed;  /* percent 50..150 varispeed */
     bool looper_reverse;
-    uint8_t scene;         /* 0..3 = A..D (stub selection) */
-    uint8_t morph_pct;     /* 0..100 (stub) */
+    uint8_t scene;         /* 0..3 = A..D active snapshot */
+    uint8_t morph_pct;     /* 0..100 (parked, interpolates nil) */
     uint8_t settings_sel;
     bool settings_edit;
     uint8_t chain_sel;    /* CHAIN row 0..7 blocks (chain order), 8 = MASTER */
@@ -293,11 +316,17 @@ void flip_app_setlist_step(int dir); /* activate + load next/prev */
  * carries flip_proto frames 7-bit packed via flip_usb_midi.c;
  * BLE-MIDI / UART could carry the same frames). Handles PING,
  * GET/SET_PARAM (stable PIDs), GET_PRESET summary,
+ * SET_PRESET (chunked whole-record write to a user slot,
+ * documented at editor_set_preset in flip_app.c),
  * SELECT_PRESET (explicit editor action: discards unsaved edits),
  * GET/SET_GLOBAL_EQ, GET/SET_SETLIST, SETLIST_STEP,
  * GET/SET_FOOTSWITCH, BACKUP/RESTORE (chunked record protocol,
  * documented at editor_backup in flip_app.c), IR_CHUNK/IR_COMMIT
- * (user cab IR, RAM only). Writes the response
+ * (user cab IR: chunked upload, commit persists the authored
+ * taps to spare bank slot 124 with CRC, journal-atomic vs power
+ * loss, reloaded at boot; commit total 0 clears; response
+ * [len u16, persisted u8], persisted=0 only when the bank is
+ * closed and the IR loaded RAM-only). Writes the response
  * payload, returns its length and sets *resp_cmd
  * (FLIP_CMD_RESPONSE/ERROR); -1 on NULL/undersized output. */
 int flip_app_editor_handle(const flip_proto_msg_t *msg,
@@ -319,28 +348,52 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
  * persists in reserved bank slot 125 (own magic/CRC record;
  * preset schema untouched), is editable on the CONNECT screen
  * and via editor GET/SET_FOOTSWITCH (0x55/0x56, SET saves at
- * once). A press fires on value >= 64; release is ignored.
- * SCENE_A/B only move the stub scene selection: morph is
- * parked, so they change no DSP (never faked). TUNER enters
+ * once). A press is value >= 64, release < 64. With no hold
+ * action the tap fires on press (legacy); with a hold action
+ * the tap fires on a short release and the hold action fires
+ * after FLIP_FS_HOLD_MS (polled in the main loop).
+ * SCENE_A..D apply that scene snapshot at once (tails
+ * preserved; morph is parked). TUNER enters
  * the tuner screen (press again: HOME); BYPASS toggles every
  * block off/on (runtime mask, preset untouched); MUTE toggles
  * a runtime output mute. Preset/setlist steps go through the
  * unsaved-edit dialog like panel navigation. */
+/* Action IDs are persisted in bank slot 125: append-only,
+ * never renumber (SCENE_C/D appended after SETLIST_NEXT). */
 enum {
     FLIP_FS_NONE = 0, FLIP_FS_PRESET_PREV, FLIP_FS_PRESET_NEXT,
     FLIP_FS_SCENE_A, FLIP_FS_SCENE_B, FLIP_FS_TUNER,
     FLIP_FS_LOOPER, FLIP_FS_BYPASS, FLIP_FS_MUTE,
     FLIP_FS_SETLIST_PREV, FLIP_FS_SETLIST_NEXT,
+    FLIP_FS_SCENE_C, FLIP_FS_SCENE_D,
+    FLIP_FS_TAP_TEMPO, /* appended block L: tap delay+metro */
     FLIP_FS_ACTION_COUNT
 };
 #define FLIP_FOOTSWITCH_COUNT 4
 #define FLIP_FOOTSWITCH_CC_BASE 20 /* A=20 B=21 C=22 D=23 */
 #define FLIP_EXPRESSION_CC_DEFAULT 11
+/* Expression calibration (block L): the incoming CC value is
+ * mapped through [expr_min, expr_max] (heel/toe as captured on
+ * CONNECT EXP CAL) and a curve before it drives expr_pid, so a
+ * pedal that never reaches 0/127 still sweeps the full range.
+ * Defaults 0/127/LINEAR reproduce the uncalibrated mapping. */
+enum {
+    FLIP_EXPR_CURVE_LINEAR = 0, FLIP_EXPR_CURVE_SOFT,
+    FLIP_EXPR_CURVE_EXP, FLIP_EXPR_CURVE_COUNT
+};
 typedef struct {
-    uint8_t action[FLIP_FOOTSWITCH_COUNT]; /* FLIP_FS_* */
+    uint8_t action[FLIP_FOOTSWITCH_COUNT]; /* FLIP_FS_* tap */
     uint8_t expr_cc;                       /* 0..127 */
     uint16_t expr_pid;                     /* expression target */
+    /* Block L appends (record v2; v1 records load with these
+     * defaulted). hold_action[i] != NONE defers the tap action
+     * to release and fires the hold action after
+     * FLIP_FS_HOLD_MS held; NONE keeps legacy press-fire. */
+    uint8_t hold_action[FLIP_FOOTSWITCH_COUNT];
+    uint8_t expr_min, expr_max;            /* heel/toe CC 0..127 */
+    uint8_t expr_curve;                    /* FLIP_EXPR_CURVE_* */
 } flip_footswitch_t;
+#define FLIP_FS_HOLD_MS 600u
 const flip_footswitch_t *flip_app_footswitch(void);
 int flip_app_footswitch_set(const flip_footswitch_t *cfg,
                             bool save_now); /* 0 ok, -1 invalid */
@@ -353,6 +406,23 @@ void flip_app_midi_note(bool on, uint8_t note, uint8_t velocity);
 void flip_app_midi_pitch_bend(int16_t bend);
 uint8_t flip_app_keys_active(void);
 void flip_app_midi_pc(uint8_t program);
+/* MIDI real-time (0xF8 clock 24 PPQN, 0xFA start, 0xFB
+ * continue, 0xFC stop) from USB/BLE decoders. Clock syncs the
+ * metronome BPM and the delay time (quarter note, clamped to
+ * the 30..900 ms delay range) once a full beat is measured;
+ * stop or >2 s without clock unlocks (tempo kept). Tap tempo
+ * (panel/footswitch) unlocks clock sync. */
+void flip_app_midi_realtime(uint8_t byte, uint32_t now_ms);
+bool flip_app_midi_clock_locked(void);
+uint16_t flip_app_midi_clock_bpm(void); /* 0 = never locked */
+/* Footswitch hold poll (main loop calls it; tests may too). */
+void flip_app_footswitch_poll(uint32_t now_ms);
+/* Expression calibration state for CONNECT/tests: last raw CC
+ * value seen (-1 none), calibrated permille, capture stage
+ * (0 idle, 1 heel, 2 toe). */
+int flip_app_expression_raw(void);
+uint16_t flip_app_expression_permille(void);
+uint8_t flip_app_expr_cal_stage(void);
 void flip_app_expression(uint16_t permille);
 int flip_app_set_expression_assign(uint16_t pid); /* 0 ok, -1 bad */
 uint16_t flip_app_expression_assign(void);

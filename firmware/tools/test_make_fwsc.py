@@ -271,6 +271,23 @@ class ParserFuzzTest(unittest.TestCase):
         # checksums were untouched; bound it tightly.
         self.assertLess(accepted, 50)
 
+    def test_every_single_byte_corruption_rejected(self):
+        # Exhaustive, not sampled: flipping any one byte of a
+        # minimal package (head, manifest, padding, app) must
+        # fail verification, plain and encrypted. Measured
+        # 0/20480 accepted in both forms at introduction; a
+        # future format change that leaves a byte uncovered by
+        # any CRC/hash fails here by offset.
+        for encrypt in (False, True):
+            pkg = fw.build_fwsc(fake_app(64), encrypt=encrypt)
+            for off in range(len(pkg)):
+                mutated = bytearray(pkg)
+                mutated[off] ^= 0xFF
+                with self.assertRaises(
+                        ValueError,
+                        msg=f"encrypt={encrypt} off={off}"):
+                    fw.verify_fwsc(bytes(mutated))
+
     def test_all_truncations_rejected(self):
         pkg = fw.build_fwsc(fake_app(3000))
         for cut in list(range(0, 512)) + [1000, 4096, fw.APP_BASE,
@@ -742,6 +759,191 @@ class VendorAcceptanceMatrixTest(unittest.TestCase):
             help_out = run_cli("--help")
             self.assertNotIn("--flash", help_out.stdout)
             self.assertNotIn("--write", help_out.stdout)
+
+class OtaStagingTest(unittest.TestCase):
+    """Two-stage OTA staging simulation (block H): stage loader,
+    UPDATA_PARM record, boot decision, loader install, resume.
+    Loader bytes are synthetic model input; nothing here claims
+    vendor-loader acceptance or writes hardware."""
+
+    def setUp(self):
+        self.app = fake_app(9000)          # 3 padded sectors
+        self.package = fw.build_fwsc(self.app)
+        self.loader = bytes((i * 17 + 5) % 256 for i in range(600))
+
+    def test_end_to_end_preserves_regions(self):
+        flash = fw._seeded_flash()
+        before = {r: flash.read(r[0], r[1] - r[0])
+                  for r in fw.OTA_PRESERVED}
+        old_app = flash.read(fw.APP_BASE, 12288)
+        result = fw.simulate_ota(self.package, self.loader,
+                                 flash=flash)
+        self.assertEqual(result.boot_after, "app")
+        self.assertEqual(result.identity, "ota-Pocket AMP_900")
+        self.assertEqual(result.sectors_written, 3)
+        self.assertEqual(result.sectors_skipped, 0)
+        self.assertNotEqual(old_app,
+                            flash.read(fw.APP_BASE, 12288))
+        self.assertEqual(
+            flash.read(fw.APP_BASE, 12288),
+            self.package[fw.APP_BASE:fw.APP_BASE + 12288])
+        for region, data in before.items():
+            self.assertEqual(flash.read(region[0],
+                                        region[1] - region[0]),
+                             data, f"region {region} preserved")
+        # Staging erased, record invalidated.
+        self.assertEqual(
+            flash.read(fw.OTA_STAGING,
+                       fw.OTA_STAGING_END - fw.OTA_STAGING),
+            b"\xFF" * (fw.OTA_STAGING_END - fw.OTA_STAGING))
+        self.assertEqual(fw.ota_boot_decision(flash), "app")
+
+    def test_encrypted_package_installs_stored_form(self):
+        package = fw.build_fwsc(self.app, encrypt=True)
+        flash = fw._seeded_flash()
+        fw.simulate_ota(package, self.loader, flash=flash)
+        self.assertEqual(
+            flash.read(fw.APP_BASE, 12288),
+            package[fw.APP_BASE:fw.APP_BASE + 12288])
+        self.assertEqual(fw.sfc_crypt(
+            flash.read(fw.APP_BASE, len(self.app))), self.app)
+
+    def test_boot_decision_matrix(self):
+        flash = fw._seeded_flash()
+        self.assertEqual(fw.ota_boot_decision(flash), "app",
+                         "dirty staging, no record: app")
+        fw.ota_stage_loader(flash, self.loader)
+        self.assertEqual(fw.ota_boot_decision(flash), "app",
+                         "staged loader, no record: app")
+        fw.ota_write_record(flash, "ota-Pocket AMP_900")
+        self.assertEqual(fw.ota_boot_decision(flash), "loader")
+        # Corrupt the staged loader body (NOR: clear a bit).
+        addr = fw.OTA_STAGING + fw.LOADER_HEAD_SIZE + 10
+        flash.write(addr, bytes([flash.read(addr, 1)[0] & 0xFE]))
+        self.assertEqual(fw.ota_boot_decision(flash), "recovery",
+                         "valid record + damaged loader: recovery")
+        # Corrupt the record: back to app (staging ignored).
+        flash.write(fw.OTA_RECORD + 6, b"\x00")
+        self.assertEqual(fw.ota_boot_decision(flash), "app")
+
+    def test_record_layout(self):
+        rec = fw.build_updata_parm("ota-Pocket AMP_900")
+        self.assertEqual(len(rec), 112)
+        self.assertEqual(struct.unpack_from("<HH", rec, 2),
+                         (0x5A0D, 0x5A01))
+        self.assertEqual(rec[6:8], b"AT")
+        self.assertEqual(rec[8:26], b"ota-Pocket AMP_900")
+        self.assertEqual(struct.unpack_from("<I", rec, 72)[0],
+                         fw.OTA_STAGING)
+        crc = struct.unpack_from("<H", rec, 0)[0]
+        self.assertNotEqual(crc, 0)
+        self.assertEqual(crc, fw.crc16_ccitt(rec[2:80]))
+        with self.assertRaises(ValueError):
+            fw.build_updata_parm("")
+        with self.assertRaises(ValueError):
+            fw.build_updata_parm("x" * 64)
+        with self.assertRaises(UnicodeEncodeError):
+            fw.build_updata_parm("ota-Pocket AMP_9é0")
+
+    def test_refusals(self):
+        flash = fw._seeded_flash()
+        with self.assertRaises(ValueError):
+            fw.ota_stage_loader(flash, b"")
+        with self.assertRaises(ValueError):
+            fw.ota_stage_loader(flash,
+                                b"\x00" * (fw.LOADER_MAX_BODY + 1))
+        # Loader stage without a record refuses to install.
+        fw.ota_stage_loader(flash, self.loader)
+        with self.assertRaises(ValueError):
+            fw.ota_run_loader(flash, self.package)
+        # Record area not erased (second write) refused.
+        fw.ota_write_record(flash, "ota-Pocket AMP_900")
+        with self.assertRaises(ValueError):
+            fw.ota_write_record(flash, "ota-Pocket AMP_900")
+        # App reaching the preset bank refused before any write.
+        big = fw.build_fwsc(fake_app(fw.PRESET_BANK[0] - fw.APP_BASE
+                                     + 1))
+        app_before = flash.read(fw.APP_BASE, 4096)
+        with self.assertRaises(ValueError):
+            fw.ota_run_loader(flash, big)
+        self.assertEqual(flash.read(fw.APP_BASE, 4096), app_before)
+
+    def test_resume_skips_equal_sectors(self):
+        flash = fw._seeded_flash()
+        fw.ota_stage_loader(flash, self.loader)
+        fw.ota_write_record(flash, "ota-Pocket AMP_900")
+        # Pre-install the first sector, as a cut mid-install would.
+        sector = self.package[fw.APP_BASE:fw.APP_BASE + 4096]
+        flash.erase_sector(fw.APP_BASE // 4096)
+        flash.write(fw.APP_BASE, sector)
+        result = fw.ota_run_loader(flash, self.package)
+        self.assertEqual(result.sectors_skipped, 1)
+        self.assertEqual(result.sectors_written, 2)
+        self.assertEqual(result.boot_after, "app")
+
+    def test_power_cut_matrix(self):
+        """Every cut point: old app intact, loader resume, or the
+        completed new app. Never torn, never recovery."""
+        total = fw.simulate_ota(self.package, self.loader).ops
+        self.assertGreater(total, 20)
+        new_app = self.package[fw.APP_BASE:fw.APP_BASE + 12288]
+        for cut in range(total + 1):
+            flash = fw._seeded_flash()
+            old_app = flash.read(fw.APP_BASE, 12288)
+            preserved = {r: flash.read(r[0], r[1] - r[0])
+                         for r in fw.OTA_PRESERVED}
+            try:
+                fw.simulate_ota(self.package, self.loader,
+                                flash=flash, cut_after=cut)
+                decision = "done"
+            except fw.PowerCut:
+                decision = fw.ota_boot_decision(flash)
+            app_now = flash.read(fw.APP_BASE, 12288)
+            self.assertIn(decision, ("app", "loader", "done"),
+                          f"cut {cut}: decision {decision}")
+            if decision == "app":
+                self.assertIn(app_now, (old_app, new_app),
+                              f"cut {cut}: app torn")
+                # Redo the whole flow: must succeed from here.
+                fw.simulate_ota(self.package, self.loader,
+                                flash=flash)
+            elif decision == "loader":
+                result = fw.ota_run_loader(flash, self.package)
+                self.assertEqual(result.boot_after, "app")
+            self.assertEqual(flash.read(fw.APP_BASE, 12288),
+                             new_app, f"cut {cut}: final app")
+            for region, data in preserved.items():
+                self.assertEqual(
+                    flash.read(region[0], region[1] - region[0]),
+                    data, f"cut {cut}: region {region} preserved")
+
+    def test_cli_simulate_ota(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "out.fwsc"
+            loader = Path(tmp) / "loader.bin"
+            pkg.write_bytes(self.package)
+            loader.write_bytes(self.loader)
+            before = sorted(p.name for p in Path(tmp).iterdir())
+            r = subprocess.run(
+                [sys.executable,
+                 str(Path(__file__).with_name("make_fwsc.py")),
+                 "--simulate-ota", str(pkg),
+                 "--loader", str(loader)],
+                capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("simulated OTA staging", r.stdout)
+            self.assertIn("nothing written to hardware", r.stdout)
+            self.assertIn("not verified installable", r.stdout)
+            self.assertEqual(
+                sorted(p.name for p in Path(tmp).iterdir()), before,
+                "CLI writes no files")
+            # --loader is required and scoped to this mode.
+            r = subprocess.run(
+                [sys.executable,
+                 str(Path(__file__).with_name("make_fwsc.py")),
+                 "--simulate-ota", str(pkg)],
+                capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

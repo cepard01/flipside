@@ -18,7 +18,14 @@
 
 #define FS 44118.0
 #define WIDE_MAX (32 << 21)          /* Q21 headroom clamp: +/-32.0 */
-#define CAB_TAPS 48
+/* Built-in cab FIR length (block I study, docs/dsp-quality.md):
+ * 48 -> 64 taps. At the darkest voicing (fc 4 kHz) passband
+ * ripple drops 0.28 -> 0.04 dB and the transition sharpens;
+ * 96 taps gains <0.1 dB more for double the MACs of 48, so 64
+ * (32 symmetric MAC/ch, +0.18 ms latency) is the sweet spot.
+ * User IR stays <=128 taps: 256 would double the worst-case
+ * 128 MAC/ch and add ~1.3 KiB BSS for 2.9 ms more window. */
+#define CAB_TAPS 64
 
 /* ------------------------------------------------------------------ */
 /* Wide Q21 helpers (existing flip_q21_* saturate at +/-1.0, which is */
@@ -178,26 +185,29 @@ static const amp_voicing_t amp_voicing[FLIP_AMP_MODEL_COUNT] = {
     /* BRIT     */ { 2.00, 0.05, 0.90, 0.90, 220,  0.0, 1100,  2.5, 3800,  1.5 },
     /* TWEED    */ { 1.40, 0.08, 0.70, 0.95, 150,  2.0,  500,  0.0, 2400, -2.0 },
     /* RECTO    */ { 3.40, 0.08, 0.75, 0.80, 140,  1.5,  550, -3.5, 3600,  2.0 },
-    /* CHIME    */ { 1.05, 0.01, 0.95, 0.98, 170, -1.0,  700, -1.0, 4200,  2.5 },
-    /* WARM     */ { 1.15, 0.03, 0.72, 0.97, 160,  2.5,  520,  1.0, 2600, -1.5 },
+    /* CHIME    */ { 0.95, 0.01, 0.98, 1.05, 170, -2.5,  700, -2.0, 4600,  3.5 },
+    /* WARM     */ { 1.25, 0.01, 0.72, 0.97, 180,  1.0,  600,  1.5, 2300, -2.5 },
     /* JAZZ     */ { 1.00, 0.02, 0.65, 1.00, 150,  1.5,  480,  2.0, 2100, -3.0 },
-    /* SURF     */ { 1.10, 0.01, 0.90, 0.97, 190, -0.5,  750, -2.0, 4000,  2.0 },
-    /* EDGE     */ { 1.55, 0.05, 0.82, 0.93, 175,  0.5,  720,  1.8, 3300,  0.5 },
+    /* SURF     */ { 1.20, 0.01, 0.95, 0.97, 190,  1.5,  750, -3.5, 4300,  3.0 },
+    /* EDGE     */ { 1.35, 0.03, 0.82, 0.93, 175,  0.5,  720,  2.4, 3300,  0.5 },
     /* BLUES    */ { 1.65, 0.09, 0.68, 0.92, 155,  2.0,  560,  2.2, 2500, -1.0 },
-    /* STACK    */ { 2.30, 0.05, 0.88, 0.88, 210,  0.0, 1000,  3.0, 3900,  1.8 },
+    /* STACK    */ { 2.50, 0.05, 0.88, 0.88, 210, -1.0, 1000,  3.0, 4100,  2.4 },
     /* GRIT     */ { 2.00, 0.12, 0.60, 0.90, 200, -1.0,  850,  1.0, 3000, -0.5 },
-    /* SLUDGE   */ { 3.00, 0.16, 0.50, 0.82, 130,  3.5,  420,  1.5, 2200, -2.5 },
+    /* SLUDGE   */ { 3.00, 0.16, 0.50, 0.82, 130,  3.5,  420,  2.5, 2200, -1.5 },
     /* THRASH   */ { 3.80, 0.04, 0.82, 0.78, 150,  1.0,  600, -4.0, 3800,  2.5 },
     /* TIGHT    */ { 3.20, 0.03, 0.90, 0.80, 230, -2.0,  800, -1.0, 3600,  1.5 },
-    /* DOOM     */ { 2.80, 0.18, 0.45, 0.80, 120,  4.0,  380,  2.0, 1900, -3.0 },
+    /* DOOM     */ { 2.80, 0.18, 0.38, 0.80, 120,  4.5,  380,  2.0, 1900, -4.0 },
     /* SOLO     */ { 2.90, 0.07, 0.78, 0.84, 185,  0.0, 1050,  4.0, 3400,  1.2 },
     /* ACOUSTIC */ { 0.90, 0.00, 0.98, 1.02, 140,  1.0,  900, -1.5, 5200,  2.0 },
 };
 
 /* Cab voicings, indexed by FLIP_CAB_*: high-pass corner, body
  * resonance peak, presence peak and FIR low-pass cutoff. Rows
- * 0..3 reproduce the original voicings exactly (body flat =
- * bypassed; IR row is the no-IR-loaded fallback guard). Rows
+ * 0..2 reproduce the original voicings exactly (body flat =
+ * bypassed). The IR row is the no-IR-loaded fallback guard:
+ * deliberately a neutral, brighter-than-any-cab voicing, not
+ * a clone of 2X12, so selecting IR CUSTOM with nothing loaded
+ * is audibly "no cab yet" instead of a duplicate model. Rows
  * 4..20 are new original voicings. */
 typedef struct {
     double hp_hz, body_hz, body_q, body_db;
@@ -207,24 +217,24 @@ static const cab_voicing_t cab_voicing[FLIP_CAB_MODEL_COUNT] = {
     /* 2X12         */ {  85, 300, 1.0, 0.0, 2800, 3.0, 5600 },
     /* 1X12         */ { 110, 300, 1.0, 0.0, 2400, 1.5, 4800 },
     /* 4X12         */ {  70, 300, 1.0, 0.0, 3200, 4.0, 6200 },
-    /* IR CUSTOM    */ {  85, 300, 1.0, 0.0, 2800, 3.0, 5600 },
+    /* IR CUSTOM    */ {  60, 300, 1.0, 0.0, 2800, 0.0, 8000 },
     /* 1X10         */ { 130, 700, 1.2, 2.0, 2600, 1.0, 4400 },
-    /* 2X10         */ { 105, 550, 1.0, 1.0, 3000, 2.5, 5200 },
+    /* 2X10         */ { 100, 650, 1.0, 2.0, 3200, 3.5, 5600 },
     /* 4X10         */ {  80, 420, 0.9, 2.0, 2900, 2.0, 5000 },
     /* 1X15         */ {  60, 180, 0.8, 2.5, 2100, 0.5, 4200 },
     /* 2X15         */ {  55, 150, 0.8, 3.5, 2000, 0.0, 4000 },
-    /* OPEN 1X12    */ {  95, 350, 1.0,-1.5, 2700, 2.0, 5400 },
+    /* OPEN 1X12    */ {  95, 350, 1.0,-2.5, 2900, 2.5, 5800 },
     /* OPEN 2X12    */ {  80, 300, 0.9,-1.0, 3000, 3.0, 5800 },
     /* CLOSED 2X12  */ {  90, 240, 1.1, 2.0, 2600, 2.0, 5200 },
     /* VINTAGE 4X12 */ {  75, 220, 0.9, 1.5, 2500, 1.5, 4800 },
-    /* MODERN 4X12  */ {  65, 200, 1.0, 1.0, 3400, 4.5, 6400 },
+    /* MODERN 4X12  */ {  65, 170, 1.0, 0.5, 3600, 5.5, 6800 },
     /* BRIGHT 1X12  */ { 115, 600, 1.0, 0.0, 3600, 4.0, 6600 },
-    /* DARK 2X12    */ {  85, 260, 1.0, 2.0, 2200, 0.0, 4400 },
+    /* DARK 2X12    */ {  85, 300, 1.0, 2.5, 2000,-1.0, 4000 },
     /* SCOOP 4X12   */ {  70, 180, 1.0, 3.0, 3300, 4.0, 6000 },
     /* MID 2X12     */ {  95, 800, 1.1, 3.0, 2700, 2.0, 5200 },
     /* SMALL 1X8    */ { 180, 900, 1.4, 3.0, 2400, 0.0, 3600 },
     /* SUB 2X12     */ {  50, 120, 0.8, 4.0, 2400, 1.0, 4800 },
-    /* AIR 2X12     */ {  75, 320, 0.9,-0.5, 3800, 4.0, 7000 },
+    /* AIR 2X12     */ {  75, 320, 0.9,-0.5, 4000, 4.5, 7000 },
 };
 
 static void design_filters(flip_fx_chain_t *fx)
@@ -317,24 +327,27 @@ const flip_global_eq_t *flip_fx_global_eq(const flip_fx_chain_t *fx)
     return fx ? &fx->geq : NULL;
 }
 
+static double cab_tap(double fc, int i)
+{
+    double n = (double)i - (CAB_TAPS - 1) / 2.0;
+    double sinc = (n == 0.0) ? 2.0 * fc
+                             : sin(2.0 * 3.141592653589793 * fc * n) /
+                                   (3.141592653589793 * n);
+    double win = 0.54 - 0.46 * cos(2.0 * 3.141592653589793 * i /
+                                   (CAB_TAPS - 1));
+    return sinc * win;
+}
 static void design_cab(flip_fx_chain_t *fx)
 {
     double fc_hz = cab_voicing[fx->params.cab_model].fir_hz;
     const double fc = fc_hz / FS;
+    /* Two passes, no tap array on the stack: 64 doubles would
+     * bust the 512 B per-function stack budget (check_base).
+     * Param-time only, so recomputing sin/cos is free. */
     double sum = 0.0;
-    double taps[CAB_TAPS];
-    for (int i = 0; i < CAB_TAPS; i++) {
-        double n = (double)i - (CAB_TAPS - 1) / 2.0;
-        double sinc = (n == 0.0) ? 2.0 * fc
-                                 : sin(2.0 * 3.141592653589793 * fc * n) /
-                                       (3.141592653589793 * n);
-        double win = 0.54 - 0.46 * cos(2.0 * 3.141592653589793 * i /
-                                       (CAB_TAPS - 1));
-        taps[i] = sinc * win;
-        sum += taps[i];
-    }
+    for (int i = 0; i < CAB_TAPS; i++) sum += cab_tap(fc, i);
     for (int i = 0; i < CAB_TAPS; i++)
-        fx->cab_taps[i] = q21_of(taps[i] / sum);
+        fx->cab_taps[i] = q21_of(cab_tap(fc, i) / sum);
 }
 
 static void precompute_coefs(flip_fx_chain_t *fx)
@@ -386,6 +399,13 @@ static void precompute_coefs(flip_fx_chain_t *fx)
         case FLIP_REVERB_ROOM:   fb *= 0.82; damp = 0.45; break;
         case FLIP_REVERB_PLATE:  fb *= 0.94; damp = 0.18; break;
         case FLIP_REVERB_SPRING: fb *= 0.88; damp = 0.55; break;
+        case FLIP_REVERB_SWELL:  fb *= 1.02; damp = 0.30; break;
+        case FLIP_REVERB_SHIMMER: fb *= 0.96; damp = 0.22; break;
+        case FLIP_REVERB_CLOUD:
+            /* Longest tail: feedback above HALL but capped so
+             * the loop stays stable at decay=100 (0.92*1.04). */
+            fb *= 1.04; if (fb > 0.955) fb = 0.955;
+            damp = 0.16; break;
         default: break; /* HALL */
         }
         fx->coef_rev_fb = q21_of(fb);
@@ -463,15 +483,17 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
 int flip_fx_load_ir(flip_fx_chain_t *fx, const int16_t *taps, uint32_t len)
 {
     if (!fx || !taps || len == 0 || len > FLIP_IR_MAX_TAPS) return -1;
-    int64_t sum_abs = 0;
+    int32_t sum_abs = 0;   /* <= 128*32768, fits int32 */
     for (uint32_t i = 0; i < len; i++)
-        sum_abs += taps[i] < 0 ? -(int64_t)taps[i] : taps[i];
+        sum_abs += taps[i] < 0 ? -(int32_t)taps[i] : taps[i];
     if (sum_abs == 0) return -1; /* silent IR rejected, old kept */
     /* Gain-stage: sum|taps| <= 2.0 (Q15) so a hot IR cannot
      * explode the wide path; quiet IRs are left as authored. */
     for (uint32_t i = 0; i < len; i++) {
-        int64_t v = taps[i];
-        if (sum_abs > 65536) v = v * 65536 / sum_abs;
+        int32_t v = taps[i];
+        /* |v|<<16 <= 32768<<16 fits int32 (sign handled by
+         * the arithmetic shift of the product below). */
+        if (sum_abs > 65536) v = (v << 16) / sum_abs;
         fx->ir_taps[i] = (int16_t)v;
     }
     fx->ir_len = (uint16_t)len;
@@ -480,6 +502,15 @@ int flip_fx_load_ir(flip_fx_chain_t *fx, const int16_t *taps, uint32_t len)
         fx->ch[c].cab_pos = 0;
     }
     return 0;
+}
+void flip_fx_clear_ir(flip_fx_chain_t *fx)
+{
+    if (!fx) return;
+    fx->ir_len = 0;
+    for (int c = 0; c < 2; c++) {
+        memset(fx->ch[c].cab_hist, 0, sizeof(fx->ch[c].cab_hist));
+        fx->ch[c].cab_pos = 0;
+    }
 }
 uint16_t flip_fx_ir_len(const flip_fx_chain_t *fx)
 {
@@ -507,6 +538,52 @@ void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     design_geq(fx);
     design_cab(fx);
     flip_fx_set_params(fx, params);
+    fx->smooth_master = fx->coef_master;
+    fx->smooth_dly_mix = fx->coef_dly_mix;
+    fx->smooth_rev_mix = fx->coef_rev_mix;
+    fx->fade_pos = FLIP_FX_FADE_SAMPLES;
+}
+
+void flip_fx_preset_switch(flip_fx_chain_t *fx,
+                           const flip_fx_params_t *params)
+{
+    if (!fx || !params) return;
+    /* Snapshot the outgoing tails before params/coefs change.
+     * Only a hard disable needs spillover: a still-enabled
+     * delay/reverb keeps its buffer and feedback running under
+     * the new mix (smoothed), which already spills. */
+    bool old_dly = (fx->params.enabled & FLIP_FX_DELAY) &&
+                   fx->coef_dly_mix > 0;
+    bool old_rev = (fx->params.enabled & FLIP_FX_REVERB) &&
+                   fx->coef_rev_mix > 0;
+    int32_t dly_mix = fx->coef_dly_mix, dly_fb = fx->coef_dly_fb;
+    uint32_t dly_len = fx->delay_len;
+    int32_t rev_mix = fx->coef_rev_mix, rev_fb = fx->coef_rev_fb;
+    int32_t rev_damp = fx->coef_rev_damp;
+    flip_fx_set_params(fx, params);
+    if (old_dly && !(fx->params.enabled & FLIP_FX_DELAY)) {
+        fx->spill_dly_mix = dly_mix;
+        fx->spill_dly_fb = dly_fb;
+        fx->spill_dly_len = dly_len;
+        fx->spill_dly_left = FLIP_FX_SPILL_SAMPLES;
+    } else if (fx->params.enabled & FLIP_FX_DELAY) {
+        fx->spill_dly_left = 0; /* live delay owns the line again */
+    }
+    if (old_rev && !(fx->params.enabled & FLIP_FX_REVERB)) {
+        fx->spill_rev_mix = rev_mix;
+        fx->spill_rev_fb = rev_fb;
+        fx->spill_rev_damp = rev_damp;
+        fx->spill_rev_left = FLIP_FX_SPILL_SAMPLES;
+    } else if (fx->params.enabled & FLIP_FX_REVERB) {
+        fx->spill_rev_left = 0;
+    }
+    fx->fade_from[0] = fx->last_out[0];
+    fx->fade_from[1] = fx->last_out[1];
+    fx->fade_pos = 0;
+}
+bool flip_fx_spillover_active(const flip_fx_chain_t *fx)
+{
+    return fx && (fx->spill_dly_left > 0 || fx->spill_rev_left > 0);
 }
 
 void flip_fx_reset_tails(flip_fx_chain_t *fx)
@@ -519,9 +596,29 @@ void flip_fx_reset_tails(flip_fx_chain_t *fx)
     memset(fx->mod_ap_x, 0, sizeof(fx->mod_ap_x));
     memset(fx->mod_ap_y, 0, sizeof(fx->mod_ap_y));
     for (int i = 0; i < 4; i++) fx->comb_lp[i] = 0;
+    fx->delay_lp = 0;
+    fx->delay_env = 0;
+    fx->delay_rev_pos = 0;
+    fx->rev_swell_gain = 0;
+    fx->rev_shimmer_lp = 0;
+    fx->rev_shimmer_dc = 0;
+    for (int c = 0; c < 2; c++) {
+        fx->ch[c].drive_os_x1 = fx->ch[c].drive_os_x2 = 0;
+        fx->ch[c].drive_os_sm = fx->ch[c].drive_os_sx = 0;
+        fx->ch[c].drive_lp = 0;
+        memset(fx->ch[c].cab_hist, 0, sizeof(fx->ch[c].cab_hist));
+        fx->ch[c].cab_pos = 0;
+    }
     for (int c = 0; c < 2; c++)
         for (int b = 0; b < FLIP_GEQ_BANDS; b++)
             fx->geq_biquad[c][b].s1 = fx->geq_biquad[c][b].s2 = 0;
+    fx->spill_dly_left = 0;
+    fx->spill_rev_left = 0;
+    fx->fade_pos = FLIP_FX_FADE_SAMPLES;
+    fx->last_out[0] = fx->last_out[1] = 0;
+    fx->smooth_master = fx->coef_master;
+    fx->smooth_dly_mix = fx->coef_dly_mix;
+    fx->smooth_rev_mix = fx->coef_rev_mix;
 }
 
 uint16_t flip_fx_tap_tempo(flip_fx_chain_t *fx, uint32_t now_ms)
@@ -578,35 +675,83 @@ static inline int32_t comp_process(flip_fx_chain_t *fx, int c, int32_t x)
         int32_t ratio = (int32_t)(((uint32_t)thr << 10) /
                                   ((uint32_t)fx->ch[c].comp_env >> 11));
         if (ratio > FLIP_Q21_ONE) ratio = FLIP_Q21_ONE;
+        /* Numerator <= ONE*100*4 < 2^31: 32-bit division,
+         * no __divdi3 libcall in the audio path. */
         target = FLIP_Q21_ONE -
-                 (int32_t)(((int64_t)(FLIP_Q21_ONE - ratio) *
-                            fx->params.comp * 4) / 500);
+                 ((FLIP_Q21_ONE - ratio) * fx->params.comp * 4) / 500;
     }
     fx->ch[c].comp_gain += (target - fx->ch[c].comp_gain) >> 7;
     int32_t makeup = fx->coef_comp_makeup;
     return mul_wide(mul_wide(x, fx->ch[c].comp_gain), makeup);
 }
 
-/* Rational tanh approximation, input pre-clamped to +/-8. */
+/* Rational tanh approximation, input pre-clamped to +/-8:
+ * f(x) = x(27+x^2)/(27+9x^2). Block I: the old form divided
+ * in 64 bits -- a __divdi3 libcall per sample per channel on
+ * pi32v2, where 32-bit division is a single instruction.
+ * Two-step unsigned division recovers full Q21 precision:
+ * ua = |num|>>10 (<= 32<<11), ub = den>>10 (>= 27<<11);
+ * q1 = (ua<<11)/ub is f in Q11, the remainder step adds the
+ * low 10 bits. Truncating num/den by 10 bits costs <1 Q15 LSB
+ * at the output (host-pinned against the double formula). */
 static inline int32_t soft_shape(int32_t x)
 {
     const int32_t lim = 8 << 21;
     if (x > lim) x = lim;
     if (x < -lim) x = -lim;
-    int32_t x2 = mul_wide(x, x);                       /* 0..64 */
-    int32_t num = mul_wide(x, (27 << 21) + x2);
-    int32_t den = (27 << 21) + mul_wide(x2, 9 << 21);
-    /* num/den in Q21 via 32-bit division: both pre-shifted so the
-     * quotient keeps ~11 bits of precision (voicing-identical to
-     * <0.1%; avoids a 64-bit division libcall per sample). */
-    return clamp_wide(((int64_t)(num >> 10) * FLIP_Q21_ONE) / (den >> 10));
+    /* Bounded operands (|x|<=8): mul_nc, no clamp checks in
+     * the multiplies. The explicit +/-32 clamps on num/den
+     * preserve the legacy voicing exactly: the old mul_wide
+     * form clamped num and the 9x^2 term to WIDE_MAX, so the
+     * shape saturates near 0.54..1.0 instead of following
+     * the rational curve to 1.21 at x=8. Factory level trims are tuned to
+     * the clamped curve; do not "fix" it silently. */
+    int32_t x2 = mul_nc(x, x);                         /* 0..64 */
+    if (x2 > WIDE_MAX) x2 = WIDE_MAX;   /* legacy mul_wide clamp */
+    int32_t num = mul_nc(x, (27 << 21) + x2);
+    int32_t den_term = mul_nc(x2, 9 << 21);
+    if (num > WIDE_MAX) num = WIDE_MAX;
+    if (num < -WIDE_MAX) num = -WIDE_MAX;
+    if (den_term > WIDE_MAX) den_term = WIDE_MAX;
+    int32_t den = (27 << 21) + den_term;  /* 27..59, not clamped */
+    uint32_t ua = (uint32_t)(num < 0 ? -num : num) >> 10;
+    uint32_t ub = (uint32_t)den >> 10;
+    uint32_t scaled = ua << 11;               /* <= 1.34e8, fits u32 */
+    uint32_t q = scaled / ub;                 /* f in Q11 */
+    uint32_t r = scaled - q * ub;
+    q = (q << 10) + ((r << 10) / ub);         /* f in Q21 */
+    return num < 0 ? -(int32_t)q : (int32_t)q;
 }
 
+/* 2x-oversampled saturation (block I anti-aliasing). The
+ * gained signal is interpolated at the midpoint between the
+ * previous and current sample (3-point Lagrange through
+ * x[n-2], x[n-1], x[n] evaluated at n-1/2: weights
+ * -1/8, 3/4, 3/8), shaped at 88.2 kHz, and decimated with
+ * the [1 2 1]/4 kernel (null at fs, so fold-down images
+ * near fs are strongly attenuated). Output is delayed one
+ * sample (23 us, inaudible next to the cab FIR). Measured
+ * alias suppression vs the old 1x path: 6-14 dB depending
+ * on pitch/gain (docs/dsp-quality.md). Cost: one extra
+ * soft_shape per channel -- paid for by the 32-bit-division
+ * soft_shape above (no more __divdi3 in the audio path). */
 static inline int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
-    int32_t y = mul_wide(x, fx->coef_drive_gain);
-    y = add_wide(y, fx->coef_drive_bias);
-    y = soft_shape(y);
+    int32_t u = add_wide(mul_wide(x, fx->coef_drive_gain),
+                         fx->coef_drive_bias);
+    int32_t mid = add_wide(
+        add_wide(-(fx->ch[c].drive_os_x2 >> 3),
+                 fx->ch[c].drive_os_x1 -
+                     (fx->ch[c].drive_os_x1 >> 2)),
+        (u >> 2) + (u >> 3));
+    int32_t sm = soft_shape(mid);
+    int32_t sx = soft_shape(u);
+    int32_t y = (fx->ch[c].drive_os_sm >> 2) +
+                (fx->ch[c].drive_os_sx >> 1) + (sm >> 2);
+    fx->ch[c].drive_os_x2 = fx->ch[c].drive_os_x1;
+    fx->ch[c].drive_os_x1 = u;
+    fx->ch[c].drive_os_sm = sm;
+    fx->ch[c].drive_os_sx = sx;
     y = add_wide(y, -mul_wide(fx->coef_drive_bias, Q21_0_6));
     /* Post-drive one-pole low-pass (fizz control). */
     fx->ch[c].drive_lp = add_wide(fx->ch[c].drive_lp,
@@ -625,7 +770,7 @@ static inline int32_t lfo_sine(uint32_t phase)
     int32_t x = (int32_t)(phase >> 10); /* 0..2^22 */
     if (x >= (2 << 21)) x -= (4 << 21); /* -2..2 in Q21 */
     int32_t ax = x < 0 ? -x : x;
-    int32_t y = mul_wide(x, (2 << 21) - ax); /* parabola peak 0.75 */
+    int32_t y = mul_nc(x, (2 << 21) - ax); /* parabola peak 0.75 */
     y = add_wide(y, (y >> 2) + (y >> 4));    /* x1.328, no division */
     if (y > FLIP_Q21_ONE) y = FLIP_Q21_ONE;
     if (y < -FLIP_Q21_ONE) y = -FLIP_Q21_ONE;
@@ -648,32 +793,67 @@ static inline int32_t mod_process(flip_fx_chain_t *fx, int c,
     int32_t wet;
     if (p->mod_model == FLIP_MOD_TREMOLO) {
         int32_t g = FLIP_Q21_ONE -
-            mul_wide(mul_wide(depth, FLIP_Q21_ONE + lfo), Q21_0_5);
-        wet = mul_wide(x, g);
-        return add_wide(mul_wide(x, FLIP_Q21_ONE - mix),
-                        mul_wide(wet, mix));
+            mul_nc(mul_nc(depth, FLIP_Q21_ONE + lfo), Q21_0_5);
+        wet = mul_nc(x, g);
+        return add_wide(mul_nc(x, FLIP_Q21_ONE - mix),
+                        mul_nc(wet, mix));
     }
     if (p->mod_model == FLIP_MOD_PHASER) {
         /* 4 first-order allpasses, coefficient swept by LFO. */
-        int32_t g = Q21_0_35 + mul_wide(mul_wide(lfo, depth), Q21_0_35);
+        /* g in [0, 0.7] and every state is wide-clamped by
+         * add_wide, so mul_nc products always fit int32. */
+        int32_t g = Q21_0_35 + mul_nc(mul_nc(lfo, depth), Q21_0_35);
         wet = x;
         for (int s = 0; s < 4; s++) {
-            int32_t y = add_wide(add_wide(-mul_wide(g, wet),
+            int32_t y = add_wide(add_wide(-mul_nc(g, wet),
                                           fx->mod_ap_x[c][s]),
-                                 mul_wide(g, fx->mod_ap_y[c][s]));
+                                 mul_nc(g, fx->mod_ap_y[c][s]));
             fx->mod_ap_x[c][s] = wet;
             fx->mod_ap_y[c][s] = y;
             wet = y;
         }
-        return add_wide(mul_wide(x, FLIP_Q21_ONE - mul_wide(mix, Q21_0_5)),
-                        mul_wide(wet, mul_wide(mix, Q21_0_5)));
+        return add_wide(mul_nc(x, FLIP_Q21_ONE - mul_nc(mix, Q21_0_5)),
+                        mul_nc(wet, mul_nc(mix, Q21_0_5)));
     }
-    /* CHORUS / FLANGER: modulated fractional delay. Chorus centre
-     * ~12 ms depth +-5 ms; flanger centre ~2.5 ms depth +-2 ms
-     * with feedback for the comb sweep. */
+    if (p->mod_model == FLIP_MOD_AUTO_WAH) {
+        /* Envelope-followed state-variable band-pass. State
+         * reuses the phaser allpass slots (lp/bp/env), which
+         * reset_tails already clears. DEPTH = sweep amount,
+         * RATE = envelope release speed, MIX = wet blend. */
+        int32_t env = fx->mod_ap_x[c][2];
+        int32_t target = abs32(x);
+        int rel = 12 - (p->mod_rate >> 4);   /* 12..6 */
+        env += (target > env) ? ((target - env) >> 4)
+                              : ((target - env) >> rel);
+        if (env < 0) env = 0;
+        fx->mod_ap_x[c][2] = env;
+        int32_t env_n = env > FLIP_Q21_ONE ? FLIP_Q21_ONE : env;
+        /* f = 2*pi*fc/fs, fc ~250 Hz + up to ~1.6 kHz sweep. */
+        int32_t f = 75497 + mul_wide(mul_wide(env_n, depth), 482344);
+        int32_t lp = fx->mod_ap_x[c][0];
+        int32_t bp = fx->mod_ap_x[c][1];
+        int32_t hp = add_wide(add_wide(x, -lp),
+                              -mul_wide(bp, 629146)); /* damp 0.3 */
+        bp = add_wide(bp, mul_wide(f, hp));
+        lp = add_wide(lp, mul_wide(f, bp));
+        fx->mod_ap_x[c][0] = lp;
+        fx->mod_ap_x[c][1] = bp;
+        wet = mul_wide(bp, Q21_0_7);
+        return add_wide(mul_wide(x, FLIP_Q21_ONE - mix),
+                        mul_wide(wet, mix));
+    }
+    /* CHORUS / FLANGER / VIBRATO / ROTARY: modulated fractional
+     * delay. Chorus centre ~12 ms depth +-5 ms; flanger centre
+     * ~2.5 ms depth +-2 ms with feedback for the comb sweep;
+     * vibrato centre ~6.8 ms, full wet at MIX=100 (no dry
+     * comb); rotary centre ~3.6 ms + feedback + amplitude LFO
+     * in quadrature per channel (speaker rotation illusion). */
     bool flanger = p->mod_model == FLIP_MOD_FLANGER;
-    int32_t centre = flanger ? 110 : 530;
-    int32_t swing = mul_wide(depth, flanger ? (90 << 21) : (220 << 21));
+    bool vibrato = p->mod_model == FLIP_MOD_VIBRATO;
+    bool rotary = p->mod_model == FLIP_MOD_ROTARY;
+    int32_t centre = flanger ? 110 : vibrato ? 300 : rotary ? 160 : 530;
+    int32_t swing_max = flanger ? 90 : vibrato ? 180 : rotary ? 70 : 220;
+    int32_t swing = mul_wide(depth, swing_max << 21);
     int32_t delay_q21 = (centre << 21) + mul_wide(lfo, swing);
     if (delay_q21 < (8 << 21)) delay_q21 = 8 << 21;
     if (delay_q21 > (1000 << 21)) delay_q21 = 1000 << 21;
@@ -683,14 +863,28 @@ static inline int32_t mod_process(flip_fx_chain_t *fx, int c,
     uint32_t r1 = (r0 + MOD_RING - 1) & (MOD_RING - 1);
     int32_t s0 = flip_q15_to_q21(fx->mod_buf[c][r0]);
     int32_t s1 = flip_q15_to_q21(fx->mod_buf[c][r1]);
-    wet = add_wide(s0, mul_wide(add_wide(s1, -s0), frac));
+    wet = add_wide(s0, mul_nc(add_wide(s1, -s0), frac));
     int32_t write = x;
     if (flanger)
         write = add_wide(x, mul_wide(wet, Q21_0_5));
+    else if (rotary)
+        write = add_wide(x, mul_wide(wet, Q21_0_35));
     fx->mod_buf[c][fx->mod_pos] = tail_store(
         flip_soft_ceiling(write, Q21_0_9, FLIP_Q21_ONE - 1));
-    return add_wide(mul_wide(x, FLIP_Q21_ONE - mul_wide(mix, Q21_0_5)),
-                    mul_wide(wet, mul_wide(mix, Q21_0_5)));
+    if (vibrato)
+        return add_wide(mul_nc(x, FLIP_Q21_ONE - mix),
+                        mul_nc(wet, mix));
+    int32_t out = add_wide(
+        mul_nc(x, FLIP_Q21_ONE - mul_nc(mix, Q21_0_5)),
+        mul_nc(wet, mul_nc(mix, Q21_0_5)));
+    if (rotary) {
+        /* Amplitude LFO opposite the delay sweep per channel
+         * (phase already quadrature): depth-scaled tremolo. */
+        int32_t g = FLIP_Q21_ONE -
+            mul_nc(mul_nc(depth, FLIP_Q21_ONE - lfo), 419430);
+        out = mul_nc(out, g);     /* up to 0.4 dip at full depth */
+    }
+    return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -725,13 +919,13 @@ static inline int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
      * final >>21). Rounding differs from per-tap shifts by <1 LSB
      * of Q21; voicing unchanged. */
     int64_t acc = 0;
+    uint32_t a = fx->ch[c].cab_pos;                 /* newest */
+    uint32_t b = a + 1 == CAB_TAPS ? 0 : a + 1;     /* oldest */
     for (int i = 0; i < CAB_TAPS / 2; i++) {
-        uint32_t a = fx->ch[c].cab_pos + CAB_TAPS - (uint32_t)i;
-        if (a >= CAB_TAPS) a -= CAB_TAPS;
-        uint32_t b = fx->ch[c].cab_pos + 1 + (uint32_t)i;
-        if (b >= CAB_TAPS) b -= CAB_TAPS;
         acc += (int64_t)fx->cab_taps[i] *
                ((int64_t)fx->ch[c].cab_hist[a] + fx->ch[c].cab_hist[b]);
+        a = a == 0 ? CAB_TAPS - 1 : a - 1;
+        b = b + 1 == CAB_TAPS ? 0 : b + 1;
     }
     acc >>= 21;
     fx->ch[c].cab_pos = fx->ch[c].cab_pos + 1 == CAB_TAPS ? 0 : fx->ch[c].cab_pos + 1;
@@ -765,7 +959,8 @@ static void reverb_process_stereo(flip_fx_chain_t *fx, int32_t in,
         fx->comb_pos[i] = pos + 1 == comb_len[i] ? 0 : pos + 1;
         if ((i & 1) == 0) sum_l += out; else sum_r += out;
     }
-    int32_t y[2] = { clamp_wide(sum_l / 2), clamp_wide(sum_r / 2) };
+    /* >>1, not /2: int64 division is a __divdi3 libcall. */
+    int32_t y[2] = { clamp_wide(sum_l >> 1), clamp_wide(sum_r >> 1) };
     for (int i = 0; i < 2; i++) {
         uint32_t pos = fx->ap_pos[i];
         int32_t buf = flip_q15_to_q21(fx->ap_buf[ap_off[i] + pos]);
@@ -802,6 +997,16 @@ static int32_t dither_tpdf(flip_fx_chain_t *fx)
     return (a + b) / 2;   /* Q21 units; 64 = 1 LSB of Q15 */
 }
 
+/* Delay-line read at a sample offset behind the write head.
+ * Caller guarantees offset < FLIP_FX_DELAY_SAMPLES. */
+static inline int32_t delay_read(const flip_fx_chain_t *fx,
+                                 uint32_t offset)
+{
+    uint32_t r = fx->delay_pos + FLIP_FX_DELAY_SAMPLES - offset;
+    if (r >= FLIP_FX_DELAY_SAMPLES) r -= FLIP_FX_DELAY_SAMPLES;
+    return flip_q15_to_q21(fx->delay_buf[r]);
+}
+
 void flip_fx_process(flip_fx_chain_t *fx,
                      const int16_t *in_l, const int16_t *in_r,
                      int16_t *out_l, int16_t *out_r,
@@ -810,12 +1015,24 @@ void flip_fx_process(flip_fx_chain_t *fx,
     if (!fx || !out_l || !out_r) return;
     const flip_fx_params_t *p = &fx->params;
     int32_t in_gain = fx->coef_in_gain;
-    int32_t master = fx->coef_master;
-    int32_t dly_mix = fx->coef_dly_mix;
     int32_t dly_fb = fx->coef_dly_fb;
-    int32_t rev_mix = fx->coef_rev_mix;
+    /* Smoothed master/mixes: targets in coef_*, one-pole per
+     * sample (~128-sample time constant) so preset loads and
+     * expression sweeps ramp instead of stepping/clicking. */
+    int32_t master = fx->smooth_master;
+    int32_t dly_mix = fx->smooth_dly_mix;
+    int32_t rev_mix = fx->smooth_rev_mix;
 
     for (uint32_t i = 0; i < nframes; i++) {
+#define FLIP_SMOOTH(cur, target) do { \
+            int32_t d_ = (target) - (cur); \
+            int32_t st_ = d_ >> 7; \
+            if (st_ == 0 && d_ != 0) st_ = d_ > 0 ? 1 : -1; \
+            (cur) += st_; } while (0)
+        FLIP_SMOOTH(master, fx->coef_master);
+        FLIP_SMOOTH(dly_mix, fx->coef_dly_mix);
+        FLIP_SMOOTH(rev_mix, fx->coef_rev_mix);
+#undef FLIP_SMOOTH
         int32_t wet[2];
         for (int c = 0; c < 2; c++) {
             const int16_t *in = (c == 0) ? in_l : in_r;
@@ -876,7 +1093,7 @@ void flip_fx_process(flip_fx_chain_t *fx,
                 read_half -= FLIP_FX_DELAY_SAMPLES;
             int32_t d = flip_q15_to_q21(fx->delay_buf[read]);
             int32_t d_half = flip_q15_to_q21(fx->delay_buf[read_half]);
-            int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) / 2);
+            int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) >> 1);
             int32_t fb_sig = d;
             if (p->delay_model == FLIP_DELAY_ANALOG ||
                 p->delay_model == FLIP_DELAY_TAPE) {
@@ -902,6 +1119,83 @@ void flip_fx_process(flip_fx_chain_t *fx,
                 wet[0] = add_wide(wet[0], mul_wide(d, dly_mix));
                 wet[1] = add_wide(wet[1],
                                   mul_wide(d_half, mul_wide(dly_mix, Q21_0_7)));
+            } else if (p->delay_model == FLIP_DELAY_DUCKING) {
+                /* Repeats duck under the dry signal: fast-attack,
+                 * slow-release envelope on the mono input scales
+                 * the return down while playing, blooms in gaps. */
+                int32_t target = abs32(mono);
+                fx->delay_env += (target > fx->delay_env)
+                    ? ((target - fx->delay_env) >> 5)
+                    : ((target - fx->delay_env) >> 12);
+                if (fx->delay_env < 0) fx->delay_env = 0;
+                int32_t env_n = fx->delay_env > FLIP_Q21_ONE
+                                    ? FLIP_Q21_ONE : fx->delay_env;
+                int32_t duck = FLIP_Q21_ONE -
+                               mul_wide(env_n, 1782579); /* x0.85 */
+                int32_t m = mul_wide(mul_wide(d, dly_mix), duck);
+                wet[0] = add_wide(wet[0], m);
+                wet[1] = add_wide(wet[1],
+                                  mul_wide(m, Q21_0_85));
+            } else if (p->delay_model == FLIP_DELAY_DOTTED) {
+                /* Dotted-eighth feel: 3/4 tap left, full right. */
+                int32_t d_3q = delay_read(
+                    fx, fx->delay_len - fx->delay_len / 4);
+                wet[0] = add_wide(wet[0], mul_wide(d_3q, dly_mix));
+                wet[1] = add_wide(wet[1], mul_wide(d, dly_mix));
+            } else if (p->delay_model == FLIP_DELAY_DUAL) {
+                /* 1/2 + full taps summed on both sides, the
+                 * half tap weighted opposite per channel. */
+                int32_t ml = mul_wide(add_wide(
+                    mul_wide(d_half, Q21_0_7), d), dly_mix);
+                int32_t mr = mul_wide(add_wide(
+                    d_half, mul_wide(d, Q21_0_7)), dly_mix);
+                wet[0] = add_wide(wet[0], mul_wide(ml, Q21_0_7));
+                wet[1] = add_wide(wet[1], mul_wide(mr, Q21_0_7));
+            } else if (p->delay_model == FLIP_DELAY_REVERSE) {
+                /* Previous segment played backwards. Segment is
+                 * capped at half the line (two segments must
+                 * coexist); a triangular edge fade hides the
+                 * segment-boundary discontinuity. */
+                uint32_t seg = fx->delay_len;
+                if (seg > FLIP_FX_DELAY_SAMPLES / 2)
+                    seg = FLIP_FX_DELAY_SAMPLES / 2;
+                if (fx->delay_rev_pos >= seg) fx->delay_rev_pos = 0;
+                uint32_t rp = fx->delay_rev_pos;
+                int32_t rev = delay_read(fx, 2 * rp + 1);
+                uint32_t edge = rp < seg - rp ? rp : seg - rp;
+                uint32_t fade = seg / 8 + 1;
+                /* (edge<<11)/fade <<10: Q21 gain, no overflow
+                 * (edge < fade <= 2482) and no 64-bit division. */
+                int32_t g = edge >= fade ? FLIP_Q21_ONE
+                    : (int32_t)(((edge << 11) / fade) << 10);
+                int32_t m = mul_wide(mul_wide(rev, dly_mix), g);
+                wet[0] = add_wide(wet[0], m);
+                wet[1] = add_wide(wet[1], mul_wide(m, Q21_0_85));
+                fx->delay_rev_pos = rp + 1;
+            } else if (p->delay_model == FLIP_DELAY_MODULATED) {
+                /* Chorused repeats: read offset swept +-4 ms at
+                 * ~0.7 Hz, opposite phase per channel, linearly
+                 * interpolated so the sweep does not zipper. */
+                fx->delay_mod_phase += 68100u;
+                for (int c = 0; c < 2; c++) {
+                    int32_t lfo = lfo_sine(fx->delay_mod_phase +
+                        (c ? 0x80000000u : 0u));
+                    /* Offset in samples + Q21 fraction kept
+                     * separate: delay_len<<21 would overflow. */
+                    int32_t delta = mul_wide(lfo, 180 << 21);
+                    int32_t off_i = (int32_t)fx->delay_len +
+                                    (delta >> 21);
+                    if (off_i < 8) off_i = 8;
+                    if (off_i > (int32_t)FLIP_FX_DELAY_SAMPLES - 2)
+                        off_i = (int32_t)FLIP_FX_DELAY_SAMPLES - 2;
+                    uint32_t off = (uint32_t)off_i;
+                    int32_t frac = delta & (FLIP_Q21_ONE - 1);
+                    int32_t s0 = delay_read(fx, off);
+                    int32_t s1 = delay_read(fx, off + 1);
+                    int32_t m = mul_wide(add_wide(s0,
+                        mul_wide(add_wide(s1, -s0), frac)), dly_mix);
+                    wet[c] = add_wide(wet[c], m);
+                }
             } else { /* ANALOG/TAPE: mono return, darker */
                 int32_t m = mul_wide(fx->delay_lp, dly_mix);
                 wet[0] = add_wide(wet[0], m);
@@ -909,13 +1203,100 @@ void flip_fx_process(flip_fx_chain_t *fx,
             }
         }
 
+        /* Spillover delay: new preset disabled delay, old tail
+         * recirculates on silence input at the old time/mix/
+         * feedback, fading out over the last ~0.25 s. */
+        if (!(p->enabled & FLIP_FX_DELAY) && fx->spill_dly_left > 0) {
+            uint32_t len = fx->spill_dly_len;
+            if (len == 0 || len >= FLIP_FX_DELAY_SAMPLES)
+                len = FLIP_FX_DELAY_SAMPLES - 1;
+            int32_t d = delay_read(fx, len);
+            int32_t d_half = delay_read(fx, len / 2 + 1);
+            fx->delay_buf[fx->delay_pos] = tail_store(
+                flip_soft_ceiling(mul_wide(d, fx->spill_dly_fb),
+                                  Q21_0_9, FLIP_Q21_ONE - 1));
+            fx->delay_pos = fx->delay_pos + 1 == FLIP_FX_DELAY_SAMPLES
+                                ? 0 : fx->delay_pos + 1;
+            int32_t g = fx->spill_dly_left >= 11025u ? FLIP_Q21_ONE
+                : (int32_t)((fx->spill_dly_left << 11) / 11025u << 10);
+            int32_t m = mul_wide(mul_wide(d, fx->spill_dly_mix), g);
+            wet[0] = add_wide(wet[0], m);
+            wet[1] = add_wide(wet[1], add_wide(
+                mul_wide(m, Q21_0_5),
+                mul_wide(mul_wide(d_half, fx->spill_dly_mix),
+                         mul_wide(g, Q21_0_5))));
+            fx->spill_dly_left--;
+        }
+
         /* Stereo reverb. */
         if (p->enabled & FLIP_FX_REVERB) {
-            int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) / 2);
+            int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) >> 1);
             int32_t rl, rr;
             reverb_process_stereo(fx, mono, &rl, &rr);
+            if (p->reverb_model == FLIP_REVERB_SWELL) {
+                /* Wet fades in under a sustained note (slow
+                 * rise while input is present, faster fall in
+                 * silence so the next note swells again). */
+                if (abs32(mono) > (FLIP_Q21_ONE >> 5))
+                    fx->rev_swell_gain +=
+                        (FLIP_Q21_ONE - fx->rev_swell_gain) >> 13;
+                else
+                    fx->rev_swell_gain -= fx->rev_swell_gain >> 10;
+                if (fx->rev_swell_gain < 0) fx->rev_swell_gain = 0;
+                rl = mul_wide(rl, fx->rev_swell_gain);
+                rr = mul_wide(rr, fx->rev_swell_gain);
+            } else if (p->reverb_model == FLIP_REVERB_SHIMMER) {
+                /* Octave sheen: full-wave rectified tail,
+                 * low-passed, DC tracked out, blended over the
+                 * normal tail. Not a true pitch shift (that
+                 * needs a second delay line the budget does
+                 * not have); honest approximation, documented. */
+                int32_t rect = (abs32(rl) + abs32(rr)) >> 1;
+                fx->rev_shimmer_lp = add_wide(fx->rev_shimmer_lp,
+                    mul_wide(add_wide(rect, -fx->rev_shimmer_lp),
+                             377487));        /* k = 0.18 */
+                fx->rev_shimmer_dc = add_wide(fx->rev_shimmer_dc,
+                    mul_wide(add_wide(fx->rev_shimmer_lp,
+                                      -fx->rev_shimmer_dc),
+                             20972));         /* k = 0.01 */
+                int32_t sheen = mul_wide(add_wide(fx->rev_shimmer_lp,
+                    -fx->rev_shimmer_dc), Q21_0_7);
+                rl = add_wide(rl, sheen);
+                rr = add_wide(rr, sheen);
+            } else if (p->reverb_model == FLIP_REVERB_CLOUD) {
+                /* Extra-dark wet: one-pole over the summed
+                 * tail blended back, on top of the longest
+                 * feedback/damping voicing in precompute. */
+                int32_t sum = clamp_wide(((int64_t)rl + rr) >> 1);
+                fx->rev_shimmer_lp = add_wide(fx->rev_shimmer_lp,
+                    mul_wide(add_wide(sum, -fx->rev_shimmer_lp),
+                             Q21_0_25));
+                rl = add_wide(mul_wide(rl, Q21_0_5),
+                              fx->rev_shimmer_lp);
+                rr = add_wide(mul_wide(rr, Q21_0_5),
+                              fx->rev_shimmer_lp);
+            }
             wet[0] = add_wide(wet[0], mul_wide(rl, rev_mix));
             wet[1] = add_wide(wet[1], mul_wide(rr, rev_mix));
+        }
+
+        /* Spillover reverb: same idea, old feedback/damping/
+         * mix, silence input, final fade. */
+        if (!(p->enabled & FLIP_FX_REVERB) && fx->spill_rev_left > 0) {
+            int32_t keep_fb = fx->coef_rev_fb;
+            int32_t keep_damp = fx->coef_rev_damp;
+            fx->coef_rev_fb = fx->spill_rev_fb;
+            fx->coef_rev_damp = fx->spill_rev_damp;
+            int32_t rl, rr;
+            reverb_process_stereo(fx, 0, &rl, &rr);
+            fx->coef_rev_fb = keep_fb;
+            fx->coef_rev_damp = keep_damp;
+            int32_t g = fx->spill_rev_left >= 11025u ? FLIP_Q21_ONE
+                : (int32_t)((fx->spill_rev_left << 11) / 11025u << 10);
+            int32_t m = mul_wide(fx->spill_rev_mix, g);
+            wet[0] = add_wide(wet[0], mul_wide(rl, m));
+            wet[1] = add_wide(wet[1], mul_wide(rr, m));
+            fx->spill_rev_left--;
         }
 
         /* Global EQ: post-reverb, pre-master. Bypassed entirely
@@ -929,12 +1310,26 @@ void flip_fx_process(flip_fx_chain_t *fx,
             int32_t x = mul_wide(wet[c], master);
             x = flip_soft_ceiling(x, Q21_0_85, FLIP_Q21_ONE - 1);
             x = dc_block(&fx->ch[c].dc_out_x, &fx->ch[c].dc_out_y, x);
+            /* Gapless crossfade: blend from the frozen
+             * pre-switch sample over FLIP_FX_FADE_SAMPLES. */
+            if (fx->fade_pos < FLIP_FX_FADE_SAMPLES) {
+                int32_t t = (int32_t)((fx->fade_pos << 13) /
+                                      FLIP_FX_FADE_SAMPLES << 8);
+                x = add_wide(mul_wide(fx->fade_from[c],
+                                      FLIP_Q21_ONE - t),
+                             mul_wide(x, t));
+            }
+            fx->last_out[c] = x;
             if (abs32(x) > fx->peak_out) fx->peak_out = abs32(x);
             if (p->dither) x = add_wide(x, dither_tpdf(fx));
             int16_t s = flip_q21_to_q15(x);
             if (c == 0) out_l[i] = s; else out_r[i] = s;
         }
+        if (fx->fade_pos < FLIP_FX_FADE_SAMPLES) fx->fade_pos++;
     }
+    fx->smooth_master = master;
+    fx->smooth_dly_mix = dly_mix;
+    fx->smooth_rev_mix = rev_mix;
     if (p->enabled & FLIP_FX_MOD)
         fx->mod_phase += nframes * fx->coef_mod_inc;
 }

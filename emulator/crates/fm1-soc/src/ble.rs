@@ -73,6 +73,16 @@
 //! payloads truncated to the 251-byte LL ceiling, and RX-mirror
 //! truncations (the diagnostic mirror holds 24 payload bytes).
 //!
+//! * A connection-event scheduling model (`ConnSchedule`): anchor
+//!   timing, channel selection algorithm #1, slave-latency
+//!   skipping and supervision timeout, mirroring the firmware's
+//!   portable scheduler (`firmware/app/flip_ble_radio.c`) so the
+//!   emulator and firmware agree on when events happen and on
+//!   which channel. It is a model of the specification, not of
+//!   the AC791N baseband: nothing here programs it into registers
+//!   or claims the stock firmware's events follow it (the stock
+//!   periodic event above stays as traced).
+//!
 //! UNVERIFIED: everything about the actual radio — advertising
 //! interval and timing (the period here is a round 100 ms), channel
 //! behaviour, real RX (IRQ 29 fires only from the virtual peer), the exact
@@ -162,6 +172,160 @@ pub enum PeerOutcome {
     Dropped,
 }
 
+/// Connection parameters for the scheduling model, in wire units
+/// (interval 1.25 ms, latency in events, timeout 10 ms) plus the
+/// channel map/hop from CONNECT_IND. Specification facts; whether
+/// the AC791N baseband is programmed this way is UNVERIFIED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnParams {
+    pub interval: u16,
+    pub latency: u16,
+    pub timeout: u16,
+    pub channel_map: [u8; 5],
+    pub hop: u8,
+}
+
+impl ConnParams {
+    /// Spec ranges, including timeout > 2*(1+latency)*interval.
+    pub fn valid(&self) -> bool {
+        (6..=3200).contains(&self.interval)
+            && self.latency <= 499
+            && (10..=3200).contains(&self.timeout)
+            && (5..=16).contains(&self.hop)
+            && self.used_channels() >= 2
+            && (self.timeout as u32) * 8
+                > 2 * (1 + self.latency as u32) * self.interval as u32
+    }
+    pub fn used_channels(&self) -> u32 {
+        // Only channels 0..=36 exist; mask the spare top bits.
+        let mut map = self.channel_map;
+        map[4] &= 0x1f;
+        map.iter().map(|b| b.count_ones()).sum()
+    }
+    pub fn interval_us(&self) -> u64 {
+        self.interval as u64 * 1250
+    }
+    pub fn timeout_us(&self) -> u64 {
+        self.timeout as u64 * 10_000
+    }
+}
+
+/// One due connection event from `ConnSchedule::due_events`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnEvent {
+    pub index: u64,
+    pub anchor_us: u64,
+    pub channel: u8,
+    /// Peripheral skipped this event under slave latency.
+    pub skipped_latency: bool,
+    /// Supervision timeout expired at this event; the schedule
+    /// is disconnected from here on.
+    pub supervision_timeout: bool,
+}
+
+/// Connection-event scheduler (model): anchors, CSA#1 channel
+/// hopping, slave-latency skipping, supervision timeout. Mirrors
+/// `flip_ble_radio` in the firmware; time is supplied by the
+/// caller in microseconds, never read from a clock.
+#[derive(Clone, Debug)]
+pub struct ConnSchedule {
+    params: ConnParams,
+    anchor_us: u64,
+    unmapped: u8,
+    index: u64,
+    latency_skipped: u16,
+    last_rx_us: u64,
+    connected: bool,
+}
+
+impl ConnSchedule {
+    pub fn new(params: ConnParams, first_anchor_us: u64, now_us: u64) -> Self {
+        ConnSchedule {
+            params,
+            anchor_us: first_anchor_us,
+            unmapped: 0,
+            index: 0,
+            latency_skipped: 0,
+            last_rx_us: now_us,
+            connected: true,
+        }
+    }
+    pub fn params(&self) -> ConnParams {
+        self.params
+    }
+    pub fn connected(&self) -> bool {
+        self.connected
+    }
+    pub fn next_anchor_us(&self) -> u64 {
+        self.anchor_us
+    }
+    /// Record a valid peer PDU (resets supervision).
+    pub fn note_rx(&mut self, now_us: u64) {
+        self.last_rx_us = now_us;
+    }
+    fn next_channel(&mut self) -> u8 {
+        let next = ((self.unmapped as u16 + self.params.hop as u16) % 37) as u8;
+        self.unmapped = next;
+        if self.params.channel_map[(next >> 3) as usize] & (1 << (next & 7)) != 0 {
+            return next;
+        }
+        let used = self.params.used_channels().max(1);
+        let mut index = next as u32 % used;
+        for ch in 0..37u8 {
+            if self.params.channel_map[(ch >> 3) as usize] & (1 << (ch & 7)) == 0 {
+                continue;
+            }
+            if index == 0 {
+                return ch;
+            }
+            index -= 1;
+        }
+        next
+    }
+    /// Every event due at `now_us` (bounded at 1000). The first
+    /// event is never latency-skipped; later events skip while
+    /// the peripheral has nothing to send, up to the latency.
+    /// A supervision expiry is reported once, as the last event.
+    pub fn due_events(&mut self, now_us: u64, peripheral_has_data: bool) -> Vec<ConnEvent> {
+        let mut out = Vec::new();
+        while self.connected && self.anchor_us <= now_us && out.len() < 1000 {
+            let anchor = self.anchor_us;
+            let channel = self.next_channel();
+            self.index += 1;
+            self.anchor_us += self.params.interval_us();
+            if self.index > 1
+                && anchor.saturating_sub(self.last_rx_us) > self.params.timeout_us()
+            {
+                self.connected = false;
+                out.push(ConnEvent {
+                    index: self.index,
+                    anchor_us: anchor,
+                    channel,
+                    skipped_latency: false,
+                    supervision_timeout: true,
+                });
+                break;
+            }
+            let skipped = self.index > 1
+                && !peripheral_has_data
+                && self.latency_skipped < self.params.latency;
+            if skipped {
+                self.latency_skipped += 1;
+            } else {
+                self.latency_skipped = 0;
+            }
+            out.push(ConnEvent {
+                index: self.index,
+                anchor_us: anchor,
+                channel,
+                skipped_latency: skipped,
+                supervision_timeout: false,
+            });
+        }
+        out
+    }
+}
+
 /// A BLE-MIDI packet for one MIDI message: header + timestamp bytes
 /// (both timestamp fields zero) then the message, as a BLE-MIDI peer
 /// (e.g. a footswitch) would send it above GATT. The baseband model
@@ -224,6 +388,10 @@ pub struct Ble {
     deferred: VecDeque<PeerAction>,
     /// The connection's ATT MTU (peer-layer state, not a register).
     mtu: u16,
+    /// Connection-event scheduling model, when a front end has
+    /// supplied connection parameters (model state, not a
+    /// register; the stock periodic event is unaffected).
+    conn: Option<ConnSchedule>,
     /// Peer run statistics for the front-end report.
     pub peer_connects: u64,
     pub peer_disconnects: u64,
@@ -276,6 +444,7 @@ impl Default for Ble {
             rx_queue: VecDeque::new(),
             deferred: VecDeque::new(),
             mtu: ATT_MTU_DEFAULT,
+            conn: None,
             peer_connects: 0,
             peer_disconnects: 0,
             rx_packets: 0,
@@ -683,6 +852,26 @@ impl Ble {
 
     pub fn peer_deferred(&self) -> usize {
         self.deferred.len()
+    }
+
+    /// Install/replace the connection-event scheduling model.
+    /// Returns false (and keeps the old schedule) for parameters
+    /// outside the specification ranges.
+    pub fn set_connection_schedule(
+        &mut self,
+        params: ConnParams,
+        first_anchor_us: u64,
+        now_us: u64,
+    ) -> bool {
+        if !params.valid() {
+            return false;
+        }
+        self.conn = Some(ConnSchedule::new(params, first_anchor_us, now_us));
+        true
+    }
+
+    pub fn connection_schedule(&mut self) -> Option<&mut ConnSchedule> {
+        self.conn.as_mut()
     }
 
     /// One parseable peer report line for the front end.
@@ -1135,5 +1324,48 @@ mod tests {
         assert_eq!((b.events, b.peer_connects, b.rx_packets, b.rx_bytes), (1, 1, 1, 2));
         assert!(!b.peer_connected());
         assert_eq!(b.rx_queued(), 0);
+    }
+
+    #[test]
+    fn conn_schedule_channels_latency_supervision() {
+        let params = ConnParams {
+            interval: 24, // 30 ms
+            latency: 2,
+            timeout: 200, // 2 s
+            channel_map: [0xff, 0xff, 0xff, 0xff, 0x1f],
+            hop: 5,
+        };
+        assert!(params.valid());
+        let mut sched = ConnSchedule::new(params, 30_000, 0);
+        // CSA#1 full map, hop 5: 5,10,...,35,3; first event is
+        // never latency-skipped, the next two skip while idle.
+        let events = sched.due_events(90_000, false);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events.iter().map(|e| e.channel).collect::<Vec<_>>(),
+            vec![5, 10, 15]
+        );
+        assert_eq!(
+            events.iter().map(|e| e.skipped_latency).collect::<Vec<_>>(),
+            vec![false, true, true]
+        );
+        // Peripheral data ends the skipping.
+        let events = sched.due_events(120_000, true);
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].skipped_latency);
+        assert_eq!(events[0].channel, 20);
+        // Supervision: no RX for over 2 s disconnects, once.
+        sched.note_rx(120_000);
+        let events = sched.due_events(120_000 + 2_100_000, true);
+        assert!(events.last().unwrap().supervision_timeout);
+        assert!(!sched.connected());
+        assert!(sched.due_events(9_999_999, true).is_empty());
+        // Invalid parameters are refused by the Ble wrapper.
+        let mut b = Ble::default();
+        let bad = ConnParams { hop: 3, ..params };
+        assert!(!b.set_connection_schedule(bad, 0, 0));
+        assert!(b.connection_schedule().is_none());
+        assert!(b.set_connection_schedule(params, 30_000, 0));
+        assert!(b.connection_schedule().is_some());
     }
 }

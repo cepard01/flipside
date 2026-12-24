@@ -30,17 +30,13 @@
  * path as its TX sink, so editor SysEx replies leave as
  * notifications when the central subscribed.
  *
- * HONEST SCOPE: this is the ATT/GATT layer only. There is no
- * link layer, L2CAP, SMP pairing/bonding or encryption here —
- * the AC791N radio/HAL path is UNVERIFIED and nothing in this
- * file advertises, pairs or connects by itself. A future proven
- * radio HAL owns advertising/connect events and hands ATT PDUs
- * (L2CAP CID 0x0004 payloads) to flip_ble_gatt_rx_pdu, sending
- * whatever the TX sink emits back on that channel. BLE-MIDI
- * recommends encryption for the characteristic; enforcing it is
- * that HAL's job, and until it exists no connection is faked.
- * The advertising payload builder below only formats bytes for
- * that HAL. No heap; all state lives in the caller's struct.
+ * HONEST SCOPE: this is the ATT/GATT layer only. Link layer,
+ * L2CAP, SMP pairing and AES-CCM encryption live in
+ * flip_ble_stack/flip_ble_radio/flip_ble_crypto and are
+ * loopback-proven; the AC791N RF path is still UNVERIFIED
+ * and nothing here advertises, pairs or connects on real
+ * hardware by itself. No heap; all state lives in the
+ * caller's struct.
  * License: GPL-3.0-only (see LICENSE)
  */
 #include <stdint.h>

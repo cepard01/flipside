@@ -54,9 +54,11 @@ HOME cycles top modes: HOME -> CHAIN -> TUNER -> METRO -> LOOPER
 6. **LOOPER** — shell: STOP/REC/PLAY transport (PUSH), progress
    bar (clock placeholder, labelled SHELL), speed (LEFT/RIGHT,
    encoder), reverse (PARA). No loop buffer yet.
-7. **SCENE** — shell: A/B/C/D boxes (LEFT/RIGHT, PUSH), morph
-   percent bar (encoder). Scene snapshots exist in the preset
-   schema; switching/morph DSP does not and is not faked.
+7. **SCENE** — A/B/C/D snapshot cards (ACTIVE/SAVED/EMPTY,
+   drive/master per scene). LEFT/RIGHT/PUSH apply a scene
+   (empty clones the live sound, tails preserved), PARA
+   snapshots the live sound into the next scene; morph percent
+   bar (encoder) is parked and labeled as such.
 8. **SETTINGS** — OUTPUT profile, DITHER, MASTER are real preset
    state (dirty on edit); BRIGHTNESS is a stub (no backlight
    driver) and never dirties. Encoder scrolls, PUSH toggles edit.

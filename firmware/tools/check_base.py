@@ -50,7 +50,27 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 208 * 1024  # 192 -> 208 KiB 2026-12-23:
+TEXT_BUDGET_BYTES = 288 * 1024  # 256 -> 288 KiB 2026-12-24 (block J):
+# blocks G/H/I (BLE app wiring, power/OTA-sim/USB-host model,
+# DSP quality MOD7/DLY9/REV7) had already pushed portable text
+# past 256 KiB without a bump; block J telemetry adds ~5.5 KiB
+# (measured 279,524 B host). Cross bin measured this block:
+# 213,852 B vs the 397,312 B load gate (54%), so flash headroom
+# stays >45%; the load gate remains authoritative.
+# 224 -> 256 KiB 2026-12-24:
+# BLE bonding persistence (journal slot 124) + LL control
+# procedures (feature/version/ping/conn-update/channel-map/
+# terminate) + LE Secure Connections (original P-256 ECDH,
+# AES-CMAC, f4/f5/f6) (measured 247,051 B host; cross bin
+# not measured this block -- no JieLi toolchain on the VM --
+# host proxy only, the 397,312 B load gate stays
+# authoritative when cross runs).
+# 208 -> 224 KiB 2026-12-24:
+# BLE radio HAL + connection-event scheduler + AES-128/CCM/c1/s1
+# crypto (measured 219,155 B host; cross bin not measured this
+# block -- no JieLi toolchain on the VM -- host proxy only, the
+# 397,312 B load gate stays authoritative when cross runs).
+# 192 -> 208 KiB 2026-12-23:
 # portable BLE LL/L2CAP/SMP stack + SBC unpack stage
 # (measured 205,189 B host; cross bin 172,188 B vs 397,312 B gate).
 # 176 -> 192 KiB earlier:
@@ -103,7 +123,18 @@ DATA_BUDGET_BYTES = 6656  # 4608 -> 6656 2026-12-23:
 # real cross .pool 214 KiB + 129 KiB loop = ~343 KiB of 368 KiB,
 # leaving ~22 KiB POOL headroom -- IR/morph state must trade
 # against that or shrink the loop, documented in architecture.md).
-BSS_BUDGET_BYTES = 364 * 1024  # 358 -> 364 KiB 2026-12-23:
+BSS_BUDGET_BYTES = 374 * 1024  # 372 -> 374 KiB 2026-12-24 (block J):
+# telemetry log ring/counters/fault ~1.7 KiB host BSS, measured
+# 381,047 B total. On chip it lands in the 72 KiB RAM window
+# (cross .bss 27,888 B), not POOL (cross .pool 357,444 B of
+# 376,832 B, ~19 KiB headroom unchanged); app.ld ASSERTs stay
+# authoritative. Was 372 KiB:  # 364 -> 372 KiB 2026-12-24:
+# block G app BLE endpoint + bond store + GATT server wired
+# into the app/chip path (~3.8 KiB host BSS; endpoint+bonds
+# are .pool on chip: cross .pool 357,572 B of 376,832 B,
+# ~19 KiB headroom, .bss 23,920 B; measured portable BSS
+# 376,555 B host proxy; linker ASSERTs authoritative).
+# 358 -> 364 KiB 2026-12-23:
 # UAC1 capture+playback rings (2x512 stereo frames, ~4.2 KiB)
 # + battery gauge state (measured portable BSS 369,998 B host
 # proxy; real cross .pool 352,452 B of 368 KiB, ~24 KiB

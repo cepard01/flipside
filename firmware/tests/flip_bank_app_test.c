@@ -12,6 +12,7 @@
 #include <string.h>
 #include "flip_hal.h"
 #include "flip_app.h"
+#include "flip_param.h"
 #include "../emu/flip_emu.h"
 
 static int failures;
@@ -170,16 +171,16 @@ int main(void)
     CHECK(cycle_ok,
           "all 80 empty slots: unique factory presets, 20/20 cover");
     CHECK(strcmp(flip_app_current_preset()->name, "FLIPSIDE") == 0 &&
-          flip_app_param_value(FLIP_PARAM_DRIVE) == 77,
-          "empty P80 is FLIPSIDE factory preset, drive 77");
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 70,
+          "empty P80 is FLIPSIDE factory preset, drive 70");
     tap(FLIP_BTN_RIGHT); /* PLAY: P80 -> P01 wrap */
     CHECK(flip_preset_slot == 0, "RIGHT wraps P80 -> P01");
     tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1,
           "LEFT wraps P01 -> P80");
-    flip_app_edit_param(+7); /* DRIVE (FLIPSIDE 77) -> 84 */
+    flip_app_edit_param(+7); /* DRIVE (FLIPSIDE 70) -> 77 */
     CHECK(flip_app_preset_dirty() &&
-          flip_app_param_value(FLIP_PARAM_DRIVE) == 84,
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 77,
           "edit on P80 marks dirty");
     tap(FLIP_BTN_HOME); /* CHAIN: chord saves high slot */
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
@@ -189,12 +190,12 @@ int main(void)
     tap(FLIP_BTN_RIGHT); /* wrap to P01 */
     tap(FLIP_BTN_LEFT);  /* back to P80: stored, not fallback */
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1 &&
-          flip_app_param_value(FLIP_PARAM_DRIVE) == 84 &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 77 &&
           strcmp(flip_app_current_preset()->name, "FLIPSIDE") == 0,
           "navigation reloads stored P80");
     reboot();
     flip_app_load_preset(FLIP_USER_PRESET_COUNT - 1);
-    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 84 &&
+    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 77 &&
           !flip_app_preset_dirty(),
           "stored P80 survives reboot");
     flip_app_load_preset(FLIP_USER_PRESET_COUNT); /* wraps mod 80 */
@@ -216,7 +217,7 @@ int main(void)
               "footswitch config saves beside P80");
         reboot();
         flip_app_load_preset(79);
-        CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 84 &&
+        CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 77 &&
               flip_app_global_eq()->gain_x2[2] == 6 &&
               flip_app_setlist()->entries[0] == 79 &&
               flip_app_footswitch()->action[2] == FLIP_FS_MUTE,
@@ -226,13 +227,13 @@ int main(void)
         for (size_t i = 0; i < sizeof(high_cuts) / sizeof(high_cuts[0]);
              i++) {
             flip_app_load_preset(79);
-            flip_app_edit_param(+3); /* 84 -> 87 = new */
+            flip_app_edit_param(+3); /* 77 -> 80 = new */
             flip_bank_inject_fault(flip_app_bank(), high_cuts[i]);
             (void)flip_app_save_preset();
             reboot();
             flip_app_load_preset(79);
             int drive = flip_app_param_value(FLIP_PARAM_DRIVE);
-            if ((drive != 84 && drive != 87) ||
+            if ((drive != 77 && drive != 80) ||
                 flip_app_global_eq()->gain_x2[2] != 6 ||
                 flip_app_setlist()->entries[0] != 79 ||
                 flip_app_footswitch()->action[2] != FLIP_FS_MUTE)
@@ -246,6 +247,73 @@ int main(void)
         CHECK(high_atomic,
               "P80 power-cut saves: old/new, reserved intact");
     }
+
+    /* Scenes + IR + SET_PRESET through the emulator flash:
+     * snapshot edits persist in the preset record, the IR in
+     * spare slot 124, and a chunked SET_PRESET lands in its
+     * slot; all survive reboot. */
+    boot_fresh();
+    CHECK(flip_app_scene_select(1) == 0, "scene B clones live");
+    flip_app_edit_param(+33); /* B drive 25 -> 58 */
+    CHECK(flip_app_save_preset() == 0, "save with scene B");
+    {
+        flip_proto_msg_t msg; uint8_t rc, out[160];
+        memset(&msg, 0, sizeof(msg));
+        static const int16_t taps[4] = { 10000, 5000, 2500, 1200 };
+        msg.cmd = FLIP_CMD_IR_CHUNK; msg.len = 3 + 8;
+        msg.payload[0] = 0; msg.payload[1] = 0; msg.payload[2] = 4;
+        memcpy(msg.payload + 3, taps, 8);
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
+        msg.payload[0] = 4; msg.payload[1] = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out,
+                                     sizeof(out)) == 3 &&
+              out[2] == 1 && flip_app_ir_len() == 4,
+              "IR commit persists via emulator flash");
+        flip_preset_data_t pd;
+        memset(&pd, 0, sizeof(pd));
+        memcpy(pd.name, "EMUSET", 7);
+        pd.fx = flip_app_current_preset()->fx;
+        pd.fx.drive = 63;
+        pd.fx_b = pd.fx;
+        for (int i = 0; i < FLIP_SCENE_COUNT; i++)
+            pd.scenes[i] = pd.fx;
+        pd.scene_enabled[0] = 1;
+        static uint8_t record[FLIP_PRESET_SERIAL_SIZE];
+        bool sp = flip_preset_serialize(&pd, record,
+                                        sizeof(record)) ==
+                  FLIP_PRESET_SERIAL_SIZE;
+        uint32_t crc = flip_crc32(record, sizeof(record));
+        msg.cmd = FLIP_CMD_SET_PRESET;
+        msg.payload[0] = 0; msg.payload[1] = 7;
+        memcpy(msg.payload + 2, &crc, 4);
+        msg.len = 6;
+        sp = sp && flip_app_editor_handle(&msg, &rc, out,
+                                          sizeof(out)) == 2;
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 7;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, record + c * 128, 128);
+            msg.len = 131;
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 4)
+                sp = false;
+        }
+        msg.payload[0] = 2; msg.payload[1] = 7; msg.len = 2;
+        sp = sp && flip_app_editor_handle(&msg, &rc, out,
+                                          sizeof(out)) == 3;
+        CHECK(sp, "SET_PRESET chunked commit via emulator");
+    }
+    reboot();
+    CHECK(flip_app_ir_len() == 4 &&
+          flip_app_scene_active() == 0 &&
+          flip_app_current_preset()->fx.drive == 25 &&
+          flip_app_scene_params(1)->drive == 58,
+          "IR + scenes survive reboot, load on scene A");
+    flip_app_load_preset(7);
+    CHECK(strcmp(flip_app_current_preset()->name, "EMUSET") == 0 &&
+          flip_app_current_preset()->fx.drive == 63,
+          "SET_PRESET slot survives reboot");
 
     /* Corrupt the only record's payload (NOR AND a byte to 0x00):
      * bank CRC rejects it, app falls back to factory. */

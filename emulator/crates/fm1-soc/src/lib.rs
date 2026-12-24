@@ -43,7 +43,7 @@ pub mod smk;
 mod spiflash;
 pub mod usb;
 
-pub use ble::{Ble, BleState, PeerAction, PeerOutcome};
+pub use ble::{Ble, BleState, ConnEvent, ConnParams, ConnSchedule, PeerAction, PeerOutcome};
 pub use lcd::{write_bmp, Lcd};
 pub use periph::{Action, Periph, CPU_HZ, VEC_BASE};
 pub use ram::Ram;

@@ -295,6 +295,10 @@ void flip_usb_midi_rx_packet(const uint8_t pkt[4],
             flip_app_midi_note(cin == 0x09 && pkt[3] != 0,
                                pkt[2], pkt[3]);
         return;
+    case 0x0F: /* single-byte real-time: clock/start/stop */
+        if (pkt[1] >= 0xF8u)
+            flip_app_midi_realtime(pkt[1], flip_hal_ms());
+        return;
     case 0x0E: /* pitch bend -> KEYS */
         if (pkt[2] < 0x80u && pkt[3] < 0x80u)
             flip_app_midi_pitch_bend(

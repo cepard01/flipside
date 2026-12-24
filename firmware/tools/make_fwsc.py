@@ -61,12 +61,31 @@ bounce buffer because a whole package can be larger than the staging area
 [0xB8000, 0x100000); this is a simulation model, not a claim about how a
 real loader behaves.
 
+OTA staging simulation (--simulate-ota, simulate_ota below):
+models the two-stage update flow traced in
+reverse-engineering/notes/01-pendel-platform.md section 8 on the
+NOR model only -- stage a caller-supplied loader image into
+[0xB8000, 0xBD000) with its JLFS head written last, program the
+112-byte UPDATA_PARM record at 0xBCF00, decide the next boot
+(app / loader / recovery) from the record + loader CRCs, then
+run the loader stage: install app sectors only (boot head,
+preset bank, BTIF/OTP/USR/key_mac preserved; bank overlap
+refused), skip already-equal sectors, invalidate the record
+and erase staging. Power cuts can be injected after any
+mutating operation; the matrix test proves every cut either
+boots the old app intact, resumes in the loader, or boots the
+completed new app -- never a torn app, never recovery. This
+is a simulation of traced behaviour with synthetic loader
+bytes: it builds no vendor package, writes no hardware, and
+proves nothing about vendor-loader acceptance.
+
 Usage:
     python3 tools/make_fwsc.py app.bin out.fwsc [--version X] [--product Y]
     python3 tools/make_fwsc.py --verify out.fwsc
     python3 tools/make_fwsc.py --simulate-install out.fwsc
     python3 tools/make_fwsc.py --dry-run out.fwsc
     python3 tools/make_fwsc.py --vendor-dry-run any.fwsc
+    python3 tools/make_fwsc.py --simulate-ota out.fwsc --loader loader.bin
 
 --dry-run validates the package, runs the NOR install simulation in
 memory, and prints the sector plan plus every reason the package is
@@ -571,6 +590,318 @@ def simulate_install(package: bytes, flash: NorFlash | None = None) -> NorFlash:
     if installed[:info.app_size] != info.app:
         raise RuntimeError("installed app does not match the packaged app")
     return flash
+
+
+# --- OTA staging simulation (two-stage, NOR model only) ---------------------
+# Traced facts modelled (reverse-engineering/notes/01-pendel-platform.md
+# section 8; behaviour facts only, no vendor/Pendel code): the running
+# firmware stages the loader into [0xB8000, 0xBD000) -- erase the five
+# sectors, program the body, read back and CRC16 it, and only then write
+# the 32-byte JLFS head ("LOADER.BIN", attr 0x41, size body+32) at the
+# staging base. After the host confirms, it programs the 112-byte
+# UPDATA_PARM record at OTA_RES=0xBCF00 (inside the last staging sector,
+# past the largest loader body): CRC16 at +0 over bytes [2, 80),
+# 0x5A0D at +2, 0x5A01 at +4, "AT" at +6, loader identity at +8
+# (<=63 bytes), OTA area address at +72. The SPL recognises a record by
+# "AT" plus a nonzero, valid CRC16; a valid record re-enters the loader
+# on the next boot, which is what makes a power cut mid-install
+# resumable. The loader installs only the app area, skips sectors that
+# already match, and at the end invalidates update records and erases
+# staging; it never writes the boot head, BTIF, OTP or USR. FLIPSIDE
+# adds one refusal of its own: a padded app reaching the preset bank
+# [0x65000, 0xA5000) is refused, because bank preservation across an
+# update is not implemented (see PRESET_BANK).
+#
+# The loader bytes are caller-supplied model input (synthetic in tests):
+# this simulation proves the staging/record/resume logic against the
+# NOR model, never that a real loader or the vendor SPL accepts
+# anything. Nothing here writes hardware.
+
+OTA_STAGING_END = 0xBD000
+OTA_RECORD = 0xBCF00
+OTA_RECORD_SIZE = 112
+OTA_RECORD_CRC_SPAN = (2, 80)  # CRC16 covers record[2:80]
+LOADER_HEAD_SIZE = 32
+LOADER_NAME = "LOADER.BIN"
+LOADER_ATTR = 0x41
+# Body must end before the record inside the last staging sector.
+LOADER_MAX_BODY = OTA_RECORD - (OTA_STAGING + LOADER_HEAD_SIZE)
+# Regions an update must preserve byte-for-byte.
+OTA_PRESERVED = ((0, HEAD_SIZE), PRESET_BANK, (OTA_STAGING_END, FLASH_SIZE))
+
+
+class PowerCut(Exception):
+    """Simulated power loss after a counted number of mutating ops."""
+
+
+class _CutFlash:
+    """NorFlash proxy counting erase/write ops, cutting power after
+    `cut_after` completed ops (None = never). Reads always work:
+    the cut is the moment between operations, which is where the
+    resume invariants have to hold."""
+
+    def __init__(self, flash: NorFlash, cut_after: int | None):
+        self._flash = flash
+        self.cut_after = cut_after
+        self.ops = 0
+
+    @property
+    def size(self) -> int:
+        return self._flash.size
+
+    def read(self, address: int, length: int) -> bytes:
+        return self._flash.read(address, length)
+
+    def _mutate(self, fn, *args) -> None:
+        if self.cut_after is not None and self.ops >= self.cut_after:
+            raise PowerCut(f"power cut after {self.ops} ops")
+        fn(*args)
+        self.ops += 1
+
+    def write(self, address: int, data: bytes) -> None:
+        self._mutate(self._flash.write, address, data)
+
+    def erase_sector(self, sector_index: int) -> None:
+        self._mutate(self._flash.erase_sector, sector_index)
+
+
+def _write_pages(flash, address: int, data: bytes) -> None:
+    """Program in 256-byte pages (the HAL flash contract)."""
+    for off in range(0, len(data), 256):
+        flash.write(address + off, data[off:off + 256])
+
+
+def _loader_head(body: bytes) -> bytes:
+    """32-byte JLFS head for the staged loader, data CRC16 in the
+    entry's dcrc field, entry CRC16 recomputed over the result."""
+    entry = bytearray(jlfs_entry(OTA_STAGING + LOADER_HEAD_SIZE,
+                                 LOADER_HEAD_SIZE + len(body),
+                                 LOADER_ATTR, 0, LOADER_NAME))
+    struct.pack_into("<H", entry, 2, crc16_ccitt(body))
+    struct.pack_into("<H", entry, 0, crc16_ccitt(bytes(entry[2:])))
+    return bytes(entry)
+
+
+def _staged_loader_ok(flash) -> bool:
+    """Head entry CRC, name/attr/size and body CRC16 all check out."""
+    head = flash.read(OTA_STAGING, LOADER_HEAD_SIZE)
+    entry_crc, dcrc, offset, length, flags = struct.unpack_from(
+        "<HHIIB", head, 0)
+    name = head[16:32].split(b"\x00")[0]
+    if crc16_ccitt(head[2:]) != entry_crc:
+        return False
+    if name != LOADER_NAME.encode() or flags != LOADER_ATTR:
+        return False
+    if offset != OTA_STAGING + LOADER_HEAD_SIZE:
+        return False
+    if not LOADER_HEAD_SIZE < length <= LOADER_HEAD_SIZE + LOADER_MAX_BODY:
+        return False
+    body = flash.read(offset, length - LOADER_HEAD_SIZE)
+    return crc16_ccitt(body) == dcrc
+
+
+def build_updata_parm(identity: str) -> bytes:
+    """The 112-byte UPDATA_PARM record (layout in the block comment).
+    Bytes outside the traced fields are zero in this model; the CRC
+    span [2, 80) covers every traced field."""
+    raw = identity.encode("ascii")  # raises on non-ASCII
+    if not raw or len(raw) > 63:
+        raise ValueError(
+            f"loader identity must be 1..63 ASCII bytes: {identity!r}")
+    rec = bytearray(OTA_RECORD_SIZE)
+    struct.pack_into("<HH", rec, 2, 0x5A0D, 0x5A01)
+    rec[6:8] = b"AT"
+    rec[8:8 + len(raw)] = raw
+    struct.pack_into("<I", rec, 72, OTA_STAGING)
+    struct.pack_into("<H", rec, 0,
+                     crc16_ccitt(bytes(rec[OTA_RECORD_CRC_SPAN[0]:
+                                           OTA_RECORD_CRC_SPAN[1]])))
+    return bytes(rec)
+
+
+def _record_valid(flash) -> bool:
+    """SPL recognition as traced: "AT" at +6, CRC16 at +0 nonzero
+    and valid over [2, 80). The OTA address is checked too: a record
+    pointing elsewhere is not one this model staged."""
+    rec = flash.read(OTA_RECORD, OTA_RECORD_SIZE)
+    crc = struct.unpack_from("<H", rec, 0)[0]
+    if rec[6:8] != b"AT" or crc == 0:
+        return False
+    if crc16_ccitt(rec[OTA_RECORD_CRC_SPAN[0]:
+                       OTA_RECORD_CRC_SPAN[1]]) != crc:
+        return False
+    return struct.unpack_from("<I", rec, 72)[0] == OTA_STAGING
+
+
+def ota_boot_decision(flash) -> str:
+    """What the next boot does, per the traced record logic:
+    "app" (no valid record: normal boot, staging ignored),
+    "loader" (valid record + intact staged loader: resume the
+    update), "recovery" (valid record but the staged loader is
+    damaged: the SPL would hand over to a broken loader, so the
+    only honest model outcome is recovery/UBOOT, never the app
+    with a possibly torn install)."""
+    if not _record_valid(flash):
+        return "app"
+    return "loader" if _staged_loader_ok(flash) else "recovery"
+
+
+def ota_stage_loader(flash, loader_body: bytes) -> None:
+    """Stage 1a: erase staging, program the loader body, verify it,
+    write the JLFS head last. A cut anywhere here leaves no valid
+    record, so the old app boots and staging is ignored."""
+    if not loader_body:
+        raise ValueError("loader body is empty")
+    if len(loader_body) > LOADER_MAX_BODY:
+        raise ValueError(
+            f"loader body {len(loader_body)} bytes exceeds staging "
+            f"room {LOADER_MAX_BODY} (record at 0x{OTA_RECORD:X})")
+    for addr in range(OTA_STAGING, OTA_STAGING_END, SECTOR):
+        flash.erase_sector(addr // SECTOR)
+    _write_pages(flash, OTA_STAGING + LOADER_HEAD_SIZE, loader_body)
+    back = flash.read(OTA_STAGING + LOADER_HEAD_SIZE, len(loader_body))
+    if back != loader_body or crc16_ccitt(back) != crc16_ccitt(loader_body):
+        raise RuntimeError("staged loader readback mismatch")
+    flash.write(OTA_STAGING, _loader_head(loader_body))
+    if not _staged_loader_ok(flash):
+        raise RuntimeError("staged loader head does not verify")
+
+
+def ota_write_record(flash, identity: str) -> None:
+    """Stage 1b: program UPDATA_PARM. The record area must still be
+    erased (it shares the last staging sector with the loader tail);
+    programming over non-erased bytes could only clear bits and
+    would silently corrupt the record, so it is refused."""
+    if flash.read(OTA_RECORD, OTA_RECORD_SIZE) != \
+            b"\xFF" * OTA_RECORD_SIZE:
+        raise ValueError(
+            "update record area is not erased; refusing to program "
+            "over it (restage the loader first)")
+    flash.write(OTA_RECORD, build_updata_parm(identity))
+    if not _record_valid(flash):
+        raise RuntimeError("update record does not verify after write")
+
+
+@dataclass(frozen=True)
+class OtaResult:
+    ops: int                 # mutating flash ops performed
+    sectors_written: int     # app sectors erased+programmed
+    sectors_skipped: int     # app sectors already matching
+    boot_after: str          # ota_boot_decision at the end
+    identity: str
+
+
+def ota_run_loader(flash, package: bytes,
+                   identity: str = "") -> OtaResult:
+    """Stage 2: the loader installs the package's app area.
+
+    Refuses to run unless the boot decision is "loader" (a valid
+    record and intact staged loader), refuses a padded app that
+    reaches the preset bank, writes only app sectors that differ,
+    then invalidates the record (zero its CRC) and erases staging.
+    A cut before the invalidation re-enters the loader on the next
+    boot and resumes by skipping equal sectors; a cut after it
+    boots the completed app."""
+    decision = ota_boot_decision(flash)
+    if decision != "loader":
+        raise ValueError(
+            f"loader stage refused: boot decision is {decision!r}, "
+            "not 'loader' (no valid record / staged loader)")
+    info = parse_fwsc(package)
+    app_end = APP_BASE + info.app_padded_size
+    if app_end > PRESET_BANK[0]:
+        raise ValueError(
+            f"padded app ends at 0x{app_end:X}, overlapping the "
+            f"preset bank [0x{PRESET_BANK[0]:X}, "
+            f"0x{PRESET_BANK[1]:X}); bank preservation across an "
+            "update is not implemented, refusing to install")
+    stored = package[APP_BASE:app_end]  # stored form (SFC if flagged)
+    written = skipped = 0
+    for off in range(0, info.app_padded_size, SECTOR):
+        want = stored[off:off + SECTOR]
+        if flash.read(APP_BASE + off, SECTOR) == want:
+            skipped += 1
+            continue
+        flash.erase_sector((APP_BASE + off) // SECTOR)
+        _write_pages(flash, APP_BASE + off, want)
+        if flash.read(APP_BASE + off, SECTOR) != want:
+            raise RuntimeError(
+                f"app sector 0x{APP_BASE + off:X} readback mismatch")
+        written += 1
+    # Finish: invalidate the record first (zero CRC can never be a
+    # valid record), then erase staging. Either cut point is safe:
+    # before, the loader resumes and skips every sector; after, the
+    # completed app boots.
+    flash.write(OTA_RECORD, b"\x00\x00")
+    for addr in range(OTA_STAGING, OTA_STAGING_END, SECTOR):
+        flash.erase_sector(addr // SECTOR)
+    return OtaResult(ops=0, sectors_written=written,
+                     sectors_skipped=skipped,
+                     boot_after=ota_boot_decision(flash),
+                     identity=identity)
+
+
+def _seeded_flash() -> NorFlash:
+    """Model unit before an update: patterned boot head, old app,
+    preset bank and BTIF/OTP/USR/key_mac tail, so preservation is
+    checkable byte-for-byte. Staging starts dirty, as VM would."""
+    flash = NorFlash()
+    def pattern(seed: int, n: int) -> bytes:
+        block = bytes((seed + i * 13) % 251 + 1 for i in range(4096))
+        return (block * (n // len(block) + 1))[:n]
+    flash.write(0, pattern(3, HEAD_SIZE))
+    flash.write(APP_BASE, pattern(7, 8 * SECTOR))
+    flash.write(PRESET_BANK[0], pattern(11, PRESET_BANK[1] - PRESET_BANK[0]))
+    flash.write(OTA_STAGING, pattern(17, OTA_STAGING_END - OTA_STAGING))
+    flash.write(OTA_STAGING_END, pattern(19, FLASH_SIZE - OTA_STAGING_END))
+    return flash
+
+
+def simulate_ota(package: bytes, loader_body: bytes,
+                 identity: str | None = None,
+                 flash: NorFlash | None = None,
+                 cut_after: int | None = None) -> OtaResult:
+    """End-to-end OTA staging simulation on the NOR model.
+
+    Stage the loader, program the record, reboot (decision must be
+    "loader"), run the loader stage, and verify the installed app
+    plus byte-identical preserved regions. With cut_after set, a
+    PowerCut is raised after that many mutating ops and propagates;
+    the caller inspects ota_boot_decision(flash) and resumes.
+    Identity defaults to "ota-<product>" as traced for the loader.
+    Writes nothing outside the model flash."""
+    info = parse_fwsc(package)
+    if identity is None:
+        identity = f"ota-{info.product}"
+    build_updata_parm(identity)  # validate before touching flash
+    if flash is None:
+        flash = _seeded_flash()
+    preserved = {r: flash.read(r[0], r[1] - r[0]) for r in OTA_PRESERVED}
+    cut = _CutFlash(flash, cut_after)
+    ota_stage_loader(cut, loader_body)
+    ota_write_record(cut, identity)
+    decision = ota_boot_decision(flash)
+    if decision != "loader":
+        raise RuntimeError(
+            f"boot after staging decided {decision!r}, expected 'loader'")
+    result = ota_run_loader(cut, package, identity)
+    if flash.read(APP_BASE, info.app_padded_size) != \
+            package[APP_BASE:APP_BASE + info.app_padded_size]:
+        raise RuntimeError("installed app does not match the package")
+    for region, before in preserved.items():
+        if flash.read(region[0], region[1] - region[0]) != before:
+            raise RuntimeError(
+                f"preserved region [0x{region[0]:X}, 0x{region[1]:X}) "
+                "changed during the update")
+    if result.boot_after != "app":
+        raise RuntimeError(
+            f"boot after update decided {result.boot_after!r}, "
+            "expected 'app'")
+    return OtaResult(ops=cut.ops,
+                     sectors_written=result.sectors_written,
+                     sectors_skipped=result.sectors_skipped,
+                     boot_after=result.boot_after,
+                     identity=identity)
 
 
 # --- Vendor-shaped container validation (read-only, traced facts) -----------
@@ -1206,6 +1537,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", metavar="PACKAGE",
                     help="Validate, simulate in memory, print the sector "
                          "plan and flash blockers; writes nothing")
+    ap.add_argument("--simulate-ota", metavar="PACKAGE",
+                    help="Simulate the two-stage OTA staging flow "
+                         "(stage loader, UPDATA_PARM record, boot "
+                         "decision, loader install) on model NOR "
+                         "flash; needs --loader, writes nothing "
+                         "outside the model")
+    ap.add_argument("--loader", metavar="LOADER_BIN",
+                    help="Loader image bytes to stage in the OTA "
+                         "simulation (model input only, never "
+                         "written to hardware)")
     ap.add_argument("--vendor-dry-run", metavar="PACKAGE",
                     help="Read-only vendor-shaped container validation "
                          "and acceptance verdict; writes nothing, "
@@ -1213,17 +1554,25 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     read_mode = (args.verify or args.simulate_install or args.dry_run
-                 or args.vendor_dry_run)
+                 or args.vendor_dry_run or args.simulate_ota)
     modes = [bool(args.verify), bool(args.simulate_install),
              bool(args.dry_run), bool(args.vendor_dry_run),
+             bool(args.simulate_ota),
              bool(args.app_bin or args.output)]
     if sum(modes) != 1:
         ap.error("give exactly one mode: APP_BIN OUTPUT, --verify PACKAGE, "
-                 "--simulate-install PACKAGE, --dry-run PACKAGE, or "
+                 "--simulate-install PACKAGE, --dry-run PACKAGE, "
+                 "--simulate-ota PACKAGE --loader LOADER_BIN, or "
                  "--vendor-dry-run PACKAGE")
     if read_mode and (args.version is not None
                       or args.product is not None or args.encrypt):
         ap.error("--version/--product/--encrypt only apply to build mode")
+    if args.loader and not args.simulate_ota:
+        ap.error("--loader only applies to --simulate-ota")
+    if args.simulate_ota and not args.loader:
+        ap.error("--simulate-ota needs --loader LOADER_BIN (the "
+                 "loader bytes are model input; there is no "
+                 "built-in vendor loader)")
     if not read_mode and not (args.app_bin and args.output):
         ap.error("build mode needs both APP_BIN and OUTPUT")
 
@@ -1234,6 +1583,30 @@ def main(argv: list[str] | None = None) -> int:
                 package = f.read()
             if args.vendor_dry_run:
                 return _vendor_dry_run_cli(path, package)
+            if args.simulate_ota:
+                with open(args.loader, "rb") as f:
+                    loader_body = f.read()
+                result = simulate_ota(package, loader_body)
+                info = verify_fwsc(package)
+                print(f"OK: simulated OTA staging of {path} on "
+                      f"model NOR flash; nothing written to "
+                      f"hardware")
+                print(f"  staged {len(loader_body)}-byte loader at "
+                      f"0x{OTA_STAGING:X}, record at "
+                      f"0x{OTA_RECORD:X} identity "
+                      f"{result.identity!r}, boot decided "
+                      f"'loader', installed "
+                      f"{result.sectors_written} app sectors "
+                      f"({result.sectors_skipped} already equal), "
+                      f"record invalidated, boot now "
+                      f"{result.boot_after!r}")
+                print(f"  boot head, preset bank and "
+                      f"[0x{OTA_STAGING_END:X}, 0x{FLASH_SIZE:X}) "
+                      f"preserved byte-for-byte; "
+                      f"{result.ops} mutating flash ops")
+                _print_info(info)
+                print(WARNING)
+                return 0
             info = verify_fwsc(package)
             if args.dry_run:
                 plan = dry_run_plan(package)

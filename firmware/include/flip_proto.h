@@ -18,8 +18,13 @@ extern "C" {
 #define FLIP_PROTO_MAX_PAYLOAD 256
 enum {
     FLIP_CMD_PING = 0x01, FLIP_CMD_GET_PARAM = 0x10, FLIP_CMD_SET_PARAM,
-    FLIP_CMD_GET_PRESET = 0x20, FLIP_CMD_SET_PRESET, FLIP_CMD_SELECT_PRESET,
+    FLIP_CMD_GET_PRESET = 0x20,
+    /* SET_PRESET: chunked whole-record write, sub-ops documented
+     * at editor_set_preset in flip_app.c. */
+    FLIP_CMD_SET_PRESET, FLIP_CMD_SELECT_PRESET,
     FLIP_CMD_BACKUP = 0x30, FLIP_CMD_RESTORE,
+    /* IR_CHUNK stages taps, IR_COMMIT persists them to spare
+     * bank slot 124 (total 0 clears); see flip_app.h. */
     FLIP_CMD_IR_CHUNK = 0x40, FLIP_CMD_IR_COMMIT,
     /* Global (non-preset) state. Payloads documented in
      * flip_app.h: GET/SET_GLOBAL_EQ = [enabled, gain_x2 x5]. */
@@ -32,6 +37,13 @@ enum {
      * GET/SET payload = [action A..D, expr_cc, expr_pid u16 LE]
      * (action enum + defaults in flip_app.h). */
     FLIP_CMD_GET_FOOTSWITCH = 0x55, FLIP_CMD_SET_FOOTSWITCH,
+    /* Telemetry/debug (block J, flip_telemetry.h): read-only
+     * log ring, counters, allowlisted RAM dump, curated
+     * register reads, fault record. No write command exists. */
+    FLIP_CMD_TLM_INFO = 0x60, FLIP_CMD_TLM_LOG,
+    FLIP_CMD_TLM_COUNTERS, FLIP_CMD_TLM_MEM_READ,
+    FLIP_CMD_TLM_REG_LIST, FLIP_CMD_TLM_REG_READ,
+    FLIP_CMD_TLM_FAULT, FLIP_CMD_TLM_REGION_LIST,
     FLIP_CMD_RESPONSE = 0x7E,
     FLIP_CMD_ERROR = 0x7F
 };

@@ -11,13 +11,15 @@ and playback mixes into it, so the recorded peak proves the
 host sine travelled EP3 -> mix -> EP2, not just that packets
 moved.
 
-Frame honesty: isochronous packets have a 1 ms deadline and the
-DSP ISR leaves the main loop only bursts, so some frames are
-empty/NAKed in the emulator (measured ~16% empty with the
-audio-ISR endpoint service). The thresholds below are a
-regression guard, not a claim of glitch-free streaming; the
-exact counts are printed either way. Hardware (VBUS, pull-up,
-clock domain, SIE timing in ISR context) remains UNVERIFIED.
+Frame honesty: isochronous packets have a 1 ms deadline.
+Measured in the emulator: ~86% delivered with once-per-half
+ISR service + continuous main-loop polling (the poll held the
+SIE busy flag against the ISR service), 100% (0 empty capture,
+7419/7419 playback acked) with per-DSP-block ISR service and
+a 1 ms main-poll cadence. Thresholds below guard that with
+margin, not a claim of glitch-free hardware streaming; exact
+counts are printed either way. Hardware (VBUS, pull-up, clock
+domain, SIE timing in ISR context) remains UNVERIFIED.
 
     FLIPSIDE_BIN=/path/flipside.bin \\
         python3 tools/flipside-usb-audio-check.py
@@ -90,10 +92,10 @@ def main():
                     "reach the capture tap")
     if clipped:
         errs.append(f"capture clipped {clipped} samples")
-    if in_pkts and in_empty / in_pkts > 0.25:
-        errs.append(f"capture empty {in_empty}/{in_pkts} > 25%")
-    if out_pkts and out_ack / out_pkts < 0.75:
-        errs.append(f"playback ack {out_ack}/{out_pkts} < 75%")
+    if in_pkts and in_empty / in_pkts > 0.05:
+        errs.append(f"capture empty {in_empty}/{in_pkts} > 5%")
+    if out_pkts and out_ack / out_pkts < 0.95:
+        errs.append(f"playback ack {out_ack}/{out_pkts} < 95%")
     if probe_errors:
         errs.append(f"probe_errors=[{probe_errors}]")
     if errs:

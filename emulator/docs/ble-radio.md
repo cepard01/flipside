@@ -170,3 +170,24 @@ then 14=`0x0320`, 1=`0x8000`, 15=`0xc000`, 8=`0x41a5`,
 write flips the model to advertising-ready; final columns
 1=`0x8000`, 6=`0x2000`, 8=`0x41a5`, 14=`0x8000`, 15=`0xc000`,
 rest 0). What those values mean stays UNVERIFIED.
+
+## Connection-event scheduler model + firmware loopback (2026-12-24)
+
+`ConnSchedule` (in `crates/fm1-soc/src/ble.rs`) models connection
+anchors, channel selection algorithm #1, slave-latency skipping
+and supervision timeout from the specification, mirroring the
+firmware's portable scheduler (`firmware/app/flip_ble_radio.c`,
+with original AES-128/CCM/c1/s1 crypto in `flip_ble_crypto.c`).
+The firmware loopback proves advertise -> CONNECT_IND -> SMP
+pairing -> LL encryption -> BLE-MIDI CC/PC + editor notify
+central<->peripheral in the host emulator
+(`firmware/tests/flip_ble_radio_test.c`, docs:
+`firmware/docs/ble-radio-hal.md`).
+
+This changes nothing above about the AC791N: the scheduler is a
+specification model, not a register program; the stock periodic
+event and virtual-peer semantics stay exactly as traced, and
+RF/baseband behaviour remains UNVERIFIED. The firmware's AC791N
+HAL stub refuses every transmission
+(`FLIP_BLE_RADIO_ERR_UNVERIFIED`) until a hardware-proven
+baseband driver exists.

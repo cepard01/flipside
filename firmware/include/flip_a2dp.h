@@ -19,7 +19,9 @@
  * same check. Malformed packets are rejected with a named
  * status and deliver nothing.
  *
- * HONEST SCOPE / GAP: there is still NO SBC decoder here, and
+ * HONEST SCOPE / GAP: there is still NO spec-exact SBC decoder
+ * here (flip_sbc_decode's experimental pipeline + A2DP->PCM sink
+ * is self-consistent only, UNVERIFIED on real streams), and
  * no A2DP transport either (no AVDTP signalling, SDP, L2CAP,
  * AVRCP, or SCMS-T content-protection header handling — a
  * caller negotiating content protection must strip that header

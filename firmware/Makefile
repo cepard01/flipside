@@ -57,8 +57,14 @@ HOST_SRCS := \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
 	$(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
+	$(APPDIR)/flip_power.c $(APPDIR)/flip_usb_host.c \
+	$(APPDIR)/flip_telemetry.c \
 	$(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_bt_audio.c \
-	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_a2dp.c \
+	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c \
+	$(APPDIR)/flip_ble_crypto.c $(APPDIR)/flip_ble_radio.c $(APPDIR)/flip_ble_lesc.c \
+	$(APPDIR)/flip_ble_bond.c $(APPDIR)/flip_ble_app.c \
+	$(APPDIR)/flip_a2dp.c \
+	$(APPDIR)/flip_sbc_synth.c $(APPDIR)/flip_sbc_decode.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
 	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
@@ -105,8 +111,14 @@ CROSS_SRCS := \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
 	$(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
+	$(APPDIR)/flip_power.c $(APPDIR)/flip_usb_host.c \
+	$(APPDIR)/flip_telemetry.c \
 	$(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_bt_audio.c \
-	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_a2dp.c \
+	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c \
+	$(APPDIR)/flip_ble_crypto.c $(APPDIR)/flip_ble_radio.c $(APPDIR)/flip_ble_lesc.c \
+	$(APPDIR)/flip_ble_bond.c $(APPDIR)/flip_ble_app.c \
+	$(APPDIR)/flip_a2dp.c \
+	$(APPDIR)/flip_sbc_synth.c $(APPDIR)/flip_sbc_decode.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
 	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
@@ -117,7 +129,7 @@ CROSS_OBJS := $(patsubst %.c,$(BUILDDIR)/cross/%.o,$(CROSS_SRCS)) \
 CROSS_ELF  := $(BUILDDIR)/flipside.elf
 CROSS_BIN  := $(BUILDDIR)/flipside.bin
 
-.PHONY: all emu cross clean run help test check test-sanitize coverage analyze invariants
+.PHONY: all emu cross clean run help test check test-sanitize coverage analyze invariants test-matrix
 
 all: emu
 
@@ -176,8 +188,14 @@ TEST_SRCS := $(APPDIR)/flip_app.c $(APPDIR)/flip_store.c \
              $(APPDIR)/flip_store_hal.c $(APPDIR)/flip_bank.c \
              $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
              $(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
+             $(APPDIR)/flip_power.c $(APPDIR)/flip_usb_host.c \
+	$(APPDIR)/flip_telemetry.c \
 	$(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_bt_audio.c \
-	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_a2dp.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
+	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c \
+	$(APPDIR)/flip_ble_crypto.c $(APPDIR)/flip_ble_radio.c $(APPDIR)/flip_ble_lesc.c \
+	$(APPDIR)/flip_ble_bond.c $(APPDIR)/flip_ble_app.c \
+	$(APPDIR)/flip_a2dp.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
+	$(APPDIR)/flip_sbc_synth.c $(APPDIR)/flip_sbc_decode.c \
              $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
              tests/flip_test.c
 
@@ -185,10 +203,27 @@ $(TEST_BIN): $(TEST_SRCS)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(HOST_CFLAGS) -o $@ $(TEST_SRCS) -lm
 
+# Factory-preset quality + 16-screen UI completeness audit
+# (block F): hot-chord clipping/level/duplicate gates for all 80
+# factory presets, every screen reachable + distinct frame.
+AUDIT_BIN := $(BUILDDIR)/flip_preset_ui_audit_test
+AUDIT_SRCS := $(filter-out tests/flip_test.c,$(TEST_SRCS)) \
+              tests/flip_preset_ui_audit_test.c
+$(AUDIT_BIN): $(AUDIT_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(AUDIT_SRCS) -lm
+AUDIT_SAN_BIN := $(BUILDDIR)/flip_preset_ui_audit_test_san
+$(AUDIT_SAN_BIN): $(AUDIT_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(AUDIT_SRCS) -lm
+
 # BLE ATT/GATT server + A2DP/SBC unpacker: standalone, app MIDI/
 # editor handlers stubbed in the test (decoder itself is real).
 GATT_A2DP_BIN := $(BUILDDIR)/flip_ble_gatt_a2dp_test
 GATT_A2DP_SRCS := $(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_a2dp.c \
+                  $(APPDIR)/flip_sbc_synth.c $(APPDIR)/flip_sbc_decode.c \
                   $(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_bt_audio.c \
                   $(APPDIR)/flip_proto.c \
                   tests/flip_ble_gatt_a2dp_test.c
@@ -209,6 +244,69 @@ $(BLE_STACK_SAN_BIN): $(BLE_STACK_SRCS)
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(BLE_STACK_SRCS) -lm
 
+# Power-state model (charging trend, dim/sleep/wake, low-batt
+# save): standalone, scripted battery/USB/time inputs.
+POWER_BIN := $(BUILDDIR)/flip_power_test
+POWER_SRCS := $(APPDIR)/flip_power.c $(APPDIR)/flip_battery.c \
+              tests/flip_power_test.c
+$(POWER_BIN): $(POWER_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(POWER_SRCS) -lm
+POWER_SAN_BIN := $(BUILDDIR)/flip_power_test_san
+$(POWER_SAN_BIN): $(POWER_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(POWER_SRCS) -lm
+
+# USB OTG/host model (facts gate, descriptor parse, virtual-bus
+# enumeration, MIDI bulk): standalone.
+USB_HOST_BIN := $(BUILDDIR)/flip_usb_host_test
+USB_HOST_SRCS := $(APPDIR)/flip_usb_host.c tests/flip_usb_host_test.c
+$(USB_HOST_BIN): $(USB_HOST_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(USB_HOST_SRCS) -lm
+USB_HOST_SAN_BIN := $(BUILDDIR)/flip_usb_host_test_san
+$(USB_HOST_SAN_BIN): $(USB_HOST_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(USB_HOST_SRCS) -lm
+
+# Telemetry/debug protocol (block J): log ring, counters,
+# allowlisted RAM/reg reads, fault record, SysEx end to end.
+# App handlers stubbed in the test (editor stub forwards to
+# the real telemetry handler).
+TLM_BIN := $(BUILDDIR)/flip_telemetry_test
+TLM_SRCS := $(APPDIR)/flip_telemetry.c $(APPDIR)/flip_proto.c \
+            $(APPDIR)/flip_usb_midi.c $(APPDIR)/flip_usb_audio.c \
+            tests/flip_telemetry_test.c
+$(TLM_BIN): $(TLM_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(TLM_SRCS) -lm
+TLM_SAN_BIN := $(BUILDDIR)/flip_telemetry_test_san
+$(TLM_SAN_BIN): $(TLM_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(TLM_SRCS) -lm
+
+# Experimental SBC-shaped decoder pipeline + A2DP->PCM sink:
+# own-encoder roundtrip, NOT spec-exact (docs/sbc-decoder-research.md).
+SBC_DECODE_BIN := $(BUILDDIR)/flip_sbc_decode_test
+SBC_DECODE_SRCS := $(APPDIR)/flip_bt_audio.c $(APPDIR)/flip_a2dp.c \
+                   $(APPDIR)/flip_sbc_synth.c $(APPDIR)/flip_sbc_decode.c \
+                   tests/flip_sbc_decode_test.c
+$(SBC_DECODE_BIN): $(SBC_DECODE_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(SBC_DECODE_SRCS) -lm
+SBC_DECODE_SAN_BIN := $(BUILDDIR)/flip_sbc_decode_test_san
+$(SBC_DECODE_SAN_BIN): $(SBC_DECODE_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(SBC_DECODE_SRCS) -lm
+
 # HAL contract test: real emulator HAL (headless, no main), checking
 # NOR/LCD/audio/init semantics portable code relies on. Needs X11
 # headers/libs like the emulator build; runs without a display.
@@ -219,6 +317,63 @@ $(HAL_TEST_BIN): $(HAL_TEST_SRCS)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(HAL_TEST_SRCS) \
 	    $(HOST_LDFLAGS)
+
+# BLE crypto (AES/CCM/c1/s1 vectors) + radio HAL/scheduler
+# loopback: advertise/connect/pair/encrypt/BLE-MIDI end to end.
+BLE_RADIO_BIN := $(BUILDDIR)/flip_ble_radio_test
+BLE_RADIO_SRCS := $(APPDIR)/flip_ble_radio.c $(APPDIR)/flip_ble_crypto.c \
+                  $(APPDIR)/flip_ble_lesc.c $(APPDIR)/flip_ble_bond.c \
+                  $(APPDIR)/flip_bank.c $(APPDIR)/flip_store.c \
+                  $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
+                  $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_ble_gatt.c \
+                  $(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_proto.c \
+                  tests/flip_ble_radio_test.c
+$(BLE_RADIO_BIN): $(BLE_RADIO_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(BLE_RADIO_SRCS) -lm
+BLE_RADIO_SAN_BIN := $(BUILDDIR)/flip_ble_radio_test_san
+$(BLE_RADIO_SAN_BIN): $(BLE_RADIO_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(BLE_RADIO_SRCS) -lm
+
+# Block D: bonding persistence, LL control procedures, LE
+# Secure Connections (P-256/CMAC vectors + loopback pairing).
+BLE_BLOCK_D_BIN := $(BUILDDIR)/flip_ble_block_d_test
+BLE_BLOCK_D_SRCS := $(APPDIR)/flip_ble_radio.c $(APPDIR)/flip_ble_crypto.c \
+                  $(APPDIR)/flip_ble_lesc.c $(APPDIR)/flip_ble_bond.c \
+                  $(APPDIR)/flip_bank.c $(APPDIR)/flip_store.c \
+                  $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c \
+                  $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_ble_gatt.c \
+                  $(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_proto.c \
+                  tests/flip_ble_block_d_test.c
+$(BLE_BLOCK_D_BIN): $(BLE_BLOCK_D_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(BLE_BLOCK_D_SRCS) -lm
+BLE_BLOCK_D_SAN_BIN := $(BUILDDIR)/flip_ble_block_d_test_san
+$(BLE_BLOCK_D_SAN_BIN): $(BLE_BLOCK_D_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(BLE_BLOCK_D_SRCS) -lm
+
+# Block G: BLE endpoint wired into the app/chip path (CONNECT
+# real state, bond journal on the app path, Chocolate Plus via
+# loopback), CSA#2 sample sequence, PHY/data-length procedures.
+# Real app + emulator HAL flash, like the bank-app suite.
+BLE_BLOCK_G_BIN := $(BUILDDIR)/flip_ble_block_g_test
+BLE_BLOCK_G_SRCS := $(HOST_SRCS) tests/flip_ble_block_g_test.c
+$(BLE_BLOCK_G_BIN): $(BLE_BLOCK_G_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(BLE_BLOCK_G_SRCS) \
+	    $(HOST_LDFLAGS)
+BLE_BLOCK_G_SAN_BIN := $(BUILDDIR)/flip_ble_block_g_test_san
+$(BLE_BLOCK_G_SAN_BIN): $(BLE_BLOCK_G_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(BLE_BLOCK_G_SRCS) $(HOST_LDFLAGS)
 
 # Store-over-HAL integration: atomic records through the real
 # emulator flash backend, power loss at every programmed byte.
@@ -260,10 +415,18 @@ $(PARITY_BIN): $(PARITY_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(PARITY_SRCS) \
 	    $(HOST_LDFLAGS)
 
-test: $(TEST_BIN) $(GATT_A2DP_BIN) $(BLE_STACK_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(PARITY_BIN) $(HOST_BIN)
+test: $(TLM_BIN) $(TEST_BIN) $(AUDIT_BIN) $(GATT_A2DP_BIN) $(BLE_STACK_BIN) $(BLE_RADIO_BIN) $(BLE_BLOCK_D_BIN) $(BLE_BLOCK_G_BIN) $(SBC_DECODE_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(PARITY_BIN) $(HOST_BIN) $(POWER_BIN) $(USB_HOST_BIN)
 	./$(TEST_BIN)
+	./$(AUDIT_BIN)
 	./$(GATT_A2DP_BIN)
 	./$(BLE_STACK_BIN)
+	./$(POWER_BIN)
+	./$(USB_HOST_BIN)
+	./$(TLM_BIN)
+	./$(BLE_RADIO_BIN)
+	./$(BLE_BLOCK_D_BIN)
+	./$(BLE_BLOCK_G_BIN)
+	./$(SBC_DECODE_BIN)
 	./$(HAL_TEST_BIN)
 	./$(STORE_HAL_BIN)
 	./$(SCRIPT_BIN)
@@ -271,6 +434,7 @@ test: $(TEST_BIN) $(GATT_A2DP_BIN) $(BLE_STACK_BIN) $(HAL_TEST_BIN) $(STORE_HAL_
 	./$(PARITY_BIN)
 	python3 tools/test_make_fwsc.py
 	python3 tools/test_flash_plan.py
+	python3 tools/test_flip_telemetry.py
 	@python3 -c "import wave,math,struct; w=wave.open('$(BUILDDIR)/di_test.wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(44100); w.writeframes(b''.join(struct.pack('<h',int(12000*math.sin(2*math.pi*110*i/44100)*math.exp(-i/22050))) for i in range(22050))); w.close()"
 	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render1.wav --preset 1 > $(BUILDDIR)/render1.log
 	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render2.wav --preset 1 > $(BUILDDIR)/render2.log
@@ -317,8 +481,16 @@ $(PARITY_SAN_BIN): $(PARITY_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(PARITY_SRCS) $(HOST_LDFLAGS)
-test-sanitize: $(BLE_STACK_SAN_BIN) $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN) $(PARITY_SAN_BIN)
+test-sanitize: $(TLM_SAN_BIN) $(AUDIT_SAN_BIN) $(BLE_STACK_SAN_BIN) $(BLE_RADIO_SAN_BIN) $(BLE_BLOCK_D_SAN_BIN) $(BLE_BLOCK_G_SAN_BIN) $(SBC_DECODE_SAN_BIN) $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN) $(PARITY_SAN_BIN) $(POWER_SAN_BIN) $(USB_HOST_SAN_BIN)
+	./$(AUDIT_SAN_BIN)
 	./$(BLE_STACK_SAN_BIN)
+	./$(POWER_SAN_BIN)
+	./$(USB_HOST_SAN_BIN)
+	./$(TLM_SAN_BIN)
+	./$(BLE_RADIO_SAN_BIN)
+	./$(BLE_BLOCK_D_SAN_BIN)
+	./$(BLE_BLOCK_G_SAN_BIN)
+	./$(SBC_DECODE_SAN_BIN)
 	./$(SAN_BIN)
 	./$(HAL_SAN_BIN)
 	./$(STORE_HAL_SAN_BIN)
@@ -349,7 +521,7 @@ analyze:
 	if echo 'int main(void){return 0;}' | \
 	    $(CC) -fanalyzer -x c - -c -o /dev/null >/dev/null 2>&1; then \
 	    echo "analyze: gcc -fanalyzer over portable + emu + tests"; \
-	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c tests/flip_bank_app_test.c tests/flip_panel_parity_test.c; do \
+	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c tests/flip_bank_app_test.c tests/flip_panel_parity_test.c tests/flip_ble_radio_test.c tests/flip_ble_stack_test.c tests/flip_ble_gatt_a2dp_test.c tests/flip_preset_ui_audit_test.c tests/flip_ble_block_d_test.c tests/flip_ble_block_g_test.c tests/flip_power_test.c tests/flip_usb_host_test.c tests/flip_telemetry_test.c; do \
 	        $(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -fanalyzer -Werror \
 	            -c $$f -o /dev/null || exit 1; \
 	    done; \
@@ -367,6 +539,12 @@ analyze:
 # portable text/data/BSS size budgets, reproducible-build double-compile.
 invariants:
 	python3 tools/check_base.py
+
+# Full test matrix with PASS/FAIL/SKIP summary (tools/test_matrix.py):
+# host suites + sanitizers + invariants + analyze + cross/emulator
+# when their toolchains exist. --quick via MATRIX_ARGS=--quick.
+test-matrix:
+	python3 tools/test_matrix.py $(MATRIX_ARGS)
 
 # One-command base gate: warnings-as-errors build + tests + sanitizers.
 check:

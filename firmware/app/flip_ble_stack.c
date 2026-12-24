@@ -425,8 +425,11 @@ int flip_ble_connect_ind_build(const flip_ble_addr_t *init,
     wr16(d + 14, ll->params.timeout);
     memcpy(d + 16, ll->channel_map, 5);
     d[21] = (uint8_t)(ll->hop | (uint8_t)(ll->sca << 5));
-    return flip_ble_adv_encode(FLIP_BLE_CONNECT_IND, init->random,
-                               adv->random, payload, 34, out, cap);
+    int n = flip_ble_adv_encode(FLIP_BLE_CONNECT_IND, init->random,
+                                adv->random, payload, 34, out, cap);
+    if (n > 0 && ll->ch_sel)
+        out[0] = (uint8_t)(out[0] | 0x20u); /* ChSel: CSA#2 */
+    return n;
 }
 
 int flip_ble_connect_ind_parse(const uint8_t *pdu, uint16_t len,
@@ -460,6 +463,7 @@ int flip_ble_connect_ind_parse(const uint8_t *pdu, uint16_t len,
     memcpy(ll->channel_map, d + 16, 5);
     ll->hop = (uint8_t)(d[21] & 0x1Fu);
     ll->sca = (uint8_t)(d[21] >> 5);
+    ll->ch_sel = dec.ch_sel;
     if (!flip_ble_ll_data_valid(ll))
         return FLIP_BLE_ERR_MALFORMED;
     return FLIP_BLE_OK;
@@ -575,6 +579,13 @@ static void reset_connection_state(flip_ble_stack_t *st)
     st->negotiated_key_size = 0;
     st->negotiated_bonding = false;
     st->peer_sc = false;
+    st->sc_active = false;
+    st->sc_have_peer_random = false;
+    st->sc_check_sent = false;
+    memset(st->sc_priv, 0, sizeof(st->sc_priv));
+    memset(st->sc_dhkey, 0, sizeof(st->sc_dhkey));
+    memset(st->sc_mackey, 0, sizeof(st->sc_mackey));
+    memset(st->sc_ltk, 0, sizeof(st->sc_ltk));
     st->have_peer_ltk = st->have_peer_irk = st->have_peer_csrk
         = st->have_peer_identity = st->have_peer_central_id
         = false;
@@ -639,7 +650,6 @@ int flip_ble_stack_tx_l2cap(flip_ble_stack_t *st, uint16_t cid,
         uint16_t room = st->cfg.ll_payload_max;
         uint16_t chunk;
         uint8_t header[FLIP_BLE_L2CAP_HDR_LEN];
-        const uint8_t *body;
         if (first) {
             wr16(header, len);
             wr16(header + 2, cid);
@@ -648,10 +658,9 @@ int flip_ble_stack_tx_l2cap(flip_ble_stack_t *st, uint16_t cid,
             if (chunk > room)
                 chunk = room;
             memcpy(pdu + 2, header, FLIP_BLE_L2CAP_HDR_LEN);
-            body = sdu;
             if (chunk != 0u)
                 memcpy(pdu + 2 + FLIP_BLE_L2CAP_HDR_LEN,
-                       body + sent, chunk);
+                       sdu + sent, chunk);
             int n = flip_ble_data_pdu_encode(
                 FLIP_BLE_LLID_START, false, false, false, pdu + 2,
                 (uint16_t)(FLIP_BLE_L2CAP_HDR_LEN + chunk), pdu,
@@ -1000,6 +1009,17 @@ enum {
     SMP_KEYPRESS = 0x0E
 };
 
+static bool sc_ready(const flip_ble_stack_t *st)
+{
+    return st->cfg.secure_connections
+        && st->cfg.crypto.random != NULL
+        && st->cfg.crypto.sc_keypair != NULL
+        && st->cfg.crypto.sc_ecdh != NULL
+        && st->cfg.crypto.sc_f4 != NULL
+        && st->cfg.crypto.sc_f5 != NULL
+        && st->cfg.crypto.sc_f6 != NULL;
+}
+
 static uint8_t our_auth_req(const flip_ble_stack_t *st)
 {
     uint8_t auth = 0;
@@ -1007,16 +1027,20 @@ static uint8_t our_auth_req(const flip_ble_stack_t *st)
         auth = (uint8_t)(auth | 0x01u);
     if (st->cfg.mitm)
         auth = (uint8_t)(auth | FLIP_BLE_AUTH_MITM);
-    /* The SC bit is never set: LE Secure Connections (ECDH)
-     * is not implemented, and claiming it would be a lie. */
+    /* The SC bit is set only when Secure Connections is
+     * opted in and its callbacks exist; claiming it without
+     * ECDH behind it would be a lie. */
+    if (sc_ready(st))
+        auth = (uint8_t)(auth | FLIP_BLE_AUTH_SC);
     return auth;
 }
 
 static bool crypto_ready(const flip_ble_stack_t *st)
 {
     return st->cfg.crypto.random != NULL
-        && st->cfg.crypto.confirm != NULL
-        && st->cfg.crypto.stk != NULL;
+        && ((st->cfg.crypto.confirm != NULL
+             && st->cfg.crypto.stk != NULL)
+            || sc_ready(st));
 }
 
 static int smp_send(flip_ble_stack_t *st, const uint8_t *pdu,
@@ -1105,9 +1129,10 @@ static uint8_t smp_check_features(flip_ble_stack_t *st,
         return FLIP_BLE_SMP_FAIL_INVALID_PARAMETERS;
     st->peer_auth_req = auth;
     st->peer_sc = (auth & FLIP_BLE_AUTH_SC) != 0u;
+    st->sc_active = st->peer_sc && sc_ready(st);
     if (st->cfg.require_sc && !st->peer_sc)
         return FLIP_BLE_SMP_FAIL_AUTH_REQUIREMENTS;
-    if (st->cfg.require_sc && st->peer_sc)
+    if (st->cfg.require_sc && !st->sc_active)
         return FLIP_BLE_SMP_FAIL_PAIRING_NOT_SUPPORTED;
     if (oob != 0u)
         return FLIP_BLE_SMP_FAIL_OOB_NOT_AVAILABLE;
@@ -1128,7 +1153,7 @@ static void smp_build_features(const flip_ble_stack_t *st,
     pdu[0] = opcode;
     pdu[1] = st->cfg.io_cap;
     pdu[2] = 0; /* no OOB data available */
-    pdu[3] = our_auth_req(st); /* SC bit clear: legacy only */
+    pdu[3] = our_auth_req(st);
     pdu[4] = st->cfg.max_enc_key_size;
     pdu[5] = st->cfg.initiator_key_dist;
     pdu[6] = st->cfg.responder_key_dist;
@@ -1190,6 +1215,152 @@ static void smp_pairing_complete(flip_ble_stack_t *st,
     emit_event(st, &ev);
 }
 
+/* ---- LE Secure Connections (Just Works) ----
+ * Phase order: public keys, f4 confirms committing each
+ * random, random reveal + confirm verification, f5 MacKey/
+ * LTK derivation, f6 DHKey checks. The private scalar is
+ * drawn from the caller's RNG (two 16-octet draws) and
+ * zeroed as soon as the DHKey exists. */
+static bool sc_draw_priv(flip_ble_stack_t *st)
+{
+    for (int attempt = 0; attempt < 8; attempt++) {
+        if (!st->cfg.crypto.random(st->cfg.crypto.ctx,
+                                   st->sc_priv)
+            || !st->cfg.crypto.random(st->cfg.crypto.ctx,
+                                      st->sc_priv + 16))
+            return false;
+        if (st->cfg.crypto.sc_keypair(st->cfg.crypto.ctx,
+                                      st->sc_priv, st->sc_pub))
+            return true;
+        /* Scalar outside [1, n-1]: draw fresh entropy, never
+         * clamp the value into range. */
+    }
+    return false;
+}
+
+static bool sc_send_public_key(flip_ble_stack_t *st)
+{
+    if (!sc_draw_priv(st))
+        return false;
+    uint8_t pdu[65];
+    pdu[0] = SMP_PAIRING_PUBLIC_KEY;
+    memcpy(pdu + 1, st->sc_pub, 64);
+    st->smp_state = FLIP_BLE_SMP_WAIT_PUBLIC_KEY;
+    return smp_send(st, pdu, sizeof(pdu)) == FLIP_BLE_OK;
+}
+
+static void sc_addr7(const flip_ble_stack_t *st, bool initiator,
+                     uint8_t out[7])
+{
+    const flip_ble_addr_t *a;
+    if (initiator)
+        a = st->cfg.central ? &st->local_addr : &st->peer_addr;
+    else
+        a = st->cfg.central ? &st->peer_addr : &st->local_addr;
+    out[0] = a->random ? 1u : 0u;
+    memcpy(out + 1, a->bytes, 6);
+}
+
+/* After both public keys: draw our random and commit it with
+ * an f4 confirm over (our X, peer X, random, 0). */
+static bool sc_send_confirm(flip_ble_stack_t *st)
+{
+    if (!st->cfg.crypto.random(st->cfg.crypto.ctx,
+                               st->local_rand))
+        return false;
+    uint8_t pdu[17];
+    pdu[0] = SMP_PAIRING_CONFIRM;
+    if (!st->cfg.crypto.sc_f4(st->cfg.crypto.ctx, st->sc_pub,
+                              st->sc_peer_pub, st->local_rand,
+                              0u, pdu + 1))
+        return false;
+    st->smp_state = FLIP_BLE_SMP_WAIT_CONFIRM;
+    return smp_send(st, pdu, sizeof(pdu)) == FLIP_BLE_OK;
+}
+
+/* Both randoms known and the peer confirm verified: derive
+ * MacKey/LTK (f5) and send our DHKey check (f6). */
+static bool sc_send_dhkey_check(flip_ble_stack_t *st)
+{
+    const uint8_t *na = st->cfg.central ? st->local_rand
+                                        : st->sc_peer_random;
+    const uint8_t *nb = st->cfg.central ? st->sc_peer_random
+                                        : st->local_rand;
+    uint8_t a1[7], a2[7];
+    sc_addr7(st, true, a1);
+    sc_addr7(st, false, a2);
+    if (!st->cfg.crypto.sc_f5(st->cfg.crypto.ctx, st->sc_dhkey,
+                              na, nb, a1, a2, st->sc_mackey,
+                              st->sc_ltk))
+        return false;
+    /* Our check: initiator form for the central, responder
+     * form (randoms and addresses swapped) for peripheral. */
+    const uint8_t *feat = st->cfg.central ? st->preq : st->pres;
+    uint8_t iocap[3] = { feat[3], feat[2], feat[1] };
+    static const uint8_t r_zero[16] = { 0 }; /* Just Works */
+    uint8_t pdu[17];
+    pdu[0] = SMP_PAIRING_DHKEY_CHECK;
+    bool ok = st->cfg.central
+        ? st->cfg.crypto.sc_f6(st->cfg.crypto.ctx, st->sc_mackey,
+                               na, nb, r_zero, iocap, a1, a2,
+                               pdu + 1)
+        : st->cfg.crypto.sc_f6(st->cfg.crypto.ctx, st->sc_mackey,
+                               nb, na, r_zero, iocap, a2, a1,
+                               pdu + 1);
+    if (!ok)
+        return false;
+    st->sc_check_sent = true;
+    st->smp_state = FLIP_BLE_SMP_WAIT_DHKEY_CHECK;
+    return smp_send(st, pdu, sizeof(pdu)) == FLIP_BLE_OK;
+}
+
+static bool sc_verify_dhkey_check(flip_ble_stack_t *st,
+                                  const uint8_t check[16])
+{
+    const uint8_t *na = st->cfg.central ? st->local_rand
+                                        : st->sc_peer_random;
+    const uint8_t *nb = st->cfg.central ? st->sc_peer_random
+                                        : st->local_rand;
+    uint8_t a1[7], a2[7], expected[16];
+    sc_addr7(st, true, a1);
+    sc_addr7(st, false, a2);
+    const uint8_t *feat = st->cfg.central ? st->pres : st->preq;
+    uint8_t iocap[3] = { feat[3], feat[2], feat[1] };
+    static const uint8_t r_zero[16] = { 0 };
+    bool ok = st->cfg.central
+        ? st->cfg.crypto.sc_f6(st->cfg.crypto.ctx, st->sc_mackey,
+                               nb, na, r_zero, iocap, a2, a1,
+                               expected)
+        : st->cfg.crypto.sc_f6(st->cfg.crypto.ctx, st->sc_mackey,
+                               na, nb, r_zero, iocap, a1, a2,
+                               expected);
+    if (!ok)
+        return false;
+    uint8_t diff = 0;
+    for (int i = 0; i < 16; i++)
+        diff = (uint8_t)(diff
+                         | (uint8_t)(expected[i] ^ check[i]));
+    return diff == 0u;
+}
+
+static void sc_pairing_complete(flip_ble_stack_t *st)
+{
+    flip_ble_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = FLIP_BLE_EV_PAIRING_COMPLETE;
+    ev.enc_key_size = st->negotiated_key_size;
+    ev.bonding = st->negotiated_bonding;
+    ev.authenticated = false; /* Just Works: no MITM */
+    ev.secure_connections = true;
+    memcpy(ev.stk, st->sc_ltk, 16); /* LTK encrypts the link */
+    ev.stk_valid = true;
+    st->smp_state = FLIP_BLE_SMP_WAIT_ENCRYPTION;
+    st->keys_sent = false;
+    memset(st->sc_dhkey, 0, sizeof(st->sc_dhkey));
+    memset(st->sc_mackey, 0, sizeof(st->sc_mackey));
+    emit_event(st, &ev);
+}
+
 int flip_ble_stack_start_pairing(flip_ble_stack_t *st)
 {
     if (st == NULL)
@@ -1203,7 +1374,8 @@ int flip_ble_stack_start_pairing(flip_ble_stack_t *st)
         return FLIP_BLE_ERR_STATE;
     if (!st->have_local_addr || !st->have_peer_addr)
         return FLIP_BLE_ERR_STATE; /* c1 needs both addresses */
-    if (!crypto_ready(st) || st->cfg.require_sc)
+    if (!crypto_ready(st)
+        || (st->cfg.require_sc && !sc_ready(st)))
         return FLIP_BLE_ERR_UNSUPPORTED;
     smp_build_features(st, SMP_PAIRING_REQUEST, st->preq);
     memset(st->pres, 0, sizeof(st->pres));
@@ -1247,6 +1419,8 @@ static bool smp_peer_keys_complete(const flip_ble_stack_t *st)
     if (!st->negotiated_bonding)
         return true;
     uint8_t dist = smp_peer_key_dist(st);
+    if (st->sc_active)
+        dist = (uint8_t)(dist & ~FLIP_BLE_KEYDIST_ENC);
     if ((dist & FLIP_BLE_KEYDIST_ENC) != 0u
         && !(st->have_peer_ltk && st->have_peer_central_id))
         return false;
@@ -1295,6 +1469,8 @@ int flip_ble_stack_encryption_enabled(flip_ble_stack_t *st,
     /* Distribute our keys for the negotiated bits. Missing
      * material is a hard, honest failure: no invented keys. */
     uint8_t dist = st->negotiated_bonding ? smp_our_key_dist(st) : 0u;
+    if (st->sc_active)
+        dist = (uint8_t)(dist & ~FLIP_BLE_KEYDIST_ENC);
     uint8_t pdu[17];
     if ((dist & FLIP_BLE_KEYDIST_ENC) != 0u) {
         if (st->cfg.keys.ltk == NULL || st->cfg.keys.rand == NULL) {
@@ -1453,6 +1629,8 @@ static void smp_rx(flip_ble_stack_t *st, const uint8_t *sdu,
         st->keys_sent = false;
         st->smp_state = FLIP_BLE_SMP_WAIT_CONFIRM;
         (void)smp_send(st, st->pres, 7);
+        if (st->sc_active && !sc_send_public_key(st))
+            smp_fail(st, FLIP_BLE_SMP_FAIL_UNSPECIFIED);
         break;
     }
 
@@ -1469,8 +1647,33 @@ static void smp_rx(flip_ble_stack_t *st, const uint8_t *sdu,
             smp_fail(st, reason);
             break;
         }
-        st->smp_state = FLIP_BLE_SMP_WAIT_CONFIRM;
-        if (!smp_send_confirm(st))
+        if (st->sc_active) {
+            if (!sc_send_public_key(st))
+                smp_fail(st, FLIP_BLE_SMP_FAIL_UNSPECIFIED);
+        } else {
+            st->smp_state = FLIP_BLE_SMP_WAIT_CONFIRM;
+            if (!smp_send_confirm(st))
+                smp_fail(st, FLIP_BLE_SMP_FAIL_UNSPECIFIED);
+        }
+        break;
+    }
+
+    case SMP_PAIRING_PUBLIC_KEY: {
+        if (!st->sc_active
+            || st->smp_state != FLIP_BLE_SMP_WAIT_PUBLIC_KEY
+            || len != 65u) {
+            smp_fail(st, st->sc_active
+                         ? FLIP_BLE_SMP_FAIL_INVALID_PARAMETERS
+                         : FLIP_BLE_SMP_FAIL_PAIRING_NOT_SUPPORTED);
+            break;
+        }
+        memcpy(st->sc_peer_pub, sdu + 1, 64);
+        bool ok = st->cfg.crypto.sc_ecdh(st->cfg.crypto.ctx,
+                                         st->sc_priv,
+                                         st->sc_peer_pub,
+                                         st->sc_dhkey);
+        memset(st->sc_priv, 0, sizeof(st->sc_priv));
+        if (!ok || !sc_send_confirm(st))
             smp_fail(st, FLIP_BLE_SMP_FAIL_UNSPECIFIED);
         break;
     }
@@ -1482,7 +1685,11 @@ static void smp_rx(flip_ble_stack_t *st, const uint8_t *sdu,
             break;
         }
         memcpy(st->peer_confirm, sdu + 1, 16);
-        if (st->cfg.central) {
+        if (st->sc_active && !st->cfg.central) {
+            /* Our f4 confirm went out with the public-key
+             * phase; wait for the central random reveal. */
+            st->smp_state = FLIP_BLE_SMP_WAIT_RANDOM;
+        } else if (st->cfg.central) {
             /* Central reveals its random next. */
             uint8_t pdu[17];
             pdu[0] = SMP_PAIRING_RANDOM;
@@ -1507,7 +1714,12 @@ static void smp_rx(flip_ble_stack_t *st, const uint8_t *sdu,
             break;
         }
         uint8_t expected[16];
-        if (!smp_compute_confirm(st, sdu + 1, expected)) {
+        bool computed = st->sc_active
+            ? st->cfg.crypto.sc_f4(st->cfg.crypto.ctx,
+                                   st->sc_peer_pub, st->sc_pub,
+                                   sdu + 1, 0u, expected)
+            : smp_compute_confirm(st, sdu + 1, expected);
+        if (!computed) {
             smp_fail(st, FLIP_BLE_SMP_FAIL_UNSPECIFIED);
             break;
         }
@@ -1526,7 +1738,14 @@ static void smp_rx(flip_ble_stack_t *st, const uint8_t *sdu,
             memcpy(pdu + 1, st->local_rand, 16);
             (void)smp_send(st, pdu, sizeof(pdu));
         }
-        smp_pairing_complete(st, sdu + 1);
+        if (st->sc_active) {
+            memcpy(st->sc_peer_random, sdu + 1, 16);
+            st->sc_have_peer_random = true;
+            if (!sc_send_dhkey_check(st))
+                smp_fail(st, FLIP_BLE_SMP_FAIL_UNSPECIFIED);
+        } else {
+            smp_pairing_complete(st, sdu + 1);
+        }
         break;
     }
 
@@ -1562,12 +1781,22 @@ static void smp_rx(flip_ble_stack_t *st, const uint8_t *sdu,
         }
         break;
 
-    case SMP_PAIRING_PUBLIC_KEY:
-    case SMP_PAIRING_DHKEY_CHECK:
-        /* LE Secure Connections is not implemented; say so on
-         * the wire instead of pretending to do ECDH. */
-        smp_fail(st, FLIP_BLE_SMP_FAIL_PAIRING_NOT_SUPPORTED);
+    case SMP_PAIRING_DHKEY_CHECK: {
+        if (!st->sc_active
+            || st->smp_state != FLIP_BLE_SMP_WAIT_DHKEY_CHECK
+            || len != 17u) {
+            smp_fail(st, st->sc_active
+                         ? FLIP_BLE_SMP_FAIL_INVALID_PARAMETERS
+                         : FLIP_BLE_SMP_FAIL_PAIRING_NOT_SUPPORTED);
+            break;
+        }
+        if (!sc_verify_dhkey_check(st, sdu + 1)) {
+            smp_fail(st, FLIP_BLE_SMP_FAIL_DHKEY_CHECK);
+            break;
+        }
+        sc_pairing_complete(st);
         break;
+    }
 
     case SMP_KEYPRESS: {
         if (len != 2u) {

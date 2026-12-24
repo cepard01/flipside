@@ -44,6 +44,9 @@ void flip_app_midi_note(bool on, uint8_t note, uint8_t velocity)
     stub_note_count++;
 }
 void flip_app_midi_pitch_bend(int16_t bend) { (void)bend; }
+void flip_app_midi_realtime(uint8_t b, uint32_t ms)
+{ (void)b; (void)ms; }
+uint32_t flip_hal_ms(void) { return 0; }
 int flip_app_editor_handle(const flip_proto_msg_t *msg,
                            uint8_t *resp_cmd, uint8_t *out,
                            uint32_t out_cap)

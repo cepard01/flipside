@@ -54,23 +54,35 @@ enum {
     FLIP_AMP_SOLO = 18, FLIP_AMP_ACOUSTIC = 19,
     FLIP_AMP_MODEL_COUNT = 20
 };
-/* Modulation models (mockup MOD block). */
+/* Modulation models (mockup MOD block). IDs 0..3 are the
+ * original four and never renumber; 4..6 append (block I,
+ * stock-like count of 7, original implementations). */
 enum {
     FLIP_MOD_CHORUS = 0, FLIP_MOD_PHASER = 1,
     FLIP_MOD_TREMOLO = 2, FLIP_MOD_FLANGER = 3,
-    FLIP_MOD_MODEL_COUNT = 4
+    FLIP_MOD_VIBRATO = 4, FLIP_MOD_ROTARY = 5,
+    FLIP_MOD_AUTO_WAH = 6,
+    FLIP_MOD_MODEL_COUNT = 7
 };
 /* Delay models: DIGITAL ping-pong taps, ANALOG dark feedback,
- * TAPE saturated feedback, PING-PONG full L/R alternation. */
+ * TAPE saturated feedback, PING-PONG full L/R alternation,
+ * DUCKING (repeats duck under the dry signal), DOTTED (3/4 +
+ * full rhythmic taps), DUAL (1/2 + full taps both sides),
+ * REVERSE (previous segment played backwards), MODULATED
+ * (chorused repeats). IDs 0..3 never renumber; 4..8 append
+ * (stock-like count of 9). */
 enum {
     FLIP_DELAY_DIGITAL = 0, FLIP_DELAY_ANALOG = 1,
     FLIP_DELAY_TAPE = 2, FLIP_DELAY_PINGPONG = 3,
-    FLIP_DELAY_MODEL_COUNT = 4
+    FLIP_DELAY_DUCKING = 4, FLIP_DELAY_DOTTED = 5,
+    FLIP_DELAY_DUAL = 6, FLIP_DELAY_REVERSE = 7,
+    FLIP_DELAY_MODULATED = 8,
+    FLIP_DELAY_MODEL_COUNT = 9
 };
 /* Cab models: 20 original FIR voicings + user short IR
- * (<=128 taps, loaded via flip_fx_load_ir / editor protocol;
- * RAM only until a flash IR region exists -- selecting IR with
- * none loaded falls back to 2X12, never silence). Default 2X12
+ * (<=128 taps, loaded via flip_fx_load_ir / editor protocol and
+ * persisted by the app in spare bank slot 124 -- selecting IR
+ * with none loaded falls back to 2X12, never silence). Default 2X12
  * = original voicing. IDs 0..3 are the original four (IR stays
  * at 3 so stored presets keep their meaning); the other 17
  * built-in voicings append at 4..20, so FLIP_CAB_MODEL_COUNT
@@ -90,11 +102,17 @@ enum {
     FLIP_CAB_BUILTIN_COUNT = 20
 };
 #define FLIP_IR_MAX_TAPS 128
-/* Reverb models: HALL long, ROOM short, PLATE bright, SPRING boingy. */
+/* Reverb models: HALL long, ROOM short, PLATE bright, SPRING
+ * boingy, SWELL (slow-attack wet), SHIMMER (octave sheen from
+ * a rectified, low-passed tail -- not a true pitch shift),
+ * CLOUD (very long, dark, extra-diffused). IDs 0..3 never
+ * renumber; 4..6 append (stock-like count of 7). */
 enum {
     FLIP_REVERB_HALL = 0, FLIP_REVERB_ROOM = 1,
     FLIP_REVERB_PLATE = 2, FLIP_REVERB_SPRING = 3,
-    FLIP_REVERB_MODEL_COUNT = 4
+    FLIP_REVERB_SWELL = 4, FLIP_REVERB_SHIMMER = 5,
+    FLIP_REVERB_CLOUD = 6,
+    FLIP_REVERB_MODEL_COUNT = 7
 };
 
 /* Effect enable bits (flip_fx_params_t.enabled) */
@@ -179,6 +197,11 @@ struct flip_fx_chain {
         int32_t gate_env, gate_gain;
         int32_t comp_env, comp_gain;
         int32_t drive_lp;              /* post-drive one-pole state */
+        /* 2x-oversampled saturation state (block I): previous
+         * gained inputs for midpoint interpolation and previous
+         * shaped midpoint/sample for [1 2 1]/4 decimation. */
+        int32_t drive_os_x1, drive_os_x2;
+        int32_t drive_os_sm, drive_os_sx;
         flip_biquad_t tone[3];         /* bass shelf, mid peak, treble shelf */
         flip_biquad_t eq[3];           /* low shelf, mid peak, high shelf */
         flip_biquad_t cab_hp;          /* cab high-pass */
@@ -188,8 +211,8 @@ struct flip_fx_chain {
         uint32_t cab_pos;
     } ch[2];
 
-    int32_t cab_taps[48];              /* cab FIR coefficients (Q21) */
-    int16_t ir_taps[FLIP_IR_MAX_TAPS]; /* user IR, Q15, RAM only */
+    int32_t cab_taps[64];              /* cab FIR coefficients (Q21) */
+    int16_t ir_taps[FLIP_IR_MAX_TAPS]; /* user IR, Q15 (slot 124) */
     uint16_t ir_len;                   /* 0 = none loaded */
     bool cab_body_active; /* body peak non-flat (legacy cabs: off,
                            * bit-identical, zero realtime cost) */
@@ -228,6 +251,30 @@ struct flip_fx_chain {
     int32_t coef_mod_depth, coef_mod_mix;
     int32_t mod_ap_x[2][4], mod_ap_y[2][4];
     int32_t delay_lp;        /* analog/tape feedback filter state */
+    int32_t delay_env;       /* DUCKING dry-envelope follower */
+    uint32_t delay_rev_pos;  /* REVERSE segment position counter */
+    uint32_t delay_mod_phase; /* MODULATED repeat LFO phase */
+    int32_t rev_swell_gain;  /* SWELL wet attack gain (Q21) */
+    int32_t rev_shimmer_lp;  /* SHIMMER/CLOUD wet low-pass */
+    int32_t rev_shimmer_dc;  /* SHIMMER rectified-tail DC tracker */
+    /* Preset-switch spillover + gapless crossfade (block L):
+     * when the new preset disables delay/reverb, the old tails
+     * keep running on silence input at the old mix/feedback for
+     * FLIP_FX_SPILL_SAMPLES with a final fade, instead of being
+     * cut at the switch. fade_* blends the first samples after
+     * a switch from the last pre-switch output sample, so a
+     * master/drive/model jump cannot click. smooth_* are the
+     * per-sample one-pole versions of master/delay-mix/reverb-
+     * mix (targets stay in coef_*), so live edits and preset
+     * loads ramp over ~3 ms instead of stepping. */
+    int32_t smooth_master, smooth_dly_mix, smooth_rev_mix;
+    int32_t spill_dly_mix, spill_dly_fb;
+    uint32_t spill_dly_len, spill_dly_left;
+    int32_t spill_rev_mix, spill_rev_fb, spill_rev_damp;
+    uint32_t spill_rev_left;
+    int32_t fade_from[2];
+    uint32_t fade_pos;                 /* >= FLIP_FX_FADE_SAMPLES: idle */
+    int32_t last_out[2];               /* Q21, pre-dither */
     uint32_t rng;                      /* dither LCG state */
     int32_t peak_in;                   /* Q21 peak meters, decayed by app */
     int32_t peak_out;
@@ -239,6 +286,18 @@ void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params);
 /* Apply new parameters (recomputes filter coefficients, keeps delay/reverb
  * tails running so live edits do not click or cut ambience). */
 void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params);
+
+/* Preset/scene switch: set_params plus spillover (old delay/
+ * reverb tails survive a switch to a preset that disables them,
+ * decaying on silence input) and a short output crossfade from
+ * the last pre-switch sample (gapless switching). A single
+ * delay line means a delay-time change still retimes repeats;
+ * the crossfade covers the discontinuity. */
+#define FLIP_FX_SPILL_SAMPLES (3u * 44118u)
+#define FLIP_FX_FADE_SAMPLES 512u
+void flip_fx_preset_switch(flip_fx_chain_t *fx,
+                           const flip_fx_params_t *params);
+bool flip_fx_spillover_active(const flip_fx_chain_t *fx);
 
 /* Global EQ: set (clamps gains, redesigns biquads preserving
  * state) / read. flip_fx_set_params never touches it, so preset
@@ -253,8 +312,12 @@ void flip_fx_reset_tails(flip_fx_chain_t *fx);
 /* Load a user cab IR (int16 Q15 taps, 1..FLIP_IR_MAX_TAPS).
  * Validates (non-NULL, non-silent), gain-stages so sum|taps| <= 2.0,
  * clears cab history. Returns 0 ok, -1 rejected (old IR kept).
- * RAM only: not persisted in presets (schema stores cab_model). */
+ * The app persists the authored taps in spare bank slot 124
+ * (not in presets; the schema stores only cab_model). */
 int flip_fx_load_ir(flip_fx_chain_t *fx, const int16_t *taps, uint32_t len);
+/* Drop the user IR (cab model FLIP_CAB_IR falls back to a
+ * built-in voicing); clears cab history like a load. */
+void flip_fx_clear_ir(flip_fx_chain_t *fx);
 uint16_t flip_fx_ir_len(const flip_fx_chain_t *fx);
 
 /* Tap tempo: call on each tap with a monotonic millisecond clock.

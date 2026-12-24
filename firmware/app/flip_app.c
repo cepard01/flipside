@@ -7,11 +7,15 @@
 
 #include "flip_app.h"
 #include "flip_ble_midi.h"
+#include "flip_ble_app.h"
 #include "flip_usb.h"
 #include "flip_battery.h"
+#include "flip_power.h"
+#include "flip_usb_host.h"
 #include "flip_param.h"
 #include "flip_tools.h"
 #include "flip_keys.h"
+#include "flip_telemetry.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -39,8 +43,29 @@ static uint32_t metro_last_tap_ms = 0;
 static uint16_t expr_assign_pid = FLIP_PID_MASTER;
 static uint16_t expr_permille = 0;
 static bool expr_seen = false;
+static int expr_raw = -1;        /* last raw expression CC value */
+static uint8_t expr_cal_stage = 0; /* 0 idle, 1 heel, 2 toe */
+static uint8_t expr_cal_heel = 0;
+/* Footswitch hold tracking (block L): per-switch press time,
+ * only for switches with a hold action assigned. */
+static struct { bool down, hold_fired; uint32_t since_ms; }
+    fs_down[FLIP_FOOTSWITCH_COUNT];
+/* MIDI clock sync: 24 PPQN, BPM measured over a full beat. */
+static struct {
+    bool locked, running;
+    uint8_t count;          /* clocks since beat start */
+    uint32_t beat_start_ms, last_ms;
+    uint16_t bpm;
+} midi_clock;
 static int16_t ir_stage[FLIP_IR_MAX_TAPS];
 static uint16_t ir_stage_len = 0; /* highest staged tap + 1 */
+/* Scene snapshots of the resident preset (schema scenes A-D).
+ * ui_stub.scene is the ACTIVE scene; current_preset.fx is its live
+ * copy, written back on scene switch and on save. Side B is kept
+ * resident only so a save never destroys it (morph parked). */
+static flip_fx_params_t scene_params[FLIP_SCENE_COUNT];
+static uint8_t scene_enabled[FLIP_SCENE_COUNT];
+static flip_fx_params_t preset_fx_b;
 static void chain_sync_from_param(void); /* stage A lists */
 static int32_t clamp_delta(int32_t d);
 /* Volume-pot runtime trim + VOL overlay. pot_gain is the accepted
@@ -56,6 +81,8 @@ static uint32_t pot_gain = 1000;
  * 4 Hz from flip_hal_read_adc(3), the ch9 slot). */
 static bool battery_seen = false;
 static uint32_t battery_last_ms = 0;
+static bool power_seen = false;
+static uint32_t power_last_ms = 0;
 static uint32_t last_render_ms = 0;
 static uint32_t pot_last = 1000;
 static bool overlay_visible = false;
@@ -67,14 +94,12 @@ static uint32_t hint_deadline_ms = 0; /* dynamic hint bar (mockup L1) */
 static flip_bank_t bank;
 static bool bank_open = false;
 /* Reserved bank slots for global (non-preset) records. The app
- * exposes presets 0..79 of the 128-slot journal; 80..124 stay
- * spare, 125 = footswitch assignment, 126 = global EQ, 127 =
- * setlist. GC copies them like any live record. Never expose
- * these as preset slots. Geometry: one half holds 160 records
- * (31 data sectors x 4096 / 792), so the 83 live records
- * (80 presets + 3 globals) keep 77 appends of journal headroom
- * between GCs in the same [0x65000,0xA5000) region; no bank
- * format change, so a 40-preset bank migrates by opening it. */
+ * exposes presets 0..79 of the 128-slot journal; 80..122 stay
+ * spare, 123 = user cab IR, 124 = BLE bonds
+ * (flip_ble_bond.h, not in backup), 125 = footswitch,
+ * 126 = global EQ, 127 = setlist. 85 live records keep
+ * 75 journal appends between GCs. */
+#define FLIP_BANK_SLOT_IR 123u
 #define FLIP_BANK_SLOT_FOOTSWITCH 125u
 #define FLIP_BANK_SLOT_GLOBAL_EQ 126u
 #define FLIP_BANK_SLOT_SETLIST 127u
@@ -85,11 +110,12 @@ static bool master_mute = false; /* runtime footswitch MUTE */
 static bool bypass_on = false;   /* runtime footswitch BYPASS */
 /* Editor backup/restore session (protocol in flip_app.h):
  * records 0..79 presets, 80 global EQ, 81 setlist, 82
- * footswitch; one 768 B record staged at a time. */
+ * footswitch, 83 user IR; one 768 B record staged at a time. */
 #define FLIP_BACKUP_KIND_GLOBAL_EQ FLIP_USER_PRESET_COUNT
 #define FLIP_BACKUP_KIND_SETLIST (FLIP_USER_PRESET_COUNT + 1)
 #define FLIP_BACKUP_KIND_FOOTSWITCH (FLIP_USER_PRESET_COUNT + 2)
-#define FLIP_BACKUP_RECORDS (FLIP_USER_PRESET_COUNT + 3)
+#define FLIP_BACKUP_KIND_IR (FLIP_USER_PRESET_COUNT + 3)
+#define FLIP_BACKUP_RECORDS (FLIP_USER_PRESET_COUNT + 4)
 #define FLIP_BACKUP_MASK_BYTES ((FLIP_BACKUP_RECORDS + 7) / 8)
 #define FLIP_BACKUP_CHUNK 128
 #define FLIP_BACKUP_CHUNKS 6 /* 768 / 128 */
@@ -105,6 +131,15 @@ static struct {
     uint8_t stage_mask; /* chunk bits received */
 } restore_session;
 static uint8_t restore_stage[FLIP_PRESET_SERIAL_SIZE];
+/* Editor SET_PRESET session: stages one serialized preset in
+ * restore_stage (mutually exclusive with a restore session, so
+ * the 768 B staging buffer is shared, never clobbered). */
+static struct {
+    bool active;
+    uint8_t slot;
+    uint8_t mask; /* 128 B chunk bits received */
+    uint32_t crc; /* declared CRC32 of the 768 B record */
+} set_preset_session;
 static bool geq_save_pending = false;
 static uint32_t geq_save_deadline_ms = 0;
 static flip_setlist_t setlist;
@@ -192,19 +227,19 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "ACOUSTIC AIR",   FLIP_AMP_ACOUSTIC, FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 15, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  2 },
     { "PORCH LIGHT",    FLIP_AMP_TWEED,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    35, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_SPRING, 1 },
     { "CLEAN STACK",    FLIP_AMP_CLEAN,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_BOOST, 35, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   0 },
-    { "MIDNIGHT CLEAN", FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 22, FLIP_MOD_PHASER,  FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
+    { "MIDNIGHT CLEAN", FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 22, FLIP_MOD_VIBRATO,  FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
     /* P13..P20 edge / blues */
     { "EDGE OF TOWN",   FLIP_AMP_EDGE,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    45, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
     { "BLUES PORCH",    FLIP_AMP_BLUES,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    50, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_SPRING, 1 },
     { "SWAMP GRIT",     FLIP_AMP_GRIT,     FLIP_CAB_SMALL_1X8,     FLIP_DRIVE_OD,    55, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
     { "TWEED SMOKE",    FLIP_AMP_TWEED,    FLIP_CAB_VINTAGE_4X12,  FLIP_DRIVE_OD,    48, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   1 },
-    { "CRUNCH TIME",    FLIP_AMP_CRUNCH,   FLIP_CAB_MID_2X12,      FLIP_DRIVE_OD,    55, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "CRUNCH TIME",    FLIP_AMP_CRUNCH,   FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_OD,    55, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
     { "BRIT BITE",      FLIP_AMP_BRIT,     FLIP_CAB_2X12,          FLIP_DRIVE_OD,    60, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
     { "STACK ATTACK",   FLIP_AMP_STACK,    FLIP_CAB_4X12,          FLIP_DRIVE_OD,    62, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   1 },
     { "GARAGE DOOR",    FLIP_AMP_GRIT,     FLIP_CAB_1X12,          FLIP_DRIVE_DIST,  50, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
     /* P21..P30 rock / lead */
-    { "ARENA ROCK",     FLIP_AMP_STACK,    FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_OD,    68, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   2 },
-    { "LEAD SINGER",    FLIP_AMP_LEAD,     FLIP_CAB_MID_2X12,      FLIP_DRIVE_OD,    75, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
+    { "ARENA ROCK",     FLIP_AMP_STACK,    FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_OD,    68, FLIP_MOD_CHORUS,  FLIP_DELAY_DUAL,  FLIP_REVERB_HALL,   2 },
+    { "LEAD SINGER",    FLIP_AMP_LEAD,     FLIP_CAB_MID_2X12,      FLIP_DRIVE_OD,    75, -1,               FLIP_DELAY_DUCKING, FLIP_REVERB_PLATE,  2 },
     { "SOLO FLIGHT",    FLIP_AMP_SOLO,     FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_OD,    78, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
     { "BRIT LEAD",      FLIP_AMP_BRIT,     FLIP_CAB_VINTAGE_4X12,  FLIP_DRIVE_OD,    72, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
     { "CRUNCH LEAD",    FLIP_AMP_CRUNCH,   FLIP_CAB_4X12,          FLIP_DRIVE_DIST,  60, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   1 },
@@ -222,35 +257,35 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "CORE BREAKER",   FLIP_AMP_TIGHT,    FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  82, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  1 },
     { "SCOOPED",        FLIP_AMP_THRASH,   FLIP_CAB_SCOOP_4X12,    FLIP_DRIVE_DIST,  72, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
     { "SUB DROP",       FLIP_AMP_DOOM,     FLIP_CAB_SUB_2X12,      FLIP_DRIVE_DIST,  68, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
-    { "RIFF MACHINE",   FLIP_AMP_RECTO,    FLIP_CAB_4X12,          FLIP_DRIVE_DIST,  74, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "RIFF MACHINE",   FLIP_AMP_RECTO,    FLIP_CAB_MID_2X12,      FLIP_DRIVE_DIST,  74, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  1 },
     { "WALL OF FUZZ",   FLIP_AMP_SLUDGE,   FLIP_CAB_4X10,          FLIP_DRIVE_FUZZ,  80, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_HALL,   1 },
     /* P41..P50 ambient / modulation */
-    { "CLOUD CHORUS",   FLIP_AMP_CHIME,    FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 25, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "CLOUD CHORUS",   FLIP_AMP_CHIME,    FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 25, FLIP_MOD_CHORUS,  FLIP_DELAY_TAPE,     FLIP_REVERB_CLOUD,  2 },
     { "PHASE MOON",     FLIP_AMP_WARM,     FLIP_CAB_2X12,          FLIP_DRIVE_BOOST, 30, FLIP_MOD_PHASER,  FLIP_DELAY_TAPE,     FLIP_REVERB_PLATE,  2 },
     { "TREMOLO BAY",    FLIP_AMP_SURF,     FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 28, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
     { "FLANGE RIVER",   FLIP_AMP_CLEAN,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 32, FLIP_MOD_FLANGER, FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
-    { "ECHO CANYON",    FLIP_AMP_EDGE,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    42, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
-    { "TAPE GHOST",     FLIP_AMP_BLUES,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    45, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
-    { "GLASS ECHO",     FLIP_AMP_CHIME,    FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 24, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
-    { "SLOW SWELL",     FLIP_AMP_WARM,     FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 20, FLIP_MOD_CHORUS,  FLIP_DELAY_ANALOG,   FLIP_REVERB_HALL,   2 },
-    { "SPRING TANK",    FLIP_AMP_SURF,     FLIP_CAB_2X12,          FLIP_DRIVE_BOOST, 34, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
-    { "DREAM POP",      FLIP_AMP_CHIME,    FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 26, FLIP_MOD_CHORUS,  FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    { "ECHO CANYON",    FLIP_AMP_EDGE,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    42, -1,               FLIP_DELAY_DOTTED, FLIP_REVERB_HALL,   2 },
+    { "TAPE GHOST",     FLIP_AMP_BLUES,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    45, -1,               FLIP_DELAY_REVERSE,     FLIP_REVERB_HALL,   2 },
+    { "GLASS ECHO",     FLIP_AMP_CHIME,    FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 30, FLIP_MOD_FLANGER, FLIP_DELAY_MODULATED,     FLIP_REVERB_SPRING, 2 },
+    { "SLOW SWELL",     FLIP_AMP_WARM,     FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 20, FLIP_MOD_CHORUS,  FLIP_DELAY_ANALOG,   FLIP_REVERB_SWELL,   2 },
+    { "SPRING TANK",    FLIP_AMP_SURF,     FLIP_CAB_2X12,          FLIP_DRIVE_BOOST, 34, FLIP_MOD_TREMOLO, FLIP_DELAY_PINGPONG, FLIP_REVERB_SPRING, 2 },
+    { "DREAM POP",      FLIP_AMP_CHIME,    FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 26, FLIP_MOD_CHORUS,  FLIP_DELAY_TAPE,     FLIP_REVERB_SHIMMER,   2 },
     /* P51..P60 bass / acoustic / jazz / funk */
     { "DEEP POCKET",    FLIP_AMP_ACOUSTIC, FLIP_CAB_SUB_2X12,      FLIP_DRIVE_BOOST, 40, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
     { "BASS CAB",       FLIP_AMP_WARM,     FLIP_CAB_1X15,          FLIP_DRIVE_BOOST, 45, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
     { "SUB BASS",       FLIP_AMP_JAZZ,     FLIP_CAB_2X15,          FLIP_DRIVE_BOOST, 42, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
-    { "FUNK CHOP",      FLIP_AMP_CLEAN,    FLIP_CAB_2X10,          FLIP_DRIVE_BOOST, 38, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "FUNK CHOP",      FLIP_AMP_CLEAN,    FLIP_CAB_2X10,          FLIP_DRIVE_BOOST, 38, FLIP_MOD_AUTO_WAH, FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
     { "JAZZ BOX",       FLIP_AMP_JAZZ,     FLIP_CAB_1X12,          FLIP_DRIVE_BOOST, 20, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
     { "ACOUSTIC WARM",  FLIP_AMP_ACOUSTIC, FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 18, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
     { "NYLON TOUCH",    FLIP_AMP_ACOUSTIC, FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 16, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
     { "PICKIN PORCH",   FLIP_AMP_TWEED,    FLIP_CAB_2X10,          FLIP_DRIVE_OD,    40, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
-    { "CHICKEN PICK",   FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 36, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "CHICKEN PICK",   FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 36, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
     { "LOW RIDER",      FLIP_AMP_BLUES,    FLIP_CAB_4X10,          FLIP_DRIVE_OD,    52, FLIP_MOD_TREMOLO, FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
     /* P61..P70 experimental / heavy */
     { "FUZZ BOX",       FLIP_AMP_GRIT,     FLIP_CAB_SMALL_1X8,     FLIP_DRIVE_FUZZ,  75, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
     { "BROKEN RADIO",   FLIP_AMP_GRIT,     FLIP_CAB_SMALL_1X8,     FLIP_DRIVE_DIST,  60, FLIP_MOD_FLANGER, FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
     { "LO FI LOOP",     FLIP_AMP_WARM,     FLIP_CAB_SMALL_1X8,     FLIP_DRIVE_BOOST, 45, FLIP_MOD_TREMOLO, FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   2 },
-    { "DOOM ROOM",      FLIP_AMP_DOOM,     FLIP_CAB_2X15,          FLIP_DRIVE_FUZZ,  72, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    { "DOOM ROOM",      FLIP_AMP_DOOM,     FLIP_CAB_DARK_2X12,     FLIP_DRIVE_FUZZ,  60, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
     { "SLUDGE HAMMER",  FLIP_AMP_SLUDGE,   FLIP_CAB_SUB_2X12,      FLIP_DRIVE_FUZZ,  78, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_HALL,   2 },
     { "THRASH LEAD",    FLIP_AMP_THRASH,   FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  84, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
     { "TIGHT SOLO",     FLIP_AMP_TIGHT,    FLIP_CAB_MID_2X12,      FLIP_DRIVE_OD,    80, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_PLATE,  2 },
@@ -261,13 +296,13 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "FIRST LIGHT",    FLIP_AMP_CLEAN,    FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 22, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   2 },
     { "LAST TRAIN",     FLIP_AMP_EDGE,     FLIP_CAB_2X12,          FLIP_DRIVE_OD,    52, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
     { "BLUE HOUR",      FLIP_AMP_BLUES,    FLIP_CAB_DARK_2X12,     FLIP_DRIVE_OD,    48, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
-    { "GOLDEN HOUR",    FLIP_AMP_CHIME,    FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 28, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "GOLDEN HOUR",    FLIP_AMP_CHIME,    FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 34, FLIP_MOD_ROTARY, FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
     { "MIDNIGHT RIFF",  FLIP_AMP_STACK,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_OD,    66, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
     { "HEAVY WEATHER",  FLIP_AMP_DOOM,     FLIP_CAB_1X15,          FLIP_DRIVE_FUZZ,  68, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
-    { "CLEAR SKY",      FLIP_AMP_ACOUSTIC, FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 20, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  2 },
-    { "ROUGH EDGE",     FLIP_AMP_GRIT,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    60, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
+    { "CLEAR SKY",      FLIP_AMP_ACOUSTIC, FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 24, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "ROUGH EDGE",     FLIP_AMP_GRIT,     FLIP_CAB_1X12,          FLIP_DRIVE_OD,    60, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
     { "FINAL SOLO",     FLIP_AMP_SOLO,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_OD,    83, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
-    { "FLIPSIDE",       FLIP_AMP_LEAD,     FLIP_CAB_4X12,          FLIP_DRIVE_OD,    77, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "FLIPSIDE",       FLIP_AMP_LEAD,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  70, FLIP_MOD_PHASER,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
 };
 
 static const char *factory_preset_name(uint8_t slot)
@@ -325,8 +360,65 @@ static void make_factory_preset(uint8_t slot)
             p.mod_depth = (uint8_t)(35 + (slot * 7) % 40);
             p.mod_mix = (uint8_t)(28 + (slot * 11) % 30);
         }
-        p.master = (uint8_t)(e->drive >= 75 ? 74 + slot % 7
-                                            : 78 + slot % 8);
+        /* Loudness compensation (block F audit): amp families
+         * differ ~5x in rendered RMS at equal master (clean
+         * CHIME/ACOUSTIC quiet, DOOM/SLUDGE hot and clipping),
+         * so factory master/input trim per amp family, plus
+         * drive-amount and wet-space terms. Measured with
+         * tests/flip_preset_ui_audit_test.c hot-chord render:
+         * no hard clipping, RMS spread < ~2.5x. User presets
+         * are untouched; this is factory voicing only. */
+        {
+            static const int8_t amp_master_trim[FLIP_AMP_MODEL_COUNT] = {
+                /* CLEAN CRUNCH LEAD BRIT TWEED RECTO */
+                11, -6, -8, -14, -4, -8,
+                /* CHIME WARM JAZZ SURF EDGE BLUES */
+                13, 2, 4, 6, -6, -8,
+                /* STACK GRIT SLUDGE THRASH TIGHT DOOM */
+                -10, -4, -12, 0, -4, -18,
+                /* SOLO ACOUSTIC */
+                -6, 13
+            };
+            static const int8_t amp_input_trim[FLIP_AMP_MODEL_COUNT] = {
+                8, 0, 0, 0, 0, 0,
+                14, 4, 6, 4, 0, 0,
+                0, 0, 0, 0, 0, 0,
+                0, 12
+            };
+            /* Bass cabs (SUB/2X15/1X15) render far hotter on
+             * low strings than guitar cabs at equal master. */
+            static const int8_t cab_master_trim[FLIP_CAB_MODEL_COUNT] = {
+                /* 2X12 1X12 4X12 IR 1X10 2X10 4X10 1X15 2X15 */
+                0, 0, -2, 0, 2, 0, -6, -12, -14,
+                /* OPEN1 OPEN2 CLOSED VINT MODERN BRIGHT DARK SCOOP */
+                0, 0, -2, 0, -2, 0, -2, -4,
+                /* MID SMALL SUB AIR */
+                -2, 4, -16, 0
+            };
+            int master = 80 + amp_master_trim[e->amp] +
+                         cab_master_trim[e->cab];
+            if (e->drive >= 75) master -= 4;
+            else if (e->drive >= 60) master -= 2;
+            else if (e->drive <= 25 &&
+                     e->drive_model == FLIP_DRIVE_BOOST) master += 2;
+            if (e->drive_model == FLIP_DRIVE_BOOST && e->drive >= 35)
+                master -= 4; /* hot clean boost peaks first */
+            if (e->space == 2) master -= 3;
+            else if (e->space == 0) master += 2;
+            if (master < 52) master = 52;
+            if (master > 98) master = 98;
+            /* Bass-cab presets: no input makeup (low strings
+             * peak first) and extra master headroom. */
+            if (e->cab == FLIP_CAB_SUB_2X12 ||
+                e->cab == FLIP_CAB_1X15 || e->cab == FLIP_CAB_2X15) {
+                master -= 6;
+                p.input_gain = 44;
+            } else {
+                p.input_gain = (uint8_t)(50 + amp_input_trim[e->amp]);
+            }
+            if (master < 52) master = 52;
+            p.master = (uint8_t)master;
+        }
         current_preset.fx = p;
         snprintf(current_preset.name, FLIP_PRESET_NAME_LEN, "%s", name);
         return;
@@ -342,6 +434,7 @@ static void make_factory_preset(uint8_t slot)
     p.gate = 15; p.comp = 45;
     p.bass = 55; p.mid = 45; p.treble = 60;
     p.delay_mix = 18; p.reverb_mix = 35; p.reverb_decay = 55;
+    p.master = 91; p.input_gain = 58; /* CLEAN trim, see table */
     name = "CLEAN";
 
         break;
@@ -352,6 +445,7 @@ static void make_factory_preset(uint8_t slot)
     p.gate = 25; p.comp = 20;
     p.bass = 58; p.mid = 62; p.treble = 55;
     p.delay_mix = 12; p.reverb_mix = 22; p.reverb_decay = 45;
+    p.master = 74; /* CRUNCH trim */
     name = "CRUNCH";
 
         break;
@@ -363,6 +457,7 @@ static void make_factory_preset(uint8_t slot)
     p.bass = 62; p.mid = 38; p.treble = 60;
     p.eq_low = 55; p.eq_mid = 45; p.eq_high = 55;
     p.delay_mix = 8; p.reverb_mix = 15; p.reverb_decay = 40;
+    p.master = 70; /* RECTO trim */
     name = "HIGH GAIN";
 
         break;
@@ -374,6 +469,7 @@ static void make_factory_preset(uint8_t slot)
     p.bass = 50; p.mid = 70; p.treble = 58;
     p.delay_ms = 460; p.delay_fb = 45; p.delay_mix = 32;
     p.reverb_mix = 40; p.reverb_decay = 65;
+    p.master = 68; /* LEAD trim: was hard-clipping */
     name = "LEAD";
         break;
     default:
@@ -390,6 +486,91 @@ const flip_preset_t *flip_app_current_preset(void)
     return &current_preset;
 }
 
+/* Scene snapshots (A-D): full parameter sets inside the preset
+ * record. Scene A is the preset base (schema fx): loading
+ * normalizes A to fx and enables it, so records saved before
+ * scenes were app state (all scenes disabled, fx duplicated)
+ * gain a real A and empty B-D. Applying a scene only swaps the
+ * parameter set (flip_fx_set_params keeps delay/reverb tails
+ * running); morph A<->B stays parked and side B is preserved
+ * verbatim across saves. The active scene is runtime state:
+ * every preset load starts on A. */
+static void scenes_from_preset_data(void)
+{
+    for (int i = 0; i < FLIP_SCENE_COUNT; i++) {
+        scene_params[i] = preset_data.scenes[i];
+        scene_enabled[i] = preset_data.scene_enabled[i] ? 1 : 0;
+    }
+    scene_params[0] = current_preset.fx;
+    scene_enabled[0] = 1;
+    preset_fx_b = preset_data.fx_b;
+    ui_stub.scene = 0;
+}
+static void scenes_factory(void)
+{
+    for (int i = 0; i < FLIP_SCENE_COUNT; i++) {
+        scene_params[i] = current_preset.fx;
+        scene_enabled[i] = i == 0 ? 1 : 0;
+    }
+    preset_fx_b = current_preset.fx;
+    ui_stub.scene = 0;
+}
+/* Write the live parameters back into the active snapshot. */
+static void scene_sync_active(void)
+{
+    scene_params[ui_stub.scene & 3u] = current_preset.fx;
+    scene_enabled[ui_stub.scene & 3u] = 1;
+}
+uint8_t flip_app_scene_active(void) { return ui_stub.scene & 3u; }
+bool flip_app_scene_enabled(uint8_t scene)
+{
+    return scene < FLIP_SCENE_COUNT && scene_enabled[scene] != 0;
+}
+const flip_fx_params_t *flip_app_scene_params(uint8_t scene)
+{
+    if (scene >= FLIP_SCENE_COUNT) return NULL;
+    /* The active snapshot's live copy is current_preset.fx. */
+    return scene == flip_app_scene_active() ? &current_preset.fx
+                                            : &scene_params[scene];
+}
+int flip_app_scene_select(uint8_t scene)
+{
+    if (scene >= FLIP_SCENE_COUNT) return -1;
+    if (scene == flip_app_scene_active()) return 0;
+    scene_sync_active();
+    if (!scene_enabled[scene]) {
+        /* First visit: clone the live sound so the new scene
+         * starts from here and diverges as it is edited. This
+         * is new preset state, so it marks the preset dirty;
+         * switching between enabled scenes changes no stored
+         * state and never dirties by itself. */
+        scene_params[scene] = current_preset.fx;
+        scene_enabled[scene] = 1;
+        preset_dirty = true;
+    }
+    ui_stub.scene = scene;
+    current_preset.fx = scene_params[scene];
+    flip_fx_preset_switch(&flip_fx, &current_preset.fx);
+    flip_master_volume = (uint32_t)current_preset.fx.master * 10u;
+    flip_log("flip_app: scene %c\n", 'A' + scene);
+    return 0;
+}
+int flip_app_scene_capture(uint8_t scene)
+{
+    if (scene >= FLIP_SCENE_COUNT) return -1;
+    if (scene == flip_app_scene_active()) {
+        scene_sync_active();
+        return 0;
+    }
+    if (!scene_enabled[scene] ||
+        memcmp(&scene_params[scene], &current_preset.fx,
+               sizeof(current_preset.fx)) != 0)
+        preset_dirty = true;
+    scene_params[scene] = current_preset.fx;
+    scene_enabled[scene] = 1;
+    return 0;
+}
+
 /* Load one slot from the bank; empty/corrupt/unavailable bank
  * falls back to the factory preset. Returns true if stored. */
 static bool load_slot(uint8_t slot)
@@ -403,9 +584,11 @@ static bool load_slot(uint8_t slot)
                FLIP_PRESET_NAME_LEN);
         current_preset.name[FLIP_PRESET_NAME_LEN - 1] = '\0';
         current_preset.fx = preset_data.fx;
+        scenes_from_preset_data();
         return true;
     }
     make_factory_preset(slot);
+    scenes_factory();
     return false;
 }
 
@@ -414,8 +597,13 @@ static void load_preset_internal(uint8_t slot)
     flip_preset_slot = (uint8_t)(slot % FLIP_USER_PRESET_COUNT);
     bool stored = load_slot(flip_preset_slot);
     preset_dirty = false; /* unsaved edits are discarded on load */
-    flip_fx_set_params(&flip_fx, &current_preset.fx);
+    /* Spillover + crossfade: old tails survive a preset that
+     * disables delay/reverb; no click on master/model jumps. */
+    flip_fx_preset_switch(&flip_fx, &current_preset.fx);
     flip_master_volume = (uint32_t)current_preset.fx.master * 10u;
+    flip_tlm_counter_add(FLIP_TLM_CTR_PRESET_LOADS, 1);
+    flip_tlm_log(FLIP_TLM_INFO, FLIP_TLM_EV_PRESET_LOAD,
+                 flip_preset_slot);
     flip_log("flip_app: preset %u %s (%s)\n", flip_preset_slot + 1,
              current_preset.name,
              stored ? "bank" : "factory");
@@ -424,15 +612,20 @@ static void load_preset_internal(uint8_t slot)
 int flip_app_save_preset(void)
 {
     if (!bank_open) return -1;
-    /* The app edits name+fx only; side B/scenes are not app state
-     * yet, so a save stores fx as B and disabled scenes. */
+    /* Store the whole resident preset: fx is scene A (the base),
+     * scenes A-D as snapshots (active one synced from the live
+     * parameters first), side B preserved verbatim (morph
+     * parked, but its data is never destroyed by a save). */
+    scene_sync_active();
     memset(&preset_data, 0, sizeof(preset_data));
     memcpy(preset_data.name, current_preset.name,
            FLIP_PRESET_NAME_LEN);
-    preset_data.fx = current_preset.fx;
-    preset_data.fx_b = preset_data.fx;
-    for (int i = 0; i < FLIP_SCENE_COUNT; i++)
-        preset_data.scenes[i] = preset_data.fx;
+    preset_data.fx = scene_params[0];
+    preset_data.fx_b = preset_fx_b;
+    for (int i = 0; i < FLIP_SCENE_COUNT; i++) {
+        preset_data.scenes[i] = scene_params[i];
+        preset_data.scene_enabled[i] = scene_enabled[i];
+    }
     if (flip_preset_serialize(&preset_data, serial_buf,
                               sizeof(serial_buf)) !=
         FLIP_PRESET_SERIAL_SIZE)
@@ -522,10 +715,14 @@ static bool setlist_parse(const uint8_t *buf, uint8_t *count,
     memcpy(entries, buf + 8, c);
     return true;
 }
-/* Footswitch record in reserved bank slot 125: "FLFS" | ver=1 |
- * action[4] | expr_cc | expr_pid u16 LE | rsvd | crc32(first 16)
- * LE | zeros. Absent/corrupt/invalid -> defaults (A preset-,
- * B preset+, C tuner, D looper, expression CC11 -> MASTER). */
+/* Footswitch record in reserved bank slot 125: "FLFS" | ver |
+ * action[4] | expr_cc | expr_pid u16 LE | hold_action[4] |
+ * expr_min | expr_max | expr_curve | rsvd | crc32(first 24) LE
+ * | zeros. Ver 1 (pre-block-L: crc32(first 16) at 16, no hold/
+ * calibration bytes) still loads, defaulting the new fields;
+ * ver 2 written now. Absent/corrupt/invalid -> defaults
+ * (A preset-, B preset+, C tuner, D looper, CC11 -> MASTER,
+ * no hold actions, calibration 0/127 linear). */
 static void footswitch_default(flip_footswitch_t *cfg)
 {
     cfg->action[0] = FLIP_FS_PRESET_PREV;
@@ -534,6 +731,10 @@ static void footswitch_default(flip_footswitch_t *cfg)
     cfg->action[3] = FLIP_FS_LOOPER;
     cfg->expr_cc = FLIP_EXPRESSION_CC_DEFAULT;
     cfg->expr_pid = FLIP_PID_MASTER;
+    memset(cfg->hold_action, 0, sizeof(cfg->hold_action));
+    cfg->expr_min = 0;
+    cfg->expr_max = 127;
+    cfg->expr_curve = FLIP_EXPR_CURVE_LINEAR;
 }
 static bool footswitch_valid(const flip_footswitch_t *cfg)
 {
@@ -545,7 +746,14 @@ static bool footswitch_valid(const flip_footswitch_t *cfg)
         return false;
     if (!flip_param_meta(cfg->expr_pid)) return false;
     for (int i = 0; i < FLIP_FOOTSWITCH_COUNT; i++)
-        if (cfg->action[i] >= FLIP_FS_ACTION_COUNT) return false;
+        if (cfg->action[i] >= FLIP_FS_ACTION_COUNT ||
+            cfg->hold_action[i] >= FLIP_FS_ACTION_COUNT)
+            return false;
+    /* Calibration span must be usable: at least 8 CC steps. */
+    if (cfg->expr_max > 127 || cfg->expr_min > 127 ||
+        cfg->expr_max < cfg->expr_min + 8)
+        return false;
+    if (cfg->expr_curve >= FLIP_EXPR_CURVE_COUNT) return false;
     return true;
 }
 static void footswitch_serialize(const flip_footswitch_t *cfg,
@@ -553,18 +761,31 @@ static void footswitch_serialize(const flip_footswitch_t *cfg,
 {
     memset(buf, 0, FLIP_PRESET_SERIAL_SIZE);
     memcpy(buf, "FLFS", 4);
-    buf[4] = 1;
+    buf[4] = 2;
     memcpy(buf + 5, cfg->action, FLIP_FOOTSWITCH_COUNT);
     buf[9] = cfg->expr_cc;
     buf[10] = (uint8_t)cfg->expr_pid;
     buf[11] = (uint8_t)(cfg->expr_pid >> 8);
-    rec_put32(buf + 16, flip_crc32(buf, 16));
+    memcpy(buf + 12, cfg->hold_action, FLIP_FOOTSWITCH_COUNT);
+    buf[16] = cfg->expr_min;
+    buf[17] = cfg->expr_max;
+    buf[18] = cfg->expr_curve;
+    rec_put32(buf + 24, flip_crc32(buf, 24));
 }
 static bool footswitch_parse(const uint8_t *buf,
                              flip_footswitch_t *cfg)
 {
-    if (memcmp(buf, "FLFS", 4) != 0 || buf[4] != 1) return false;
-    if (flip_crc32(buf, 16) != rec_get32(buf + 16)) return false;
+    if (memcmp(buf, "FLFS", 4) != 0) return false;
+    footswitch_default(cfg); /* v1 defaults for new fields */
+    if (buf[4] == 1) {
+        if (flip_crc32(buf, 16) != rec_get32(buf + 16)) return false;
+    } else if (buf[4] == 2) {
+        if (flip_crc32(buf, 24) != rec_get32(buf + 24)) return false;
+        memcpy(cfg->hold_action, buf + 12, FLIP_FOOTSWITCH_COUNT);
+        cfg->expr_min = buf[16];
+        cfg->expr_max = buf[17];
+        cfg->expr_curve = buf[18];
+    } else return false;
     memcpy(cfg->action, buf + 5, FLIP_FOOTSWITCH_COUNT);
     cfg->expr_cc = buf[9];
     cfg->expr_pid = (uint16_t)(buf[10] | (buf[11] << 8));
@@ -610,14 +831,89 @@ int flip_app_footswitch_set(const flip_footswitch_t *cfg,
 const char *flip_app_footswitch_action_name(uint8_t action)
 {
     static const char *names[FLIP_FS_ACTION_COUNT] = {
-        "NONE", "PRESET -", "PRESET +", "SCENE A*", "SCENE B*",
+        "NONE", "PRESET -", "PRESET +", "SCENE A", "SCENE B",
         "TUNER", "LOOPER", "BYPASS", "MUTE", "SETLIST -",
-        "SETLIST +"
+        "SETLIST +", "SCENE C", "SCENE D", "TAP TEMPO"
     };
     return action < FLIP_FS_ACTION_COUNT ? names[action] : "?";
 }
 bool flip_app_master_muted(void) { return master_mute; }
 bool flip_app_bypassed(void) { return bypass_on; }
+
+/* User cab IR record in spare bank slot 123: the chunked editor
+ * upload (IR_CHUNK) stages taps in RAM; IR_COMMIT validates,
+ * then appends ONE journal record, so power loss during the
+ * commit leaves the old or the new IR, never a torn mix (the
+ * journal commit byte + record CRC32 are the atomicity, exactly
+ * like a preset save). Layout in the 768 B payload:
+ * "FLIR" | ver=1 | rsvd | len u16 LE (0 = cleared, 1..128) |
+ * rsvd[8] | taps int16 LE x128 (zero past len) |
+ * crc32(first 272) LE | zeros. The staged (authored) taps are
+ * stored; flip_fx_load_ir re-applies its gain staging on every
+ * load, so a reboot reproduces the committed sound exactly.
+ * Absent/corrupt/newer record -> no IR (cab falls back). */
+#define FLIP_IR_RECORD_CRC_OFF (16u + 2u * FLIP_IR_MAX_TAPS)
+static void ir_serialize(const int16_t *taps, uint16_t len,
+                         uint8_t *buf)
+{
+    memset(buf, 0, FLIP_PRESET_SERIAL_SIZE);
+    memcpy(buf, "FLIR", 4);
+    buf[4] = 1;
+    buf[6] = (uint8_t)len;
+    buf[7] = (uint8_t)(len >> 8);
+    for (uint16_t i = 0; i < len; i++) {
+        buf[16 + 2u * i] = (uint8_t)(uint16_t)taps[i];
+        buf[17 + 2u * i] = (uint8_t)((uint16_t)taps[i] >> 8);
+    }
+    rec_put32(buf + FLIP_IR_RECORD_CRC_OFF,
+              flip_crc32(buf, FLIP_IR_RECORD_CRC_OFF));
+}
+static bool ir_parse(const uint8_t *buf, int16_t *taps,
+                     uint16_t *len_out)
+{
+    if (memcmp(buf, "FLIR", 4) != 0 || buf[4] != 1) return false;
+    uint16_t len = (uint16_t)(buf[6] | (buf[7] << 8));
+    if (len > FLIP_IR_MAX_TAPS) return false;
+    if (flip_crc32(buf, FLIP_IR_RECORD_CRC_OFF) !=
+        rec_get32(buf + FLIP_IR_RECORD_CRC_OFF))
+        return false;
+    if (len > 0) { /* a silent IR is corrupt, never loadable */
+        bool audible = false;
+        for (uint16_t i = 0; i < len; i++)
+            if (buf[16 + 2u * i] || buf[17 + 2u * i]) audible = true;
+        if (!audible) return false;
+    }
+    if (taps)
+        for (uint16_t i = 0; i < len; i++)
+            taps[i] = (int16_t)(buf[16 + 2u * i] |
+                                (buf[17 + 2u * i] << 8));
+    if (len_out) *len_out = len;
+    return true;
+}
+/* Load the persisted IR into the chain (boot / restore commit).
+ * A cleared (len 0) or absent/corrupt record leaves no IR. */
+static void ir_load(void)
+{
+    uint16_t len = 0;
+    if (bank_open &&
+        flip_bank_read(&bank, FLIP_BANK_SLOT_IR, serial_buf,
+                       sizeof(serial_buf)) == FLIP_PRESET_SERIAL_SIZE &&
+        ir_parse(serial_buf, ir_stage, &len) && len > 0)
+        (void)flip_fx_load_ir(&flip_fx, ir_stage, len);
+    else
+        flip_fx_clear_ir(&flip_fx);
+    ir_stage_len = 0;
+}
+/* Persist taps (len 0 = cleared tombstone). 0 ok, -1 bank
+ * closed/write failed (old record still readable). */
+static int ir_save(const int16_t *taps, uint16_t len)
+{
+    if (!bank_open) return -1;
+    ir_serialize(taps, len, serial_buf);
+    return flip_bank_write(&bank, FLIP_BANK_SLOT_IR, serial_buf,
+                           sizeof(serial_buf)) == 0 ? 0 : -1;
+}
+uint16_t flip_app_ir_len(void) { return flip_fx_ir_len(&flip_fx); }
 
 /* Global EQ record in reserved bank slot 126: own magic/version/
  * CRC inside the fixed 768 B journal payload, so the preset
@@ -750,6 +1046,7 @@ void flip_app_init(void)
     if (!bank_open)
         flip_log("flip_app: preset bank unavailable, factory only\n");
     flip_fx_init(&flip_fx, &current_preset.fx);
+    ir_load(); /* persisted user IR (spare slot 123), if any */
     global_eq_load();
     setlist_load();
     flip_tools_init();
@@ -771,6 +1068,9 @@ void flip_app_init(void)
     metro_last_tap_ms = 0;
     expr_assign_pid = FLIP_PID_MASTER;
     expr_seen = false; expr_permille = 0; ir_stage_len = 0;
+    expr_raw = -1; expr_cal_stage = 0;
+    memset(fs_down, 0, sizeof(fs_down));
+    memset(&midi_clock, 0, sizeof(midi_clock));
     pot_seen = false;
     pot_gain = 1000;
     /* Battery gauge back to the honest default (stock-scale
@@ -778,17 +1078,57 @@ void flip_app_init(void)
      * a verified calibration is a hardware bring-up decision,
      * never something init invents. */
     flip_battery_reset();
+    flip_power_reset();
+    flip_usb_host_reset();
     flip_usb_audio_reset();
     battery_seen = false;
+    power_seen = false;
     pot_last = 1000;
     overlay_visible = false;
     overlay_pct = 0;
     overlay_deadline_ms = 0;
     hint_deadline_ms = flip_hal_ms() + 2600u;
     footswitch_load(); /* sets expr_assign_pid from slot 125 */
+    /* BLE peripheral in the app/chip path: endpoint + GATT
+     * BLE-MIDI + bond journal (slot 124). No entropy source
+     * is wired on chip yet, so RNG is NULL and pairing
+     * refuses honestly; the AC791N HAL refuses every TX, so
+     * CONNECT shows RF UNVERIF until a baseband driver is
+     * proven (flip_ble_app.h). */
+    flip_ble_app_init(bank_open ? &bank : NULL, NULL, NULL);
     master_mute = false;
     bypass_on = false;
     restore_session.active = false;
+    set_preset_session.active = false;
+    /* Telemetry (block J): fresh log/counters per boot, HAL
+     * clock, and the .noinit crash record imported as the
+     * fault record when the previous boot faulted. */
+    flip_tlm_init();
+    flip_tlm_set_clock(flip_hal_ms);
+    flip_tlm_counter_add(FLIP_TLM_CTR_BOOTS, 1);
+    flip_tlm_log(FLIP_TLM_INFO, FLIP_TLM_EV_BOOT, bank_open ? 1 : 0);
+    if (!bank_open)
+        flip_tlm_log(FLIP_TLM_WARN, FLIP_TLM_EV_BANK_UNAVAILABLE, 0);
+    {
+        flip_crash_info_t crash;
+        if (flip_hal_last_crash(&crash)) {
+            flip_tlm_fault_t fault;
+            memset(&fault, 0, sizeof(fault));
+            fault.count = crash.count;
+            fault.vec = crash.vec;
+            fault.rets = crash.rets;
+            fault.psr = crash.psr;
+            fault.icfg = crash.icfg;
+            fault.usp = crash.usp;
+            fault.ssp = crash.ssp;
+            fault.sp = crash.sp;
+            memcpy(fault.regs, crash.regs, sizeof(fault.regs));
+            fault.uptime_ms = flip_hal_ms();
+            flip_tlm_fault_capture(&fault);
+            flip_tlm_log(FLIP_TLM_FAULT, FLIP_TLM_EV_FAULT_IMPORTED,
+                         (int32_t)crash.count);
+        }
+    }
     flip_app_load_preset(0);
     flip_log("flip_app: initialized, %u presets, bank %s\n",
              FLIP_USER_PRESET_COUNT, bank_open ? "open" : "closed");
@@ -802,6 +1142,8 @@ void flip_app_process_block(const int16_t *in_l, const int16_t *in_r,
                             int16_t *out_l, int16_t *out_r,
                             uint32_t nframes)
 {
+    flip_tlm_counter_add(FLIP_TLM_CTR_AUDIO_BLOCKS, 1);
+    flip_tlm_counter_add(FLIP_TLM_CTR_AUDIO_FRAMES, nframes);
     flip_fx_process(&flip_fx, in_l, in_r, out_l, out_r, nframes);
     /* Tuner capture / metronome click behind their screens. The
      * click mixes over the chain output; tuner mute silences it
@@ -834,7 +1176,13 @@ void flip_app_process_block(const int16_t *in_l, const int16_t *in_r,
      * setting; silence frames on underrun are counted in the
      * USB audio stats, never invented samples. */
     flip_usb_audio_playback_mix(out_l, out_r, nframes);
-    if (master_mute && out_l && out_r) {
+    /* Power SLEEP mutes like master mute (flip_power.h: a
+     * firmware state, no chip sleep register claimed). The
+     * chain still ran above, so wake has no cold-start pop
+     * from uninitialised DSP state. */
+    if ((master_mute ||
+         flip_power_status()->state == FLIP_POWER_SLEEP) &&
+        out_l && out_r) {
         for (uint32_t i = 0; i < nframes; i++) out_l[i] = out_r[i] = 0;
     }
     /* Runtime pot trim, separate from preset MASTER: integer
@@ -955,11 +1303,90 @@ void flip_app_edit_param(int32_t delta)
     flip_master_volume = (uint32_t)p->master * 10u;
 }
 
+/* One tempo source of truth: tap (panel METRO PUSH, footswitch
+ * TAP TEMPO) and MIDI clock both set delay_ms (quarter note)
+ * and the metronome BPM together. Tap unlocks clock sync;
+ * clock re-locks on its next full beat. */
+static void tempo_apply(uint32_t beat_ms)
+{
+    if (beat_ms < 30u) beat_ms = 30u;
+    if (beat_ms > 900u) beat_ms = 900u;
+    current_preset.fx.delay_ms = (uint16_t)beat_ms;
+    flip_fx_params_t p = flip_fx.params;
+    p.delay_ms = (uint16_t)beat_ms;
+    flip_fx_set_params(&flip_fx, &p);
+    uint32_t bpm = 60000u / beat_ms;
+    if (bpm < 40u) bpm = 40u;
+    if (bpm > 240u) bpm = 240u;
+    ui_stub.metro_bpm = (uint16_t)bpm;
+    preset_dirty = true;
+}
 void flip_app_tap_tempo(uint32_t now_ms)
 {
+    uint16_t before = flip_fx.params.delay_ms;
     uint16_t ms = flip_fx_tap_tempo(&flip_fx, now_ms);
-    current_preset.fx.delay_ms = ms;
-    preset_dirty = true;
+    if (ms != before || flip_fx.last_tap_ms == now_ms) {
+        /* flip_fx_tap_tempo already retimed the delay line;
+         * mirror into preset + metronome. First tap (no
+         * interval yet) leaves ms == before: still mirror so
+         * metro and delay never disagree after a tap. */
+        midi_clock.locked = false;
+        tempo_apply(ms);
+    }
+}
+bool flip_app_midi_clock_locked(void) { return midi_clock.locked; }
+uint16_t flip_app_midi_clock_bpm(void) { return midi_clock.bpm; }
+void flip_app_midi_realtime(uint8_t byte, uint32_t now_ms)
+{
+    switch (byte) {
+    case 0xFA: /* start: next clock is position 0 */
+    case 0xFB: /* continue */
+        midi_clock.running = true;
+        midi_clock.count = 0;
+        midi_clock.beat_start_ms = 0; /* anchored by 1st clock */
+        midi_clock.last_ms = now_ms;
+        break;
+    case 0xFC: /* stop */
+        midi_clock.running = false;
+        midi_clock.locked = false;
+        midi_clock.count = 0;
+        break;
+    case 0xF8: { /* clock, 24 per quarter note */
+        if (!midi_clock.running) {
+            /* Clock without start (many hosts): adopt it. */
+            midi_clock.running = true;
+            midi_clock.count = 0;
+            midi_clock.beat_start_ms = now_ms;
+        }
+        if (now_ms - midi_clock.last_ms > 2000u &&
+            midi_clock.count > 0) {
+            /* Gap: resync from this clock, keep old tempo
+             * until a full clean beat is measured. */
+            midi_clock.count = 0;
+            midi_clock.beat_start_ms = 0;
+            midi_clock.locked = false;
+        }
+        if (midi_clock.count == 0 && midi_clock.beat_start_ms == 0)
+            midi_clock.beat_start_ms = now_ms;
+        midi_clock.last_ms = now_ms;
+        /* Clock positions 0..23 fill a beat; the clock at
+         * position 24 starts the next beat and closes the
+         * measurement (start message itself is not a clock). */
+        if (midi_clock.count >= 24) {
+            uint32_t beat = now_ms - midi_clock.beat_start_ms;
+            midi_clock.count = 0;
+            midi_clock.beat_start_ms = now_ms;
+            if (beat >= 250u && beat <= 1500u) {
+                midi_clock.bpm = (uint16_t)(60000u / beat);
+                midi_clock.locked = true;
+                tempo_apply(beat);
+            }
+        }
+        midi_clock.count++;
+        break;
+    }
+    default: break; /* 0xFE active sensing etc: ignored */
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -977,7 +1404,8 @@ static void request_preset(uint8_t slot);
 static void request_setlist_entry(uint8_t pos);
 /* Chocolate Plus action dispatch (press only; CC20-23). Preset
  * and setlist steps keep the unsaved-edit dialog guard; scene
- * A/B move only the stub selection (morph parked, no DSP). */
+ * A-D apply the snapshot at once (tails preserved, morph
+ * parked). */
 static void footswitch_action(uint8_t action)
 {
     switch (action) {
@@ -990,8 +1418,10 @@ static void footswitch_action(uint8_t action)
         if (!dialog_kind)
             request_preset((uint8_t)(flip_preset_slot + 1));
         break;
-    case FLIP_FS_SCENE_A: ui_stub.scene = 0; break;
-    case FLIP_FS_SCENE_B: ui_stub.scene = 1; break;
+    case FLIP_FS_SCENE_A: (void)flip_app_scene_select(0); break;
+    case FLIP_FS_SCENE_B: (void)flip_app_scene_select(1); break;
+    case FLIP_FS_SCENE_C: (void)flip_app_scene_select(2); break;
+    case FLIP_FS_SCENE_D: (void)flip_app_scene_select(3); break;
     case FLIP_FS_TUNER:
         ui_mode = ui_mode == UI_TUNER ? UI_HOME : UI_TUNER;
         break;
@@ -1008,6 +1438,9 @@ static void footswitch_action(uint8_t action)
             request_setlist_entry((uint8_t)(
                 (setlist.pos + 1) % setlist.count));
         break;
+    case FLIP_FS_TAP_TEMPO:
+        flip_app_tap_tempo(flip_hal_ms());
+        break;
     default: break; /* NONE / unknown: ignored */
     }
 }
@@ -1019,6 +1452,49 @@ void flip_app_midi_note(bool on, uint8_t note, uint8_t velocity)
 void flip_app_midi_pitch_bend(int16_t bend)
 { flip_keys_pitch_bend(bend); }
 uint8_t flip_app_keys_active(void) { return flip_keys_active(); }
+void flip_app_footswitch_poll(uint32_t now_ms)
+{
+    for (int i = 0; i < FLIP_FOOTSWITCH_COUNT; i++) {
+        if (fs_down[i].down && !fs_down[i].hold_fired &&
+            footswitch_cfg.hold_action[i] != FLIP_FS_NONE &&
+            now_ms - fs_down[i].since_ms >= FLIP_FS_HOLD_MS) {
+            fs_down[i].hold_fired = true;
+            footswitch_action(footswitch_cfg.hold_action[i]);
+        }
+    }
+    /* MIDI clock timeout: >2 s silent unlocks (tempo kept). */
+    if (midi_clock.locked &&
+        now_ms - midi_clock.last_ms > 2000u)
+        midi_clock.locked = false;
+}
+/* Calibrated expression mapping: raw CC -> [min,max] span ->
+ * curve -> permille. SOFT lifts the low end (sqrt), EXP
+ * softens it (square); both fix endpoints 0/1000. */
+static uint16_t expr_calibrate(uint8_t raw)
+{
+    int lo = footswitch_cfg.expr_min, hi = footswitch_cfg.expr_max;
+    int v = raw;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    uint32_t p = (uint32_t)(v - lo) * 1000u / (uint32_t)(hi - lo);
+    if (footswitch_cfg.expr_curve == FLIP_EXPR_CURVE_EXP)
+        p = p * p / 1000u;
+    else if (footswitch_cfg.expr_curve == FLIP_EXPR_CURVE_SOFT) {
+        uint32_t r = 0; /* integer sqrt of p*1000 */
+        uint32_t n = p * 1000u, bit = 1u << 20;
+        while (bit > n) bit >>= 2;
+        while (bit) {
+            if (n >= r + bit) { n -= r + bit; r = (r >> 1) + bit; }
+            else r >>= 1;
+            bit >>= 2;
+        }
+        p = r;
+    }
+    return (uint16_t)p;
+}
+int flip_app_expression_raw(void) { return expr_raw; }
+uint16_t flip_app_expression_permille(void) { return expr_permille; }
+uint8_t flip_app_expr_cal_stage(void) { return expr_cal_stage; }
 void flip_app_midi_cc(uint8_t cc, uint8_t value)
 {
     if (cc > 127 || value > 127) return;
@@ -1026,13 +1502,31 @@ void flip_app_midi_cc(uint8_t cc, uint8_t value)
     if (cc == 120 || cc == 123) { flip_keys_all_off(); return; }
     if (cc >= FLIP_FOOTSWITCH_CC_BASE &&
         cc < FLIP_FOOTSWITCH_CC_BASE + FLIP_FOOTSWITCH_COUNT) {
-        if (value >= 64)
-            footswitch_action(
-                footswitch_cfg.action[cc - FLIP_FOOTSWITCH_CC_BASE]);
+        int i = cc - FLIP_FOOTSWITCH_CC_BASE;
+        uint32_t now = flip_hal_ms();
+        if (value >= 64) {
+            if (footswitch_cfg.hold_action[i] == FLIP_FS_NONE) {
+                footswitch_action(footswitch_cfg.action[i]);
+            } else if (!fs_down[i].down) {
+                /* Defer tap: release decides tap vs hold. */
+                fs_down[i].down = true;
+                fs_down[i].hold_fired = false;
+                fs_down[i].since_ms = now;
+            }
+        } else if (fs_down[i].down) {
+            bool held = now - fs_down[i].since_ms >= FLIP_FS_HOLD_MS;
+            fs_down[i].down = false;
+            if (!fs_down[i].hold_fired)
+                footswitch_action(held
+                    ? footswitch_cfg.hold_action[i]
+                    : footswitch_cfg.action[i]);
+            fs_down[i].hold_fired = false;
+        }
         return;
     }
     if (cc == footswitch_cfg.expr_cc) {
-        flip_app_expression((uint16_t)(value * 1000u / 127u));
+        expr_raw = value;
+        flip_app_expression(expr_calibrate(value));
         return;
     }
     for (uint16_t id = 0; id < FLIP_PID_COUNT; id++) {
@@ -1080,22 +1574,25 @@ static int32_t get_i32le(const uint8_t *o)
 
 /* ---- Editor backup/restore (FLIP_CMD_BACKUP/RESTORE) ----
  * Canonical v2 records: kind 0..79 = preset slots, 80 = global
- * EQ (bank 126), 81 = setlist (127), 82 = footswitch (125).
+ * EQ (bank 126), 81 = setlist (127), 82 = footswitch (125),
+ * 83 = user IR (spare 123; absent until first IR commit, and
+ * restoring a cleared len-0 record clears the IR).
  * Every record is the raw 768 B bank payload, moved in 128 B
  * chunks. BACKUP payload[0] sub-op: 0 manifest -> [0, ver=2,
- * records=83, chunk, chunks, present-mask 11 B]; 1 info
+ * records=84, chunk, chunks, present-mask 11 B]; 1 info
  * [1, kind] -> [1, kind, present, crc32 LE, len u16 LE];
  * 2 chunk [2, kind, idx] -> [2, kind, idx, present, data...].
  * present: 0 absent (preset never saved; factory fallback),
  * 1 valid, 2 stored but corrupt (raw bytes still readable).
  * Global records absent from the bank back up as their current
  * serialized state, so they are always present=1.
+ * The IR kind has no v1 numbering (it did not exist then).
  * Legacy v1 (40-preset build) stays readable/restorable: kinds
  * 0..39 presets, 40/41/42 globals. Append version byte 1 to a
  * BACKUP manifest/info/chunk request to use v1 numbering; v1
  * manifest is [0, 1, 43, chunk, chunks, mask 6 B]. RESTORE
  * sub-op 0 is the v1 begin [0, n, (kind|present<<6, crc32 LE)
- * x n] (its 6-bit kind cannot name 83 records); sub-op 4 is
+ * x n] (its 6-bit kind cannot name 84 records); sub-op 4 is
  * the v2 begin [4, n, (kind, present, crc32 LE) x n]; a full
  * 83-record manifest exceeds the 256 B proto payload, so sub-op
  * 5 appends another v2 batch to the active session (<=42
@@ -1130,6 +1627,8 @@ static uint8_t backup_slot(uint8_t kind)
                (uint8_t)FLIP_BANK_SLOT_GLOBAL_EQ :
            kind == FLIP_BACKUP_KIND_SETLIST ?
                (uint8_t)FLIP_BANK_SLOT_SETLIST :
+           kind == FLIP_BACKUP_KIND_IR ?
+               (uint8_t)FLIP_BANK_SLOT_IR :
                (uint8_t)FLIP_BANK_SLOT_FOOTSWITCH;
 }
 static bool record_validate(uint8_t kind, const uint8_t *buf)
@@ -1145,6 +1644,8 @@ static bool record_validate(uint8_t kind, const uint8_t *buf)
         uint8_t count, pos, entries[FLIP_SETLIST_MAX];
         return setlist_parse(buf, &count, &pos, entries);
     }
+    if (kind == FLIP_BACKUP_KIND_IR)
+        return ir_parse(buf, NULL, NULL);
     flip_footswitch_t cfg;
     return footswitch_parse(buf, &cfg);
 }
@@ -1156,7 +1657,9 @@ static uint8_t backup_record(uint8_t kind, uint8_t *buf)
                        FLIP_PRESET_SERIAL_SIZE) ==
             FLIP_PRESET_SERIAL_SIZE)
         return record_validate(kind, buf) ? 1 : 2;
-    if (kind < FLIP_USER_PRESET_COUNT) return 0;
+    if (kind < FLIP_USER_PRESET_COUNT ||
+        kind == FLIP_BACKUP_KIND_IR)
+        return 0; /* never saved/committed: honestly absent */
     if (kind == FLIP_BACKUP_KIND_GLOBAL_EQ)
         global_eq_serialize(flip_fx_global_eq(&flip_fx), buf);
     else if (kind == FLIP_BACKUP_KIND_SETLIST)
@@ -1241,6 +1744,8 @@ static int editor_restore(const flip_proto_msg_t *msg,
         if (append && (!restore_session.active ||
                        restore_session.version != 2))
             return -1;
+        if (!append && set_preset_session.active)
+            return -1; /* shared staging buffer (see SET_PRESET) */
         uint8_t n = msg->payload[1];
         uint32_t entry = version == 1 ? 5u : 6u;
         uint8_t base = append ? restore_session.count : 0;
@@ -1339,6 +1844,10 @@ static int editor_restore(const flip_proto_msg_t *msg,
             global_eq_load();
         else if (kind == FLIP_BACKUP_KIND_SETLIST)
             setlist_load();
+        else if (kind == FLIP_BACKUP_KIND_IR)
+            /* Reload (or clear) the live IR from the record
+             * just committed; a staged IR upload is dropped. */
+            ir_load();
         else footswitch_load();
         out[2] = 0;
         return 3;
@@ -1354,11 +1863,94 @@ static int editor_restore(const flip_proto_msg_t *msg,
     default: return -1;
     }
 }
+/* ---- Editor SET_PRESET (FLIP_CMD_SET_PRESET) ----
+ * Writes one whole preset record (the 768 B schema serialization,
+ * scenes and side B included) to a user slot 0..79, chunked like
+ * restore because the proto payload caps at 256 B:
+ *   begin  [0, slot, crc32 LE of the 768 B record] -> [0, slot]
+ *   chunk  [1, slot, idx 0..5, 128 B]              -> [1, slot, idx, mask]
+ *   commit [2, slot]                               -> [2, slot, 0]
+ *   abort  [3]                                     -> [3]
+ * Commit validates the full chunk mask, the declared CRC32 and
+ * the preset schema before any write, then appends to the bank
+ * journal (atomic vs power loss: old or new preset, never torn).
+ * Writing the resident slot reloads it at once, discarding
+ * unsaved edits (explicit editor action, like SELECT_PRESET);
+ * writing another slot leaves the live preset untouched. Spare
+ * and reserved slots are not writable here. Staging shares
+ * restore_stage with RESTORE; the two sessions exclude each
+ * other instead of clobbering. */
+static int editor_set_preset(const flip_proto_msg_t *msg,
+                             uint8_t *out, uint32_t out_cap)
+{
+    if (msg->len < 1 || out_cap < 4) return -1;
+    switch (msg->payload[0]) {
+    case 0: { /* begin */
+        if (msg->len < 6 || msg->payload[1] >= FLIP_USER_PRESET_COUNT ||
+            restore_session.active)
+            return -1;
+        set_preset_session.active = true;
+        set_preset_session.slot = msg->payload[1];
+        set_preset_session.mask = 0;
+        set_preset_session.crc = rec_get32(msg->payload + 2);
+        out[0] = 0; out[1] = set_preset_session.slot;
+        return 2;
+    }
+    case 1: { /* chunk */
+        if (!set_preset_session.active || msg->len < 3 ||
+            msg->payload[1] != set_preset_session.slot ||
+            msg->payload[2] >= FLIP_BACKUP_CHUNKS ||
+            msg->len < 3u + FLIP_BACKUP_CHUNK)
+            return -1;
+        uint8_t idx = msg->payload[2];
+        memcpy(restore_stage + idx * FLIP_BACKUP_CHUNK,
+               msg->payload + 3, FLIP_BACKUP_CHUNK);
+        set_preset_session.mask |= (uint8_t)(1u << idx);
+        out[0] = 1; out[1] = set_preset_session.slot;
+        out[2] = idx; out[3] = set_preset_session.mask;
+        return 4;
+    }
+    case 2: { /* commit: validate everything, then write */
+        if (!set_preset_session.active || msg->len < 2 ||
+            msg->payload[1] != set_preset_session.slot ||
+            set_preset_session.mask !=
+                (uint8_t)((1u << FLIP_BACKUP_CHUNKS) - 1u) ||
+            flip_crc32(restore_stage, FLIP_PRESET_SERIAL_SIZE) !=
+                set_preset_session.crc ||
+            flip_preset_deserialize(&preset_data, restore_stage,
+                                    FLIP_PRESET_SERIAL_SIZE) != 0 ||
+            !bank_open)
+            return -1; /* rejected before any write */
+        uint8_t slot = set_preset_session.slot;
+        if (flip_bank_write(&bank, slot, restore_stage,
+                            FLIP_PRESET_SERIAL_SIZE) != 0)
+            return -1; /* power-cut/fault: old record readable */
+        set_preset_session.active = false;
+        if (slot == flip_preset_slot)
+            load_preset_internal(slot);
+        out[0] = 2; out[1] = slot; out[2] = 0;
+        return 3;
+    }
+    case 3: /* abort */
+        set_preset_session.active = false;
+        out[0] = 3;
+        return 1;
+    default: return -1;
+    }
+}
 int flip_app_editor_handle(const flip_proto_msg_t *msg,
                            uint8_t *resp_cmd,
                            uint8_t *out, uint32_t out_cap)
 {
     if (!msg || !resp_cmd || !out || out_cap < 8) return -1;
+    flip_tlm_counter_add(FLIP_TLM_CTR_EDITOR_CMDS, 1);
+    if (msg->cmd >= FLIP_CMD_TLM_INFO &&
+        msg->cmd <= FLIP_CMD_TLM_REGION_LIST) {
+        int n = flip_tlm_handle(msg, resp_cmd, out, out_cap);
+        if (n > 0 && *resp_cmd == FLIP_CMD_ERROR)
+            flip_tlm_counter_add(FLIP_TLM_CTR_EDITOR_ERRORS, 1);
+        return n;
+    }
     *resp_cmd = FLIP_CMD_RESPONSE;
     switch (msg->cmd) {
     case FLIP_CMD_PING:
@@ -1386,18 +1978,30 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
         return 6;
     }
     case FLIP_CMD_GET_PRESET:
-        if (out_cap < 20) return -1;
+        /* [slot, name 16, enabled, cab_model, dirty,
+         *  active scene, scene-enabled mask] (scene bytes
+         * appended; older editors read the first 20). */
+        if (out_cap < 22) return -1;
         out[0] = flip_preset_slot;
         memcpy(out + 1, current_preset.name, FLIP_PRESET_NAME_LEN);
         out[17] = current_preset.fx.enabled;
         out[18] = current_preset.fx.cab_model;
         out[19] = preset_dirty ? 1 : 0;
-        return 20;
+        out[20] = flip_app_scene_active();
+        out[21] = 0;
+        for (int i = 0; i < FLIP_SCENE_COUNT; i++)
+            if (scene_enabled[i]) out[21] |= (uint8_t)(1u << i);
+        return 22;
     case FLIP_CMD_SELECT_PRESET:
         if (msg->len < 1) break;
         flip_app_load_preset(msg->payload[0]);
         out[0] = flip_preset_slot;
         return 1;
+    case FLIP_CMD_SET_PRESET: {
+        int r = editor_set_preset(msg, out, out_cap);
+        if (r < 0) break;
+        return r;
+    }
     case FLIP_CMD_GET_GLOBAL_EQ: {
         const flip_global_eq_t *eq = flip_app_global_eq();
         out[0] = eq->enabled ? 1 : 0;
@@ -1444,21 +2048,43 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
         return 2;
     }
     case FLIP_CMD_GET_FOOTSWITCH:
+        /* 15 B: action[4] expr_cc expr_pid u16 hold[4]
+         * expr_min expr_max expr_curve (block L appends). */
         memcpy(out, footswitch_cfg.action, FLIP_FOOTSWITCH_COUNT);
         out[4] = footswitch_cfg.expr_cc;
         put_u16le(out + 5, footswitch_cfg.expr_pid);
-        return 7;
+        memcpy(out + 7, footswitch_cfg.hold_action,
+               FLIP_FOOTSWITCH_COUNT);
+        out[11] = footswitch_cfg.expr_min;
+        out[12] = footswitch_cfg.expr_max;
+        out[13] = footswitch_cfg.expr_curve;
+        out[14] = 0;
+        return 15;
     case FLIP_CMD_SET_FOOTSWITCH: {
         if (msg->len < 7) break;
-        flip_footswitch_t cfg;
+        flip_footswitch_t cfg = footswitch_cfg; /* legacy 7 B
+            SET keeps hold/calibration; 15 B sets all */
         memcpy(cfg.action, msg->payload, FLIP_FOOTSWITCH_COUNT);
         cfg.expr_cc = msg->payload[4];
         cfg.expr_pid = get_u16le(msg->payload + 5);
+        if (msg->len >= 15) {
+            memcpy(cfg.hold_action, msg->payload + 7,
+                   FLIP_FOOTSWITCH_COUNT);
+            cfg.expr_min = msg->payload[11];
+            cfg.expr_max = msg->payload[12];
+            cfg.expr_curve = msg->payload[13];
+        }
         if (flip_app_footswitch_set(&cfg, true) != 0) break;
         memcpy(out, footswitch_cfg.action, FLIP_FOOTSWITCH_COUNT);
         out[4] = footswitch_cfg.expr_cc;
         put_u16le(out + 5, footswitch_cfg.expr_pid);
-        return 7;
+        memcpy(out + 7, footswitch_cfg.hold_action,
+               FLIP_FOOTSWITCH_COUNT);
+        out[11] = footswitch_cfg.expr_min;
+        out[12] = footswitch_cfg.expr_max;
+        out[13] = footswitch_cfg.expr_curve;
+        out[14] = 0;
+        return 15;
     }
     case FLIP_CMD_BACKUP: {
         int r = editor_backup(msg, out, out_cap);
@@ -1486,18 +2112,43 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
         return 2;
     }
     case FLIP_CMD_IR_COMMIT: {
+        /* payload: total taps u16. total > 0 commits the staged
+         * chunks; total == 0 clears the IR. The record is
+         * appended to spare bank slot 123 BEFORE the live chain
+         * changes, so a failed/power-cut write keeps the old IR
+         * sounding and the staged taps for a retry; with the
+         * bank closed the IR still loads RAM-only and the
+         * response says so. Response: [len u16, persisted u8]. */
         if (msg->len < 2) break;
         uint16_t total = get_u16le(msg->payload);
-        if (total == 0 || total > ir_stage_len ||
-            flip_fx_load_ir(&flip_fx, ir_stage, total) != 0) break;
+        if (total > ir_stage_len) break;
+        if (total > 0) {
+            /* Validate without touching the live IR: silent
+             * staged taps are rejected, old IR kept. */
+            bool audible = false;
+            for (uint16_t i = 0; i < total; i++)
+                if (ir_stage[i] != 0) audible = true;
+            if (!audible) break;
+        }
+        bool persisted = ir_save(ir_stage, total) == 0;
+        if (bank_open && !persisted) break; /* write failed */
+        if (total > 0) {
+            if (flip_fx_load_ir(&flip_fx, ir_stage, total) != 0)
+                break; /* unreachable after the audible check */
+        } else {
+            flip_fx_clear_ir(&flip_fx);
+        }
         ir_stage_len = 0;
         put_u16le(out, flip_fx_ir_len(&flip_fx));
-        return 2;
+        out[2] = persisted ? 1 : 0;
+        return 3;
     }
     default:
         break;
     }
     *resp_cmd = FLIP_CMD_ERROR;
+    flip_tlm_counter_add(FLIP_TLM_CTR_EDITOR_ERRORS, 1);
+    flip_tlm_log(FLIP_TLM_WARN, FLIP_TLM_EV_EDITOR_ERROR, msg->cmd);
     out[0] = msg->cmd;
     return 1;
 }
@@ -1608,7 +2259,8 @@ static const char *cab_model_name(uint8_t m)
 static const char *mod_model_name(uint8_t m)
 {
     static const char *names[FLIP_MOD_MODEL_COUNT] = {
-        "CHORUS", "PHASER", "TREMOLO", "FLANGER"
+        "CHORUS", "PHASER", "TREMOLO", "FLANGER",
+        "VIBRATO", "ROTARY", "AUTO-WAH"
     };
     return names[m < FLIP_MOD_MODEL_COUNT ? m : 0];
 }
@@ -1736,14 +2388,16 @@ static void chain_reorder(int32_t steps)
 static const char *delay_model_name(uint8_t m)
 {
     static const char *names[FLIP_DELAY_MODEL_COUNT] = {
-        "DIGITAL", "ANALOG", "TAPE", "PING-PONG"
+        "DIGITAL", "ANALOG", "TAPE", "PING-PONG",
+        "DUCKING", "DOTTED", "DUAL", "REVERSE", "MODULATED"
     };
     return names[m < FLIP_DELAY_MODEL_COUNT ? m : 0];
 }
 static const char *reverb_model_name(uint8_t m)
 {
     static const char *names[FLIP_REVERB_MODEL_COUNT] = {
-        "HALL", "ROOM", "PLATE", "SPRING"
+        "HALL", "ROOM", "PLATE", "SPRING",
+        "SWELL", "SHIMMER", "CLOUD"
     };
     return names[m < FLIP_REVERB_MODEL_COUNT ? m : 0];
 }
@@ -1888,13 +2542,21 @@ static void toggle_block(uint8_t mod)
     flip_fx_set_params(&flip_fx, &current_preset.fx);
 }
 
+/* CONNECT rows: 0 BLE radio (real endpoint state from
+ * flip_ble_app: RF UNVERIF on chip until the baseband
+ * driver is proven, CONNECTED/ENCRYPTED on loopback),
+ * 1 BLE-MIDI link, 2-5 footswitch A-D actions,
+ * 6 expression target, 7 USB state, 8 BLE RX stats.
+ * Rows 2-6 editable; edits debounce-save to bank slot 125
+ * like global EQ/setlist. SYSTEM rows are scroll-only
+ * honest status. */
 /* CONNECT rows: 0 BLE radio (honest UNVERIFIED), 1 BLE-MIDI
  * decoder, 2-5 footswitch A-D actions, 6 expression target,
  * 7 USB state, 8 BLE RX stats. Rows 2-6 editable; edits
  * debounce-save to bank slot 125 like global EQ/setlist.
  * SYSTEM rows are scroll-only honest status. */
-#define FLIP_CONNECT_COUNT 9
-#define FLIP_SYSTEM_COUNT 8
+#define FLIP_CONNECT_COUNT 16
+#define FLIP_SYSTEM_COUNT 9
 static void connect_edit(int dir)
 {
     flip_footswitch_t cfg = footswitch_cfg;
@@ -1903,20 +2565,62 @@ static void connect_edit(int dir)
         int a = ((int)cfg.action[at] + dir) % FLIP_FS_ACTION_COUNT;
         if (a < 0) a += FLIP_FS_ACTION_COUNT;
         cfg.action[at] = (uint8_t)a;
-    } else if (ui_stub.connect_sel == 6) {
+    } else if (ui_stub.connect_sel >= 6 &&
+               ui_stub.connect_sel <= 9) {
+        int at = ui_stub.connect_sel - 6;
+        int a = ((int)cfg.hold_action[at] + dir) %
+                FLIP_FS_ACTION_COUNT;
+        if (a < 0) a += FLIP_FS_ACTION_COUNT;
+        cfg.hold_action[at] = (uint8_t)a;
+    } else if (ui_stub.connect_sel == 10) {
         int pid = ((int)cfg.expr_pid + dir) % FLIP_PID_COUNT;
         if (pid < 0) pid += FLIP_PID_COUNT;
         cfg.expr_pid = (uint16_t)pid;
+    } else if (ui_stub.connect_sel == 12) {
+        int c = ((int)cfg.expr_curve + dir) % FLIP_EXPR_CURVE_COUNT;
+        if (c < 0) c += FLIP_EXPR_CURVE_COUNT;
+        cfg.expr_curve = (uint8_t)c;
     } else {
         return;
     }
     (void)flip_app_footswitch_set(&cfg, false);
+}
+/* EXP CAL capture (CONNECT row 11, PUSH steps): heel down ->
+ * PUSH, toe down -> PUSH. Uses the last raw expression CC;
+ * a span under 8 steps is rejected (old calibration kept). */
+static void expr_cal_step(void)
+{
+    if (expr_cal_stage == 0) {
+        expr_cal_stage = 1;
+    } else if (expr_cal_stage == 1) {
+        expr_cal_heel = expr_raw >= 0 ? (uint8_t)expr_raw
+                                      : footswitch_cfg.expr_min;
+        expr_cal_stage = 2;
+    } else {
+        uint8_t toe = expr_raw >= 0 ? (uint8_t)expr_raw
+                                    : footswitch_cfg.expr_max;
+        expr_cal_stage = 0;
+        if (toe >= expr_cal_heel + 8) {
+            flip_footswitch_t cfg = footswitch_cfg;
+            cfg.expr_min = expr_cal_heel;
+            cfg.expr_max = toe;
+            (void)flip_app_footswitch_set(&cfg, false);
+            if (expr_raw >= 0)
+                flip_app_expression(expr_calibrate((uint8_t)expr_raw));
+        }
+    }
 }
 
 void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
 {
     uint32_t pressed = buttons & ~prev_buttons;   /* rising edges */
     prev_buttons = buttons;
+    /* Power SLEEP: the first press/turn only wakes (the tick
+     * in flip_app_main_iter sees the same activity); it must
+     * not also change preset or edit a parameter. */
+    if (flip_power_status()->state == FLIP_POWER_SLEEP &&
+        (pressed || encoder_delta))
+        return;
     if (pressed || encoder_delta)
         hint_deadline_ms = flip_hal_ms() + 2600u;
     uint32_t now_ms = flip_hal_ms();
@@ -2096,7 +2800,10 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
         if (ui_mode == UI_PRESETS)
             ui_stub.presets_sel = flip_preset_slot;
         if (ui_mode != UI_SETTINGS) ui_stub.settings_edit = false;
-        if (ui_mode != UI_CONNECT) ui_stub.connect_edit = false;
+        if (ui_mode != UI_CONNECT) {
+            ui_stub.connect_edit = false;
+            expr_cal_stage = 0; /* leaving CONNECT cancels cal */
+        }
         if (ui_mode != UI_CHAIN) ui_stub.chain_move = false;
     }
     if (pressed & FLIP_BTN_PUSH) {
@@ -2122,19 +2829,16 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             ui_mode = model_return;
             break;
         case UI_TUNER: ui_stub.tuner_mute = !ui_stub.tuner_mute; break;
-        case UI_METRO: { /* tap tempo stub: interval -> BPM */
-            uint32_t now = flip_hal_ms();
-            uint32_t dt = now - metro_last_tap_ms;
-            if (metro_last_tap_ms && dt >= 250u && dt <= 1500u)
-                ui_stub.metro_bpm = (uint16_t)(60000u / dt);
-            metro_last_tap_ms = now;
+        case UI_METRO: /* tap tempo: delay + metro together */
+            flip_app_tap_tempo(flip_hal_ms());
+            metro_last_tap_ms = flip_hal_ms();
             break;
-        }
         case UI_LOOPER:
             flip_looper_transport();
             break;
-        case UI_SCENE:
-            ui_stub.scene = (uint8_t)((ui_stub.scene + 1u) & 3u);
+        case UI_SCENE: /* PUSH applies the next scene */
+            (void)flip_app_scene_select(
+                (uint8_t)((ui_stub.scene + 1u) & 3u));
             break;
         case UI_SETTINGS:
             if (ui_stub.settings_sel < FLIP_SETTINGS_EDITABLE)
@@ -2150,7 +2854,10 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             request_setlist_entry(ui_stub.setlist_sel);
             break;
         case UI_CONNECT:
-            if (ui_stub.connect_sel >= 2 && ui_stub.connect_sel <= 6)
+            if (ui_stub.connect_sel == 11) expr_cal_step();
+            else if ((ui_stub.connect_sel >= 2 &&
+                      ui_stub.connect_sel <= 10) ||
+                     ui_stub.connect_sel == 12)
                 ui_stub.connect_edit = !ui_stub.connect_edit;
             break;
         default: break;
@@ -2194,8 +2901,9 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
                     (int)ui_stub.looper_speed + lr * 5, 50, 150);
                 flip_looper_set_speed(ui_stub.looper_speed);
                 break;
-            case UI_SCENE:
-                ui_stub.scene = (uint8_t)((ui_stub.scene + lr) & 3);
+            case UI_SCENE: /* L/R apply prev/next scene at once */
+                (void)flip_app_scene_select(
+                    (uint8_t)((ui_stub.scene + lr) & 3));
                 break;
             case UI_SETTINGS:
                 ui_stub.settings_sel = (uint8_t)(
@@ -2270,6 +2978,11 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
                 flip_footswitch_t cfg;
                 footswitch_default(&cfg);
                 (void)flip_app_footswitch_set(&cfg, false);
+            } else if (ui_mode == UI_SCENE) {
+                /* PARA snapshots the live sound into the next
+                 * scene without switching to it. */
+                (void)flip_app_scene_capture(
+                    (uint8_t)((ui_stub.scene + 1u) & 3u));
             }
         }
     }
@@ -2395,7 +3108,7 @@ static void fb_clear(flip_color_t c)
 /* ------------------------------------------------------------------ */
 /* UI foundation (stage 0, docs/ui-foundation.md): exact mockup       */
 /* tokens, 2bpp Archivo/Plex bitmap text, primitives, status bar,     */
-/* topbar and hint pill. Other screens still render with the legacy   */
+/* topbar and hint pill. Every screen renders in this system.      */
 /* 5x7 font until their faithful stage lands; HOME is stage 1.        */
 /* ------------------------------------------------------------------ */
 
@@ -2718,6 +3431,12 @@ static void render_statusbar(void)
     if (ui_stub.tuner_mute)
         snprintf(alerts + strlen(alerts), sizeof(alerts) - strlen(alerts),
                  "%sMUTE", alerts[0] ? "  " : "");
+    if (flip_power_status()->low)
+        snprintf(alerts + strlen(alerts), sizeof(alerts) - strlen(alerts),
+                 "%sLOW", alerts[0] ? "  " : "");
+    if (flip_power_status()->charge == FLIP_POWER_CHARGING)
+        snprintf(alerts + strlen(alerts), sizeof(alerts) - strlen(alerts),
+                 "%sCHG", alerts[0] ? "  " : "");
     if (in_pct >= 98u || out_pct >= 98u)
         snprintf(alerts + strlen(alerts), sizeof(alerts) - strlen(alerts),
                  "%sCLIP", alerts[0] ? "  " : "");
@@ -2793,7 +3512,7 @@ static void render_header(void)
     } else {
         static const char *subs[UI_MODE_COUNT] = {
             "", "8 BLOCKS", "", "A440 REFERENCE", "TEMPO",
-            "3S LOOP", "SCENES A-D", "GENERAL", "", "40 SLOTS",
+            "3S LOOP", "SCENES A-D", "GENERAL", "", "80 SLOTS",
             "", "PRESET NAME", "5-BAND", "ORDERED",
             "BLE / FOOTSWITCH", "ABOUT"
         };
@@ -2943,10 +3662,14 @@ static void render_home(void)
     models[4] = preset->fx.mod_model == FLIP_MOD_CHORUS ? "CHOR" :
                 preset->fx.mod_model == FLIP_MOD_TREMOLO ? "TREM" :
                 preset->fx.mod_model == FLIP_MOD_FLANGER ? "FLANGE" :
+                preset->fx.mod_model == FLIP_MOD_VIBRATO ? "VIBRA" :
+                preset->fx.mod_model == FLIP_MOD_AUTO_WAH ? "WAH" :
                 mod_model_name(preset->fx.mod_model);
     models[5] = preset->fx.cab_model == FLIP_CAB_IR ? "IR" :
                 cab_model_name(preset->fx.cab_model);
     models[6] = preset->fx.delay_model == 3 ? "PING" :
+                preset->fx.delay_model == FLIP_DELAY_DUCKING ? "DUCK" :
+                preset->fx.delay_model == FLIP_DELAY_MODULATED ? "MOD" :
                 delay_model_name(preset->fx.delay_model);
     models[7] = reverb_model_name(preset->fx.reverb_model);
     /* Geometry from the CSS at 240: pad 12, io-tag 20, gaps 2,
@@ -3236,7 +3959,9 @@ static void render_model(void)
     };
     static const char *mod_desc[FLIP_MOD_MODEL_COUNT] = {
         "Stereo detune sweep", "Allpass phase sweep",
-        "LFO volume pulse", "Short comb sweep"
+        "LFO volume pulse", "Short comb sweep",
+        "Full-wet pitch wobble", "Rotating speaker swirl",
+        "Envelope filter sweep"
     };
     static const char *cab_desc[FLIP_CAB_MODEL_COUNT] = {
         "Balanced 2x12 FIR", "Dark tight 1x12 FIR",
@@ -3256,11 +3981,16 @@ static void render_model(void)
     };
     static const char *delay_desc[FLIP_DELAY_MODEL_COUNT] = {
         "Clean ping-pong taps", "Dark feedback repeats",
-        "Saturated tape repeats", "Full left-right bounce"
+        "Saturated tape repeats", "Full left-right bounce",
+        "Repeats duck under playing", "Dotted rhythm taps",
+        "Half and full dual taps", "Backwards segment repeats",
+        "Chorused modulated repeats"
     };
     static const char *reverb_desc[FLIP_REVERB_MODEL_COUNT] = {
         "Long hall tail", "Short room tail",
-        "Bright plate tail", "Spring tank character"
+        "Bright plate tail", "Spring tank character",
+        "Slow-attack swell tail", "Octave sheen tail",
+        "Very long dark cloud"
     };
     const flip_preset_t *preset = flip_app_current_preset();
     char buf[48];
@@ -3594,9 +4324,11 @@ static void render_looper(void)
     render_footer("**push** rec/play", "**L/R** speed \xC2\xB7 **L+R** stop");
 }
 
-/* SCENE (mockup): 2x2 cards. Scene selection is stub state and
- * morph is PARKED (Pedro's call): labeled as such, the encoder
- * percent is shown but interpolates nothing. */
+/* SCENE (mockup): 2x2 cards over the real A-D snapshots.
+ * ACTIVE = live scene, SAVED = enabled snapshot, EMPTY = first
+ * visit clones the live sound. Each card shows its snapshot's
+ * drive/master. Morph A->B is PARKED (Pedro's call): labeled as
+ * such, the encoder percent is shown but interpolates nothing. */
 static void render_scene(void)
 {
     char buf[40];
@@ -3613,20 +4345,26 @@ static void render_scene(void)
         snprintf(buf, sizeof(buf), "%c", 'A' + i);
         ui_text(x + 8, y + 26, &FONT_ARCH600_20, buf,
                 sel ? UI_COL_TEAL : UI_COL_DIM, 0);
-        if (sel)
-            ui_text_right(x + 99, y + 14, &FONT_PLEX500_9, "ACTIVE",
-                          UI_COL_TEAL);
+        ui_text_right(x + 99, y + 14, &FONT_PLEX500_9,
+                      sel ? "ACTIVE" :
+                      flip_app_scene_enabled(i) ? "SAVED" : "EMPTY",
+                      sel ? UI_COL_TEAL : UI_COL_DIM);
+        const flip_fx_params_t *sp = flip_app_scene_params(i);
         snprintf(buf, sizeof(buf), "Snapshot %c", 'A' + i);
         ui_text(x + 8, y + 48, &FONT_ARCH400_9, buf, UI_COL_DIM, 0);
-        ui_text(x + 8, y + 58, &FONT_ARCH400_9, "Morph parked",
-                UI_COL_DIM, 0);
+        if (flip_app_scene_enabled(i))
+            snprintf(buf, sizeof(buf), "DRV %u VOL %u",
+                     sp->drive, sp->master);
+        else
+            snprintf(buf, sizeof(buf), "Clones live");
+        ui_text(x + 8, y + 58, &FONT_ARCH400_9, buf, UI_COL_DIM, 0);
     }
     ui_text(12, 194, &FONT_ARCH500_9, "MORPH A\xE2\x86\x92" "B",
             UI_COL_DIM, 0);
     ui_text_right(228, 194, &FONT_PLEX500_9, "PARKED", UI_COL_AMBER);
     ui_bar(12, 200, FB_W - 24, 4, ui_stub.morph_pct, UI_COL_EDGE);
-    render_footer("**L/R** scene \xC2\xB7 **enc** morph",
-                  "**HOME** menu");
+    render_footer("**L/R** scene \xC2\xB7 **push** next",
+                  "**PARA** snapshot \xC2\xB7 **HOME** menu");
 }
 
 /* SETTINGS (mockup .set-row): name + sub-description, mono
@@ -3906,15 +4644,19 @@ static void render_global_eq(void)
 
 
 /* CONNECT / SYSTEM (mockup system, settings-style rows).
- * CONNECT is honest about the radio: the BLE-MIDI packet
- * decoder is real and fed by a virtual peer in the emulator,
- * but there is no chip BLE stack yet, so the radio row says
- * UNVERIFIED and nothing claims a connection. Footswitch rows
- * edit the persisted Chocolate Plus assignment (slot 125);
- * scene actions carry * (stub selection, morph parked).
- * SYSTEM is scroll-only status: build hash, bank journal,
- * battery EST/--% (stock scale), flash LOCKED (no chip write
- * path proven; backup goes through the editor protocol). */
+ * CONNECT shows the real BLE endpoint state (flip_ble_app):
+ * the peripheral, GATT BLE-MIDI server and bond journal
+ * (slot 124) live in the app, but the AC791N HAL refuses
+ * every transmission, so on chip the radio row says
+ * RF UNVERIF and nothing claims advertising or a connection
+ * that never happened; on the host loopback it shows
+ * CONNECTED/ENCRYPTED with the negotiated PHY/DLE/CSA.
+ * Footswitch rows edit the persisted Chocolate Plus
+ * assignment (slot 125); scene A-D actions apply snapshots
+ * (morph parked). SYSTEM is scroll-only status: build hash,
+ * bank journal, battery EST/--% (stock scale), flash LOCKED
+ * (no chip write path proven; backup goes through the
+ * editor protocol). */
 #ifndef FLIP_GIT_HASH
 #define FLIP_GIT_HASH "unknown"
 #endif
@@ -3952,29 +4694,80 @@ static void render_connect(void)
 {
     static const char *names[FLIP_CONNECT_COUNT] = {
         "BLE RADIO", "BLE-MIDI", "FOOT A", "FOOT B", "FOOT C",
-        "FOOT D", "EXPRESSION", "USB", "BLE RX"
+        "FOOT D", "HOLD A", "HOLD B", "HOLD C", "HOLD D",
+        "EXPRESSION", "EXP CAL", "EXP CURVE", "USB",
+        "USB HOST", "BLE RX"
     };
-    static const char *subs[FLIP_CONNECT_COUNT] = {
-        "No chip stack yet", "Decoder, virtual peer",
-        "Chocolate Plus CC20", "Chocolate Plus CC21",
-        "Chocolate Plus CC22", "Chocolate Plus CC23",
-        "Pedal to parameter", "USB-MIDI + audio",
-        "Packets / malformed"
+    static const char *subs_fixed[FLIP_CONNECT_COUNT] = {
+        "", "", "Tap CC20", "Tap CC21", "Tap CC22", "Tap CC23",
+        "Hold 600ms CC20", "Hold 600ms CC21",
+        "Hold 600ms CC22", "Hold 600ms CC23",
+        "Pedal to parameter", "Push: heel, toe, push",
+        "Response curve", "USB-MIDI + audio",
+        "OTG facts UNVERIFIED", "Packets / malformed"
     };
-    char values[FLIP_CONNECT_COUNT][20];
+    const flip_ble_app_status_t *ble = flip_ble_app_status();
+    char radio_sub[40], midi_sub[32];
+    snprintf(radio_sub, sizeof(radio_sub),
+             "Bonds %u, %s, PHY 1M, %u oct",
+             ble->bond_count, ble->csa2 ? "CSA#2" : "CSA#1",
+             ble->max_tx_octets);
+    snprintf(midi_sub, sizeof(midi_sub), "%s",
+             ble->state == FLIP_BLE_APP_ENCRYPTED
+                 ? "Encrypted, Chocolate ready"
+             : ble->state == FLIP_BLE_APP_CONNECTED
+                 ? "Connected, not encrypted"
+             : ble->have_rng ? "Waiting for peer"
+                             : "No RNG wired yet");
+    const char *subs[FLIP_CONNECT_COUNT];
+    for (int i = 0; i < FLIP_CONNECT_COUNT; i++)
+        subs[i] = subs_fixed[i];
+    subs[0] = radio_sub;
+    subs[1] = midi_sub;
+    /* static: 16 rows x 20 B would bust the 512 B stack
+     * budget; render is main-loop only, never reentrant. */
+    static char values[FLIP_CONNECT_COUNT][20];
     const flip_ble_midi_stats_t *st = flip_ble_midi_stats();
-    snprintf(values[0], 20, "UNVERIFIED");
-    snprintf(values[1], 20, "READY");
-    for (int i = 0; i < FLIP_FOOTSWITCH_COUNT; i++)
+    snprintf(values[0], 20, "%s", flip_ble_app_state_name());
+    snprintf(values[1], 20, "%s",
+             ble->state == FLIP_BLE_APP_ENCRYPTED ? "ENCRYPTED"
+             : ble->state == FLIP_BLE_APP_CONNECTED
+                 ? "CONNECTED" : "WAIT PEER");
+    for (int i = 0; i < FLIP_FOOTSWITCH_COUNT; i++) {
         snprintf(values[2 + i], 20, "%s",
                  flip_app_footswitch_action_name(
                      footswitch_cfg.action[i]));
+        snprintf(values[6 + i], 20, "%s",
+                 flip_app_footswitch_action_name(
+                     footswitch_cfg.hold_action[i]));
+    }
     const flip_param_meta_t *m =
         flip_param_meta(footswitch_cfg.expr_pid);
-    snprintf(values[6], 20, "CC%u %s", footswitch_cfg.expr_cc,
+    snprintf(values[10], 20, "CC%u %s", footswitch_cfg.expr_cc,
              m ? m->name : "?");
-    snprintf(values[7], 20, "%s", usb_state_name());
-    snprintf(values[8], 20, "%u/%u", (unsigned)st->rx_packets,
+    if (expr_cal_stage == 1)
+        snprintf(values[11], 20, "HEEL %d", expr_raw);
+    else if (expr_cal_stage == 2)
+        snprintf(values[11], 20, "TOE %d", expr_raw);
+    else
+        snprintf(values[11], 20, "%u-%u %d%%",
+                 footswitch_cfg.expr_min, footswitch_cfg.expr_max,
+                 (int)(expr_permille / 10u));
+    snprintf(values[12], 20, "%s",
+             footswitch_cfg.expr_curve == FLIP_EXPR_CURVE_SOFT
+                 ? "SOFT"
+             : footswitch_cfg.expr_curve == FLIP_EXPR_CURVE_EXP
+                 ? "EXP" : "LINEAR");
+    snprintf(values[13], 20, "%s", usb_state_name());
+    /* Host role is gated on hardware facts nobody has traced
+     * yet (flip_usb_host.h): GATED until bring-up supplies
+     * them, never a faked host state. */
+    snprintf(values[14], 20, "%s",
+             flip_usb_host_blockers() ? "GATED"
+                                      : flip_usb_role_name(
+                                            flip_usb_host_status()
+                                                ->role));
+    snprintf(values[15], 20, "%u/%u", (unsigned)st->rx_packets,
              (unsigned)st->malformed);
     render_info_rows(names, subs, values, FLIP_CONNECT_COUNT,
                      ui_stub.connect_sel, ui_stub.connect_edit);
@@ -3985,13 +4778,14 @@ static void render_connect(void)
 static void render_system(void)
 {
     static const char *names[FLIP_SYSTEM_COUNT] = {
-        "VERSION", "PRESET", "BANK", "BATTERY", "FLASH",
-        "BACKUP", "BLE RADIO", "USB"
+        "VERSION", "PRESET", "BANK", "BATTERY", "POWER",
+        "FLASH", "BACKUP", "BLE RADIO", "USB"
     };
     static const char *subs_fixed[FLIP_SYSTEM_COUNT] = {
         "FLIPSIDE build", "", "", "Stock scale estimate",
+        "Charge trend + USB model",
         "No chip write proven", "Editor chunked records",
-        "Decoder only, no stack", "USB-MIDI + audio"
+        "Endpoint in app, RF unverif", "USB-MIDI + audio"
     };
     char bank_sub[32];
     char batt_sub[32];
@@ -4016,10 +4810,17 @@ static void render_system(void)
              FLIP_USER_PRESET_COUNT);
     snprintf(values[2], 20, "%s", bank_open ? "OPEN" : "CLOSED");
     battery_value(values[3], 20);
-    snprintf(values[4], 20, "LOCKED");
-    snprintf(values[5], 20, "READY");
-    snprintf(values[6], 20, "UNVERIFIED");
-    snprintf(values[7], 20, "%s", usb_state_name());
+    {
+        const flip_power_status_t *pw = flip_power_status();
+        snprintf(values[4], 20, "%s",
+                 pw->state != FLIP_POWER_ACTIVE
+                     ? flip_power_state_name(pw->state)
+                     : flip_power_charge_name(pw->charge));
+    }
+    snprintf(values[5], 20, "LOCKED");
+    snprintf(values[6], 20, "READY");
+    snprintf(values[7], 20, "%s", flip_ble_app_state_name());
+    snprintf(values[8], 20, "%s", usb_state_name());
     render_info_rows(names, subs_p, values, FLIP_SYSTEM_COUNT,
                      ui_stub.system_sel, false);
     render_footer("**enc** scroll", "**HOME** menu");
@@ -4113,9 +4914,48 @@ int flip_app_main_iter(void)
         (int32_t)(fs_save_deadline_ms - flip_hal_ms()) <= 0)
         (void)flip_app_footswitch_save();
 
+    flip_app_footswitch_poll(flip_hal_ms());
+    flip_ble_app_poll(flip_hal_ms());
     uint32_t buttons = flip_hal_read_buttons();
     int32_t enc = flip_hal_read_encoder_delta();
     flip_app_handle_input(buttons, enc);
+
+    /* Power model (flip_power.h) on the battery cadence:
+     * charging trend, idle dim/sleep, low-battery save. The
+     * app owns the actions the events ask for. Activity is
+     * panel input or real input signal (peak above ~-30 dBFS
+     * of the Q21 meter scale), so playing never sleeps. */
+    {
+        uint32_t now = flip_hal_ms();
+        if (!power_seen ||
+            (uint32_t)(now - power_last_ms) >= 250u) {
+            power_seen = true;
+            power_last_ms = now;
+            flip_usb_state_t us = flip_hal_usb_state();
+            flip_power_input_t pin;
+            pin.now_ms = now;
+            pin.battery = flip_battery_status();
+            pin.usb = us == FLIP_USB_CONFIGURED
+                          ? FLIP_POWER_USB_CONFIGURED
+                          : us == FLIP_USB_ATTACHED
+                                ? FLIP_POWER_USB_ATTACHED
+                                : FLIP_POWER_USB_OFF;
+            pin.activity = buttons != 0 || enc != 0 ||
+                           flip_fx.peak_in > (1 << 16);
+            pin.preset_dirty = preset_dirty;
+            pin.streaming = flip_usb_audio_capture_streaming() ||
+                            flip_usb_audio_playback_streaming();
+            uint32_t ev = flip_power_tick(&pin);
+            if (ev & FLIP_POWER_EV_SAVE_PRESET)
+                flip_power_save_done(flip_app_save_preset() == 0);
+            if (ev & FLIP_POWER_EV_DIM)
+                (void)flip_lcd_backlight(15);
+            if (ev & (FLIP_POWER_EV_UNDIM | FLIP_POWER_EV_WAKE))
+                (void)flip_lcd_backlight(ui_stub.brightness);
+            if (ev & FLIP_POWER_EV_SLEEP_ENTER)
+                (void)flip_lcd_backlight(0);
+        }
+    }
 
     /* Overlay expiry: unsigned-delta deadline check. Remaining
      * time wraps to a huge value once the deadline passes, so
@@ -4138,7 +4978,10 @@ int flip_app_main_iter(void)
         bool streaming = flip_usb_audio_capture_streaming() ||
                          flip_usb_audio_playback_streaming();
         uint32_t now = flip_hal_ms();
-        if (!streaming || buttons != 0 || enc != 0 ||
+        if (flip_power_status()->state == FLIP_POWER_SLEEP) {
+            /* Blank panel, muted output; input above still
+             * polls for wake every iteration. */
+        } else if (!streaming || buttons != 0 || enc != 0 ||
             (uint32_t)(now - last_render_ms) >= 200u) {
             flip_app_render_ui();
             last_render_ms = now;

@@ -84,6 +84,8 @@ int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
 { (void)cb; (void)user_data; (void)sample_rate; (void)block_size; return 0; }
 int flip_audio_start(void) { return 0; }
 flip_usb_state_t flip_hal_usb_state(void) { return FLIP_USB_OFF; }
+bool flip_hal_last_crash(flip_crash_info_t *out)
+{ (void)out; return false; }
 void flip_hal_usb_poll(void) {}
 bool flip_hal_usb_needs_service(void) { return false; }
 void flip_audio_stop(void) {}
@@ -671,7 +673,8 @@ int main(void)
         CHECK(nonzero && half_ok,
               "pot trim scales output by exactly pot/1000");
         CHECK(!flip_app_preset_dirty() &&
-              flip_master_volume == 800,
+              flip_master_volume ==
+                  (uint32_t)flip_app_current_preset()->fx.master * 10u,
               "pot trim leaves preset MASTER untouched");
         /* Deadband + expiry on the stub clock. */
         stub_volume = 512; /* +12 from accepted 500 */
@@ -691,8 +694,10 @@ int main(void)
         (void)flip_app_main_iter();
         CHECK(!flip_app_overlay_visible(), "overlay hidden at +1200 ms");
         /* VOL+/- overlay shows preset master percent. */
+        uint32_t master_before = flip_master_volume;
         tap_btn(FLIP_BTN_PLUS);
-        CHECK(flip_app_overlay_visible() && flip_master_volume == 850,
+        CHECK(flip_app_overlay_visible() &&
+              flip_master_volume == master_before + 50,
               "VOL+ shows overlay, master +5");
         stub_ms += 1200;
         (void)flip_app_main_iter();
@@ -1089,6 +1094,89 @@ int main(void)
             for (int b = a + 1; b < FLIP_CAB_MODEL_COUNT; b++)
                 if (cab_sig[a] == cab_sig[b]) cab_distinct = false;
         CHECK(cab_distinct, "all cab models sound distinct");
+        /* Pairwise distinctness, not just unequal energy: render
+         * a 1 s multi-sine probe through every amp model
+         * (DRIVE+AMP) and every cab model (CAB only, IR with
+         * nothing loaded = its neutral guard voicing) and
+         * require the gain-normalized difference between any
+         * two models to exceed 7% of RMS. Measured minimum at
+         * introduction: 8.8% (amp WARM/JAZZ, cab 4X12/MODERN);
+         * before the voicing separation pass it was 6.9% amp /
+         * 5.2% cab, and IR-without-IR was an exact duplicate
+         * of 2X12. Legacy amp IDs 0..5 and cab IDs 0..2 are
+         * bit-unchanged; only appended voicings moved. */
+        {
+            enum { PROBE_N = 44118, PROBE_SKIP = 2048 };
+            static int16_t probe_in[PROBE_N];
+            static int16_t probe_out[FLIP_CAB_MODEL_COUNT][PROBE_N];
+            static int16_t probe_r[PROBE_N];
+            for (int i = 0; i < PROBE_N; i++) {
+                double t = (double)i / 44118.0;
+                double env = exp(-t * 1.5) * 0.7 + 0.3;
+                double v = 0.35 * sin(2.0 * 3.14159265 * 82.4 * t) +
+                           0.25 * sin(2.0 * 3.14159265 * 164.8 * t) +
+                           0.18 * sin(2.0 * 3.14159265 * 440.0 * t) +
+                           0.12 * sin(2.0 * 3.14159265 * 1320.0 * t) +
+                           0.08 * sin(2.0 * 3.14159265 * 3520.0 * t) +
+                           0.05 * sin(2.0 * 3.14159265 * 6600.0 * t);
+                if (i % 11029 < 200) v *= 1.5;
+                probe_in[i] = (int16_t)(v * env * 14000.0);
+            }
+            for (int mode = 0; mode < 2; mode++) {
+                int count = mode ? FLIP_CAB_MODEL_COUNT
+                                 : FLIP_AMP_MODEL_COUNT;
+                for (int m = 0; m < count; m++) {
+                    flip_fx_params_t pp;
+                    memset(&pp, 0, sizeof(pp));
+                    pp.input_gain = 50; pp.drive = 50; pp.master = 80;
+                    pp.bass = pp.mid = pp.treble = 50;
+                    pp.eq_low = pp.eq_mid = pp.eq_high = 50;
+                    pp.delay_ms = 380;
+                    for (int i = 0; i < 8; i++) pp.order[i] = (uint8_t)i;
+                    if (mode == 0) {
+                        pp.enabled = FLIP_FX_DRIVE | FLIP_FX_AMP;
+                        pp.drive_model = FLIP_DRIVE_OD;
+                        pp.amp_model = (uint8_t)m;
+                    } else {
+                        pp.enabled = FLIP_FX_CAB;
+                        pp.cab_model = (uint8_t)m;
+                    }
+                    flip_fx_init(&cabfx, &pp);
+                    for (int off = 0; off < PROBE_N; off += 1024) {
+                        int n = PROBE_N - off > 1024
+                                    ? 1024 : PROBE_N - off;
+                        flip_fx_process(&cabfx, probe_in + off,
+                                        probe_in + off,
+                                        probe_out[m] + off,
+                                        probe_r + off, (uint32_t)n);
+                    }
+                }
+                double min_norm = 1e9;
+                for (int a = 0; a < count; a++)
+                    for (int b2 = a + 1; b2 < count; b2++) {
+                        double sa = 0, sb = 0, sab = 0;
+                        for (int i = PROBE_SKIP; i < PROBE_N; i++) {
+                            double x = probe_out[a][i];
+                            double y = probe_out[b2][i];
+                            sa += x * x; sb += y * y; sab += x * y;
+                        }
+                        double scale = sab / sb;
+                        double sd = 0;
+                        for (int i = PROBE_SKIP; i < PROBE_N; i++) {
+                            double e = probe_out[a][i] -
+                                       scale * probe_out[b2][i];
+                            sd += e * e;
+                        }
+                        double norm = sqrt(sd / sa);
+                        if (norm < min_norm) min_norm = norm;
+                    }
+                printf("distinctness %s: min pairwise gain-normalized "
+                       "diff %.3f\n", mode ? "cab" : "amp", min_norm);
+                CHECK(min_norm > 0.07,
+                      mode ? "cab models pairwise distinct >7%"
+                           : "amp models pairwise distinct >7%");
+            }
+        }
     }
 
     /* ---- Storage base: atomic NOR records + fault injection ---- */
@@ -1231,9 +1319,14 @@ int main(void)
         msg.cmd = FLIP_CMD_GET_PARAM; msg.len = 2;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
               out[2] == FLIP_CAB_1X12, "editor GET_PARAM reads back");
-        msg.cmd = 0x60; /* unassigned */ msg.len = 0;
+        msg.cmd = 0x68; /* unassigned */ msg.len = 0;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
               rc == FLIP_CMD_ERROR, "editor unknown cmd -> ERROR");
+        /* Telemetry (block J) rides the editor dispatch. */
+        msg.cmd = FLIP_CMD_TLM_INFO; msg.len = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 21 &&
+              rc == FLIP_CMD_RESPONSE && out[0] == 1,
+              "editor telemetry INFO responds");
         /* IR upload in two chunks + commit. */
         static const int16_t irt[6] = {12000, 6000, 3000, 1500, 700, 300};
         for (int chunk = 0; chunk < 2; chunk++) {
@@ -1247,8 +1340,10 @@ int main(void)
         }
         msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
         msg.payload[0] = 6; msg.payload[1] = 0;
-        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
-              flip_fx_ir_len(&flip_fx) == 6, "editor IR commit loads");
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 3 &&
+              out[0] == 6 && out[2] == 1 &&
+              flip_fx_ir_len(&flip_fx) == 6,
+              "editor IR commit loads + persists (slot 123)");
         msg.cmd = FLIP_CMD_IR_COMMIT;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
               rc == FLIP_CMD_ERROR, "editor IR commit without stage errors");
@@ -1693,6 +1788,54 @@ int main(void)
         flip_battery_feed(2000);
         CHECK(flip_battery_status()->percent == 50,
               "battery reseeds on next valid sample");
+        /* Exhaustive full-range invariants (every valid raw
+         * count, unverified and verified): zone/fill/estimate
+         * monotone, estimate inside its interval, formatted
+         * value never an unlabelled percent while unverified,
+         * percent monotone and in range while verified. */
+        {
+            bool ok = true;
+            int prev_fill = -1, prev_est = -1;
+            for (int raw = 1; raw < 4095; raw++) {
+                char value[12];
+                flip_battery_reset();
+                flip_battery_feed(raw);
+                b = flip_battery_status();
+                flip_battery_format_value(b, value, sizeof(value));
+                ok = ok && b->percent == -1 &&
+                     b->state == FLIP_BATTERY_UNKNOWN &&
+                     b->fill_permille >= prev_fill &&
+                     b->fill_permille >= 0 &&
+                     b->fill_permille <= 1000 &&
+                     (b->est_percent < 0 ||
+                      (b->est_percent >= prev_est &&
+                       b->est_lo <= b->est_percent &&
+                       b->est_percent <= b->est_hi &&
+                       value[0] == '~')) &&
+                     (b->est_percent >= 0 ||
+                      strcmp(value, "--%") == 0);
+                if (b->est_percent >= 0) prev_est = b->est_percent;
+                prev_fill = b->fill_permille;
+            }
+            CHECK(ok, "battery exhaustive unverified sweep invariants");
+            flip_battery_cal_t vcal = {1000, 3000, true};
+            ok = true;
+            int prev_pct = -1;
+            for (int raw = 1; raw < 4095; raw++) {
+                flip_battery_set_calibration(&vcal);
+                flip_battery_feed(raw);
+                b = flip_battery_status();
+                ok = ok && b->percent >= prev_pct &&
+                     b->percent >= 0 && b->percent <= 100 &&
+                     b->fill_permille == b->percent * 10 &&
+                     b->est_percent == -1 &&
+                     b->confidence == FLIP_BATTERY_CONF_VERIFIED;
+                prev_pct = b->percent;
+            }
+            CHECK(ok && prev_pct == 100,
+                  "battery exhaustive verified sweep invariants");
+            flip_battery_reset();
+        }
         /* UI state: simulated ADC through the real app path
          * (main_iter samples adc[3]). Shipped default: percent
          * unknown, shell fill on the stock scale — empty/amber
@@ -1977,9 +2120,10 @@ int main(void)
         flip_proto_msg_t msg; uint8_t rc, out[160];
         memset(&msg, 0, sizeof(msg));
         msg.cmd = FLIP_CMD_GET_FOOTSWITCH;
-        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 7 &&
-              out[0] == FLIP_FS_PRESET_PREV && out[4] == 11,
-              "editor GET_FOOTSWITCH");
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 15 &&
+              out[0] == FLIP_FS_PRESET_PREV && out[4] == 11 &&
+              out[11] == 0 && out[12] == 127,
+              "editor GET_FOOTSWITCH (15 B, cal defaults)");
         msg.cmd = FLIP_CMD_SET_FOOTSWITCH; msg.len = 7;
         msg.payload[0] = FLIP_FS_SCENE_A;
         msg.payload[1] = FLIP_FS_SCENE_B;
@@ -1987,8 +2131,8 @@ int main(void)
         msg.payload[3] = FLIP_FS_MUTE;
         msg.payload[4] = 11;
         msg.payload[5] = FLIP_PID_DRIVE; msg.payload[6] = 0;
-        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 7 &&
-              rc == FLIP_CMD_RESPONSE, "editor SET_FOOTSWITCH applies");
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 15 &&
+              rc == FLIP_CMD_RESPONSE, "editor SET_FOOTSWITCH legacy 7 B");
         msg.payload[0] = 99; /* invalid action */
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
               rc == FLIP_CMD_ERROR, "editor SET_FOOTSWITCH rejects action");
@@ -2002,11 +2146,14 @@ int main(void)
               fs->expr_pid == FLIP_PID_DRIVE &&
               flip_app_expression_assign() == FLIP_PID_DRIVE,
               "footswitch persists across reboot (slot 125)");
-        /* Scene A/B: stub selection only. */
+        /* Scene A/B: real snapshot apply (B clones live first). */
         flip_app_midi_cc(21, 127);
-        CHECK(flip_app_ui_stub()->scene == 1, "footswitch scene B stub");
+        CHECK(flip_app_scene_active() == 1 &&
+              flip_app_scene_enabled(1),
+              "footswitch scene B applies snapshot");
         flip_app_midi_cc(20, 127);
-        CHECK(flip_app_ui_stub()->scene == 0, "footswitch scene A stub");
+        CHECK(flip_app_scene_active() == 0,
+              "footswitch scene A applies snapshot");
         /* Bypass = dry, mute = silence (runtime, preset intact). */
         stub_volume = 1000;
         flip_app_main_iter(); /* adopt unity pot trim */
@@ -2164,13 +2311,14 @@ int main(void)
         flip_footswitch_t cfg = *flip_app_footswitch();
         cfg.action[2] = FLIP_FS_MUTE;
         (void)flip_app_footswitch_set(&cfg, true);
-        /* Manifest v2: kinds 0, 79, 80, 81, 82 present. */
+        /* Manifest v2: kinds 0, 79, 80, 81, 82 present; the IR
+         * kind 83 is absent (no IR committed on this flash). */
         msg.cmd = FLIP_CMD_BACKUP; msg.len = 1; msg.payload[0] = 0;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 16 &&
-              out[1] == 2 && out[2] == 83 && out[3] == 128 &&
+              out[1] == 2 && out[2] == 84 && out[3] == 128 &&
               (out[5] & 1) && !(out[5] & (1u << 5)) &&
-              (out[14] & 0x80) && (out[15] & 0x07) == 0x07,
-              "backup v2 manifest: 83 records incl P80+globals");
+              (out[14] & 0x80) && (out[15] & 0x0F) == 0x07,
+              "backup v2 manifest: 84 records incl P80+globals");
         static uint8_t backup_buf[5][FLIP_PRESET_SERIAL_SIZE];
         static const uint8_t kinds[5] = { 0, 79, 80, 81, 82 };
         uint32_t crcs[5];
@@ -2285,7 +2433,7 @@ int main(void)
         CHECK(legacy_ok &&
               strcmp(flip_app_current_preset()->name, "CLOUD CHORUS") == 0,
               "restore v1 kind 40 -> EQ, P41 factory untouched");
-        /* Full 83-record v2 manifest in two proto-sized batches. */
+        /* Full 84-record v2 manifest in two proto-sized batches. */
         msg.payload[0] = 4; msg.payload[1] = 42;
         for (int k = 0; k < 42; k++) {
             msg.payload[2 + 6 * k] = (uint8_t)k;
@@ -2296,19 +2444,19 @@ int main(void)
         bool batch_ok =
             flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
             out[1] == 42;
-        msg.payload[0] = 5; msg.payload[1] = 41;
-        for (int k = 0; k < 41; k++) {
+        msg.payload[0] = 5; msg.payload[1] = 42;
+        for (int k = 0; k < 42; k++) {
             msg.payload[2 + 6 * k] = (uint8_t)(42 + k);
             msg.payload[3 + 6 * k] = 0;
             memset(msg.payload + 4 + 6 * k, 0, 4);
         }
-        msg.len = 2 + 6 * 41;
+        msg.len = 2 + 6 * 42;
         batch_ok = batch_ok &&
             flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
-            out[1] == 83;
+            out[1] == 84;
         msg.payload[0] = 3; msg.len = 1;
         (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
-        CHECK(batch_ok, "restore v2 manifest batches to 83 records");
+        CHECK(batch_ok, "restore v2 manifest batches to 84 records");
         /* Corrupt chunk: CRC mismatch rejected, nothing written. */
         msg.payload[0] = 0; msg.payload[1] = 1;
         msg.payload[2] = (uint8_t)(0 | (1u << 6));
@@ -2366,6 +2514,462 @@ int main(void)
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
               rc == FLIP_CMD_ERROR, "restore chunk without session errors");
         go_home();
+        stub_flash_reset();
+        flip_app_init();
+    }
+
+    /* ---- Scenes A-D + IR persistence + editor SET_PRESET ---- */
+    {
+        stub_flash_reset();
+        flip_app_init();
+        flip_proto_msg_t msg; uint8_t rc, out[160];
+        memset(&msg, 0, sizeof(msg));
+        /* Factory preset: A enabled (= base), B-D empty. */
+        CHECK(flip_app_scene_active() == 0 &&
+              flip_app_scene_enabled(0) &&
+              !flip_app_scene_enabled(1) &&
+              !flip_app_scene_enabled(2) &&
+              !flip_app_scene_enabled(3) &&
+              flip_app_current_preset()->fx.drive == 25 &&
+              !flip_app_preset_dirty(),
+              "scene A is the base, B-D empty on factory preset");
+        CHECK(flip_app_scene_select(4) == -1 &&
+              flip_app_scene_capture(9) == -1 &&
+              flip_app_scene_params(4) == NULL &&
+              !flip_app_scene_enabled(4),
+              "scene API rejects out-of-range scenes");
+        /* First select of B clones the live sound and dirties;
+         * edits then belong to B. */
+        CHECK(flip_app_scene_select(1) == 0 &&
+              flip_app_scene_active() == 1 &&
+              flip_app_scene_enabled(1) &&
+              flip_app_current_preset()->fx.drive == 25 &&
+              flip_app_preset_dirty(),
+              "scene B first select clones live, marks dirty");
+        flip_app_edit_param(+41); /* DRIVE selected at boot: 25->66 */
+        CHECK(flip_app_scene_select(0) == 0 &&
+              flip_app_current_preset()->fx.drive == 25 &&
+              flip_fx.params.drive == 25,
+              "scene A restores base params into preset + DSP");
+        CHECK(flip_app_scene_select(1) == 0 &&
+              flip_app_current_preset()->fx.drive == 66,
+              "scene B edit survives switching away and back");
+        /* Capture live (B, drive 66) into C without switching,
+         * then diverge C; D clones C on first select. */
+        CHECK(flip_app_scene_capture(2) == 0 &&
+              flip_app_scene_active() == 1 &&
+              flip_app_scene_params(2)->drive == 66,
+              "scene capture snapshots live into C, no switch");
+        (void)flip_app_scene_select(2);
+        flip_app_edit_param(-16); /* C drive 66 -> 50 */
+        CHECK(flip_app_scene_select(3) == 0 &&
+              flip_app_current_preset()->fx.drive == 50 &&
+              flip_app_scene_select(0) == 0 &&
+              flip_app_current_preset()->fx.drive == 25,
+              "scene D clones live, A still the base");
+        /* Delay tail keeps ringing across a scene switch. */
+        msg.cmd = FLIP_CMD_SET_PARAM; msg.len = 6;
+        msg.payload[0] = FLIP_PID_DELAY_MIX; msg.payload[1] = 0;
+        msg.payload[2] = 90;
+        msg.payload[3] = msg.payload[4] = msg.payload[5] = 0;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        static int16_t inb[FLIP_BLOCK_SIZE], olb[FLIP_BLOCK_SIZE],
+                       orb[FLIP_BLOCK_SIZE];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) inb[i] = 12000;
+        for (int b = 0; b < 30; b++)
+            flip_app_process_block(inb, inb, olb, orb,
+                                   FLIP_BLOCK_SIZE);
+        memset(inb, 0, sizeof(inb));
+        (void)flip_app_scene_select(1); /* switch mid-tail */
+        int tail_peak = 0;
+        for (int b = 0; b < 40; b++) {
+            flip_app_process_block(inb, inb, olb, orb,
+                                   FLIP_BLOCK_SIZE);
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                int v = olb[i] < 0 ? -olb[i] : olb[i];
+                if (v > tail_peak) tail_peak = v;
+            }
+        }
+        CHECK(tail_peak > 0, "delay tail survives scene switch");
+        /* Save + reboot: snapshots persist, load starts on A
+         * clean, switching enabled scenes dirties nothing. */
+        CHECK(flip_app_save_preset() == 0, "scene preset saves");
+        flip_app_init();
+        CHECK(flip_app_scene_active() == 0 &&
+              !flip_app_preset_dirty() &&
+              flip_app_current_preset()->fx.drive == 25 &&
+              flip_app_scene_enabled(1) &&
+              flip_app_scene_enabled(2) &&
+              flip_app_scene_enabled(3) &&
+              flip_app_scene_params(1)->drive == 66 &&
+              flip_app_scene_params(2)->drive == 50 &&
+              flip_app_scene_params(3)->drive == 50,
+              "scenes A-D persist across reboot, load on A");
+        (void)flip_app_scene_select(2);
+        CHECK(!flip_app_preset_dirty() &&
+              flip_app_current_preset()->fx.drive == 50,
+              "switching enabled scenes does not dirty");
+        msg.cmd = FLIP_CMD_GET_PRESET; msg.len = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out,
+                                     sizeof(out)) == 22 &&
+              out[20] == 2 && out[21] == 0x0F,
+              "GET_PRESET reports active scene + enabled mask");
+        /* Footswitch SCENE_C/D (appended action IDs). */
+        flip_footswitch_t fscfg = *flip_app_footswitch();
+        fscfg.action[0] = FLIP_FS_SCENE_C;
+        fscfg.action[1] = FLIP_FS_SCENE_D;
+        CHECK(flip_app_footswitch_set(&fscfg, true) == 0 &&
+              strcmp(flip_app_footswitch_action_name(
+                         FLIP_FS_SCENE_C), "SCENE C") == 0 &&
+              strcmp(flip_app_footswitch_action_name(
+                         FLIP_FS_SCENE_D), "SCENE D") == 0,
+              "footswitch SCENE_C/D assignable");
+        flip_app_midi_cc(21, 127); /* B switch -> scene D */
+        CHECK(flip_app_scene_active() == 3,
+              "footswitch scene D applies");
+        flip_app_midi_cc(20, 127); /* A switch -> scene C */
+        CHECK(flip_app_scene_active() == 2,
+              "footswitch scene C applies");
+
+        /* IR persistence: chunked upload of a full 128-tap IR,
+         * commit persists to spare slot 123, reboot reloads. */
+        stub_flash_reset();
+        flip_app_init();
+        CHECK(flip_app_ir_len() == 0, "no IR on fresh flash");
+        static int16_t big_ir[FLIP_IR_MAX_TAPS];
+        for (int i = 0; i < FLIP_IR_MAX_TAPS; i++)
+            big_ir[i] = (int16_t)(16000 >> (i / 16));
+        bool ir_chunks_ok = true;
+        for (int chunk = 0; chunk < 4; chunk++) {
+            msg.cmd = FLIP_CMD_IR_CHUNK; msg.len = 3 + 64;
+            msg.payload[0] = (uint8_t)(chunk * 32);
+            msg.payload[1] = 0; msg.payload[2] = 32;
+            memcpy(msg.payload + 3, big_ir + chunk * 32, 64);
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 2)
+                ir_chunks_ok = false;
+        }
+        msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
+        msg.payload[0] = (uint8_t)FLIP_IR_MAX_TAPS;
+        msg.payload[1] = 0;
+        CHECK(ir_chunks_ok &&
+              flip_app_editor_handle(&msg, &rc, out,
+                                     sizeof(out)) == 3 &&
+              out[0] == FLIP_IR_MAX_TAPS && out[2] == 1 &&
+              flip_app_ir_len() == FLIP_IR_MAX_TAPS,
+              "128-tap IR chunked commit persists");
+        flip_app_init(); /* reboot */
+        CHECK(flip_app_ir_len() == FLIP_IR_MAX_TAPS &&
+              flip_fx.ir_taps[0] != 0,
+              "persisted IR reloads at boot");
+        /* Silent staged IR rejected, old IR kept sounding. */
+        msg.cmd = FLIP_CMD_IR_CHUNK; msg.len = 3 + 8;
+        msg.payload[0] = 0; msg.payload[1] = 0; msg.payload[2] = 4;
+        memset(msg.payload + 3, 0, 8);
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
+        msg.payload[0] = 4; msg.payload[1] = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out,
+                                     sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR &&
+              flip_app_ir_len() == FLIP_IR_MAX_TAPS,
+              "silent IR commit rejected, old IR kept");
+        /* Power-cut IR commits: old (128) or new (4), never torn;
+         * a failed commit keeps the old IR live for a retry. */
+        static const int16_t small_ir[4] = { 9000, 4500, 2000, 900 };
+        static const uint32_t ir_cuts[] = { 0, 16, 128, 512, 784 };
+        bool ir_atomic = true;
+        for (size_t ci = 0;
+             ci < sizeof(ir_cuts) / sizeof(ir_cuts[0]); ci++) {
+            msg.cmd = FLIP_CMD_IR_CHUNK; msg.len = 3 + 8;
+            msg.payload[0] = 0; msg.payload[1] = 0;
+            msg.payload[2] = 4;
+            memcpy(msg.payload + 3, small_ir, 8);
+            (void)flip_app_editor_handle(&msg, &rc, out,
+                                         sizeof(out));
+            flip_bank_inject_fault(flip_app_bank(), ir_cuts[ci]);
+            msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
+            msg.payload[0] = 4; msg.payload[1] = 0;
+            int r = flip_app_editor_handle(&msg, &rc, out,
+                                           sizeof(out));
+            if (rc == FLIP_CMD_ERROR &&
+                flip_app_ir_len() != FLIP_IR_MAX_TAPS)
+                ir_atomic = false; /* old IR must keep sounding */
+            (void)r;
+            flip_app_init(); /* reboot on the cut flash */
+            uint16_t len = flip_app_ir_len();
+            if (len != FLIP_IR_MAX_TAPS && len != 4)
+                ir_atomic = false;
+            if (len == 4) { /* restore the 128-tap IR cleanly */
+                for (int chunk = 0; chunk < 4; chunk++) {
+                    msg.cmd = FLIP_CMD_IR_CHUNK; msg.len = 3 + 64;
+                    msg.payload[0] = (uint8_t)(chunk * 32);
+                    msg.payload[1] = 0; msg.payload[2] = 32;
+                    memcpy(msg.payload + 3, big_ir + chunk * 32,
+                           64);
+                    (void)flip_app_editor_handle(&msg, &rc, out,
+                                                 sizeof(out));
+                }
+                msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
+                msg.payload[0] = (uint8_t)FLIP_IR_MAX_TAPS;
+                msg.payload[1] = 0;
+                if (flip_app_editor_handle(&msg, &rc, out,
+                                           sizeof(out)) != 3)
+                    ir_atomic = false;
+            }
+        }
+        CHECK(ir_atomic,
+              "power-cut IR commits: old or new, bank usable");
+        /* Backup kind 83 carries the IR record; restore reloads. */
+        msg.cmd = FLIP_CMD_BACKUP; msg.len = 1; msg.payload[0] = 0;
+        bool ir_backup = flip_app_editor_handle(
+                             &msg, &rc, out, sizeof(out)) == 16 &&
+                         out[2] == 84 && (out[15] & 0x08) != 0;
+        static uint8_t ir_record[FLIP_PRESET_SERIAL_SIZE];
+        uint32_t ir_crc = 0;
+        msg.len = 2; msg.payload[0] = 1; msg.payload[1] = 83;
+        ir_backup = ir_backup &&
+            flip_app_editor_handle(&msg, &rc, out,
+                                   sizeof(out)) == 9 && out[2] == 1;
+        memcpy(&ir_crc, out + 3, 4);
+        for (int c = 0; c < 6; c++) {
+            msg.len = 3; msg.payload[0] = 2; msg.payload[1] = 83;
+            msg.payload[2] = (uint8_t)c;
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 132)
+                ir_backup = false;
+            memcpy(ir_record + c * 128, out + 4, 128);
+        }
+        stub_flash_reset();
+        flip_app_init();
+        ir_backup = ir_backup && flip_app_ir_len() == 0;
+        msg.cmd = FLIP_CMD_RESTORE;
+        msg.payload[0] = 4; msg.payload[1] = 1;
+        msg.payload[2] = 83; msg.payload[3] = 1;
+        memcpy(msg.payload + 4, &ir_crc, 4);
+        msg.len = 8;
+        ir_backup = ir_backup &&
+            flip_app_editor_handle(&msg, &rc, out,
+                                   sizeof(out)) == 2;
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 83;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, ir_record + c * 128, 128);
+            msg.len = 131;
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 4)
+                ir_backup = false;
+        }
+        msg.payload[0] = 2; msg.payload[1] = 83; msg.len = 2;
+        ir_backup = ir_backup &&
+            flip_app_editor_handle(&msg, &rc, out,
+                                   sizeof(out)) == 3 &&
+            out[2] == 0 &&
+            flip_app_ir_len() == FLIP_IR_MAX_TAPS;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(ir_backup, "backup/restore kind 83 round-trips IR");
+        /* Clear: commit total 0 persists a tombstone. */
+        msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
+        msg.payload[0] = 0; msg.payload[1] = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out,
+                                     sizeof(out)) == 3 &&
+              out[0] == 0 && out[2] == 1 && flip_app_ir_len() == 0,
+              "IR clear commit persists tombstone");
+        flip_app_init();
+        CHECK(flip_app_ir_len() == 0, "cleared IR stays cleared");
+        /* Corrupt IR record (valid journal, bad record CRC):
+         * boot falls back to no IR, never a torn load. */
+        msg.cmd = FLIP_CMD_IR_CHUNK; msg.len = 3 + 8;
+        msg.payload[0] = 0; msg.payload[1] = 0; msg.payload[2] = 4;
+        memcpy(msg.payload + 3, small_ir, 8);
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.cmd = FLIP_CMD_IR_COMMIT; msg.len = 2;
+        msg.payload[0] = 4; msg.payload[1] = 0;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        static uint8_t raw[FLIP_PRESET_SERIAL_SIZE];
+        bool corrupt_ok =
+            flip_bank_read(flip_app_bank(), 123, raw,
+                           sizeof(raw)) == FLIP_PRESET_SERIAL_SIZE;
+        raw[16] ^= 0xFF; /* flip a tap: record CRC now wrong */
+        corrupt_ok = corrupt_ok &&
+            flip_bank_write(flip_app_bank(), 123, raw,
+                            sizeof(raw)) == 0;
+        flip_app_init();
+        CHECK(corrupt_ok && flip_app_ir_len() == 0,
+              "corrupt IR record CRC: boot with no IR");
+
+        /* SET_PRESET: chunked whole-record write to slot 5. */
+        stub_flash_reset();
+        flip_app_init();
+        flip_preset_data_t pd;
+        memset(&pd, 0, sizeof(pd));
+        memcpy(pd.name, "EDITOR1", 8);
+        pd.fx = flip_app_current_preset()->fx;
+        pd.fx.drive = 71; pd.fx.master = 55;
+        pd.fx_b = pd.fx; pd.fx_b.drive = 73;
+        for (int i = 0; i < FLIP_SCENE_COUNT; i++)
+            pd.scenes[i] = pd.fx;
+        pd.scenes[1].drive = 72;
+        pd.scene_enabled[0] = 1; pd.scene_enabled[1] = 1;
+        static uint8_t record[FLIP_PRESET_SERIAL_SIZE];
+        bool sp_ok = flip_preset_serialize(
+                         &pd, record, sizeof(record)) ==
+                     FLIP_PRESET_SERIAL_SIZE;
+        uint32_t record_crc = flip_crc32(record, sizeof(record));
+        msg.cmd = FLIP_CMD_SET_PRESET;
+        msg.payload[0] = 0; msg.payload[1] = 5;
+        memcpy(msg.payload + 2, &record_crc, 4);
+        msg.len = 6;
+        sp_ok = sp_ok &&
+            flip_app_editor_handle(&msg, &rc, out,
+                                   sizeof(out)) == 2 &&
+            rc == FLIP_CMD_RESPONSE;
+        static const uint8_t order[6] = { 5, 3, 0, 4, 1, 2 };
+        for (int k = 0; k < 6; k++) {
+            msg.payload[0] = 1; msg.payload[1] = 5;
+            msg.payload[2] = order[k];
+            memcpy(msg.payload + 3, record + order[k] * 128, 128);
+            msg.len = 131;
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 4)
+                sp_ok = false;
+        }
+        msg.payload[0] = 2; msg.payload[1] = 5; msg.len = 2;
+        sp_ok = sp_ok &&
+            flip_app_editor_handle(&msg, &rc, out,
+                                   sizeof(out)) == 3 &&
+            out[2] == 0 && flip_preset_slot == 0 &&
+            flip_app_current_preset()->fx.drive == 25;
+        CHECK(sp_ok, "SET_PRESET chunked commit, live untouched");
+        flip_app_load_preset(5);
+        CHECK(strcmp(flip_app_current_preset()->name,
+                     "EDITOR1") == 0 &&
+              flip_app_current_preset()->fx.drive == 71 &&
+              flip_app_scene_params(1)->drive == 72 &&
+              flip_app_scene_enabled(1),
+              "SET_PRESET record loads with scenes");
+        flip_app_init(); /* reboot: slot 5 record persists */
+        flip_app_load_preset(5);
+        CHECK(flip_app_current_preset()->fx.drive == 71,
+              "SET_PRESET survives reboot");
+        /* Writing the resident slot reloads it clean at once;
+         * side B (drive 73) survives the following save. */
+        pd.fx.drive = 74; pd.scenes[0].drive = 74;
+        sp_ok = flip_preset_serialize(&pd, record,
+                                      sizeof(record)) ==
+                FLIP_PRESET_SERIAL_SIZE;
+        record_crc = flip_crc32(record, sizeof(record));
+        flip_app_edit_param(+9); /* unsaved edit, discarded below */
+        msg.cmd = FLIP_CMD_SET_PRESET;
+        msg.payload[0] = 0; msg.payload[1] = 5;
+        memcpy(msg.payload + 2, &record_crc, 4);
+        msg.len = 6;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 5;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, record + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out,
+                                         sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 5; msg.len = 2;
+        sp_ok = sp_ok &&
+            flip_app_editor_handle(&msg, &rc, out,
+                                   sizeof(out)) == 3 &&
+            flip_app_current_preset()->fx.drive == 74 &&
+            !flip_app_preset_dirty();
+        CHECK(sp_ok, "SET_PRESET resident slot reloads, edit dropped");
+        CHECK(flip_app_save_preset() == 0, "save after SET_PRESET");
+        sp_ok = flip_bank_read(flip_app_bank(), 5, raw,
+                               sizeof(raw)) ==
+                    FLIP_PRESET_SERIAL_SIZE &&
+                flip_preset_deserialize(&pd, raw, sizeof(raw)) == 0 &&
+                pd.fx_b.drive == 73 && pd.scenes[1].drive == 72;
+        CHECK(sp_ok, "side B + scenes preserved across save");
+        /* Rejections: spare slot, bad CRC, corrupt schema with
+         * matching CRC, incomplete chunks, chunk after abort.
+         * None of them writes. */
+        msg.cmd = FLIP_CMD_SET_PRESET;
+        msg.payload[0] = 0; msg.payload[1] = 80; /* spare/IR zone */
+        memcpy(msg.payload + 2, &record_crc, 4);
+        msg.len = 6;
+        bool rej = flip_app_editor_handle(&msg, &rc, out,
+                                          sizeof(out)) == 1 &&
+                   rc == FLIP_CMD_ERROR;
+        msg.payload[1] = 6;
+        uint32_t bad_crc = record_crc ^ 0xFFu;
+        memcpy(msg.payload + 2, &bad_crc, 4);
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 6;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, record + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out,
+                                         sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 6; msg.len = 2;
+        rej = rej && flip_app_editor_handle(&msg, &rc, out,
+                                            sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR;
+        record[20] ^= 0xFF; /* corrupt schema, CRC recomputed */
+        uint32_t corrupt_crc = flip_crc32(record, sizeof(record));
+        msg.payload[0] = 0; msg.payload[1] = 6;
+        memcpy(msg.payload + 2, &corrupt_crc, 4);
+        msg.len = 6;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 5; c++) { /* one chunk short */
+            msg.payload[0] = 1; msg.payload[1] = 6;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, record + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out,
+                                         sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 6; msg.len = 2;
+        rej = rej && flip_app_editor_handle(&msg, &rc, out,
+                                            sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR;
+        msg.payload[0] = 1; msg.payload[1] = 6; msg.payload[2] = 5;
+        memcpy(msg.payload + 3, record + 5 * 128, 128);
+        msg.len = 131;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.payload[0] = 2; msg.payload[1] = 6; msg.len = 2;
+        rej = rej && flip_app_editor_handle(&msg, &rc, out,
+                                            sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR; /* schema CRC inside record */
+        msg.payload[0] = 3; msg.len = 1; /* abort */
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.payload[0] = 1; msg.payload[1] = 6; msg.payload[2] = 0;
+        msg.len = 131;
+        rej = rej && flip_app_editor_handle(&msg, &rc, out,
+                                            sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR;
+        flip_app_load_preset(6);
+        CHECK(rej &&
+              strcmp(flip_app_current_preset()->name,
+                     "EDITOR1") != 0,
+              "SET_PRESET rejects spare/CRC/schema/partial/abort");
+        /* Sessions exclude each other (shared staging buffer). */
+        msg.cmd = FLIP_CMD_RESTORE;
+        msg.payload[0] = 4; msg.payload[1] = 1;
+        msg.payload[2] = 0; msg.payload[3] = 0;
+        memset(msg.payload + 4, 0, 4);
+        msg.len = 8;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.cmd = FLIP_CMD_SET_PRESET;
+        msg.payload[0] = 0; msg.payload[1] = 5;
+        memcpy(msg.payload + 2, &record_crc, 4);
+        msg.len = 6;
+        rej = flip_app_editor_handle(&msg, &rc, out,
+                                     sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR;
+        msg.cmd = FLIP_CMD_RESTORE;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(rej, "SET_PRESET begin refused during restore");
         stub_flash_reset();
         flip_app_init();
     }
@@ -3230,6 +3834,200 @@ int main(void)
               "schema v3 round-trips new amp/cab IDs, IR stays 3");
     }
 
+    /* ---- Block I: MOD 7 / DLY 9 / REV 7, 2x drive, cab 64 ---- */
+    {
+        CHECK(FLIP_MOD_MODEL_COUNT == 7 &&
+              FLIP_DELAY_MODEL_COUNT == 9 &&
+              FLIP_REVERB_MODEL_COUNT == 7,
+              "stock-like MOD/DLY/REV counts 7/9/7");
+        CHECK(flip_param_meta(FLIP_PID_MOD_MODEL)->max == 6 &&
+              flip_param_meta(FLIP_PID_DELAY_MODEL)->max == 8 &&
+              flip_param_meta(FLIP_PID_REVERB_MODEL)->max == 6,
+              "MOD/DLY/REV PID max covers new models");
+        flip_fx_params_t base;
+        memset(&base, 0, sizeof(base));
+        base.enabled = FLIP_FX_DRIVE | FLIP_FX_AMP | FLIP_FX_MOD |
+                       FLIP_FX_CAB | FLIP_FX_DELAY | FLIP_FX_REVERB;
+        base.input_gain = 55; base.gate = 10; base.comp = 20;
+        base.drive = 55; base.drive_model = FLIP_DRIVE_OD;
+        base.bass = base.mid = base.treble = 50;
+        base.eq_low = base.eq_mid = base.eq_high = 50;
+        base.delay_ms = 300; base.delay_fb = 45; base.delay_mix = 40;
+        base.reverb_mix = 45; base.reverb_decay = 60;
+        base.master = 80; base.mod_rate = 55;
+        base.mod_depth = 70; base.mod_mix = 60;
+        for (int i = 0; i < 8; i++) base.order[i] = (uint8_t)i;
+        /* Schema round-trip of the last new IDs (no version bump). */
+        {
+            flip_preset_data_t pd, back;
+            static uint8_t buf[FLIP_PRESET_SERIAL_SIZE];
+            memset(&pd, 0, sizeof(pd));
+            memcpy(pd.name, "BLOCKI", 7);
+            pd.fx = base;
+            pd.fx.mod_model = FLIP_MOD_AUTO_WAH;
+            pd.fx.delay_model = FLIP_DELAY_MODULATED;
+            pd.fx.reverb_model = FLIP_REVERB_CLOUD;
+            pd.scenes[1] = pd.fx;
+            pd.scenes[1].mod_model = FLIP_MOD_ROTARY;
+            pd.scenes[1].delay_model = FLIP_DELAY_REVERSE;
+            pd.scenes[1].reverb_model = FLIP_REVERB_SHIMMER;
+            CHECK(flip_preset_serialize(&pd, buf, sizeof(buf)) ==
+                      FLIP_PRESET_SERIAL_SIZE &&
+                  flip_preset_deserialize(&back, buf, sizeof(buf)) == 0 &&
+                  back.fx.mod_model == FLIP_MOD_AUTO_WAH &&
+                  back.fx.delay_model == FLIP_DELAY_MODULATED &&
+                  back.fx.reverb_model == FLIP_REVERB_CLOUD &&
+                  back.scenes[1].mod_model == FLIP_MOD_ROTARY &&
+                  back.scenes[1].delay_model == FLIP_DELAY_REVERSE &&
+                  back.scenes[1].reverb_model == FLIP_REVERB_SHIMMER,
+                  "schema v3 round-trips block I model IDs");
+        }
+        /* Every MOD/DLY/REV model: audible, bounded, distinct
+         * within its family, and tails decay to near-silence
+         * (no limit cycle / runaway feedback at fb 45/decay 60). */
+        {
+            static int16_t in[FLIP_BLOCK_SIZE], sil[FLIP_BLOCK_SIZE];
+            static int16_t ol[FLIP_BLOCK_SIZE], orr[FLIP_BLOCK_SIZE];
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                in[i] = (int16_t)(10000.0 *
+                    sin(2.0 * 3.14159265 * 220.0 * (double)i / 44118.0) +
+                    5000.0 *
+                    sin(2.0 * 3.14159265 * 554.0 * (double)i / 44118.0));
+            memset(sil, 0, sizeof(sil));
+            const int counts[3] = { FLIP_MOD_MODEL_COUNT,
+                                    FLIP_DELAY_MODEL_COUNT,
+                                    FLIP_REVERB_MODEL_COUNT };
+            int64_t sig[7 + 9 + 7];
+            int n_sig = 0;
+            bool bounded = true, decays = true, audible = true;
+            for (int kind = 0; kind < 3; kind++) {
+                for (int m = 0; m < counts[kind]; m++) {
+                    flip_fx_params_t pp = base;
+                    if (kind == 0) pp.mod_model = (uint8_t)m;
+                    if (kind == 1) pp.delay_model = (uint8_t)m;
+                    if (kind == 2) pp.reverb_model = (uint8_t)m;
+                    flip_fx_init(&flip_fx, &pp);
+                    int64_t e = 0;
+                    int peak = 0, tail_peak = 0;
+                    /* 0.7 s playing, then 3.5 s silence. */
+                    for (int blk = 0; blk < 2900; blk++) {
+                        flip_fx_process(&flip_fx,
+                            blk < 480 ? in : sil,
+                            blk < 480 ? in : sil,
+                            ol, orr, FLIP_BLOCK_SIZE);
+                        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                            int a = abs((int)ol[i]), b = abs((int)orr[i]);
+                            if (a > peak) peak = a;
+                            if (b > peak) peak = b;
+                            if (blk >= 200 && blk < 480)
+                                e += (int64_t)ol[i] * ol[i] +
+                                     (int64_t)orr[i] * orr[i] +
+                                     3 * (int64_t)ol[i] -
+                                     5 * (int64_t)orr[i];
+                            if (blk >= 2800) {
+                                if (a > tail_peak) tail_peak = a;
+                                if (b > tail_peak) tail_peak = b;
+                            }
+                        }
+                    }
+                    sig[n_sig++] = e;
+                    if (peak >= 32760) bounded = false;
+                    if (e < 1000000) audible = false;
+                    if (tail_peak > 400) decays = false;
+                }
+            }
+            bool distinct = true;
+            const int fam[3][2] = { {0, 7}, {7, 16}, {16, 23} };
+            for (int f = 0; f < 3; f++)
+                for (int a = fam[f][0]; a < fam[f][1]; a++)
+                    for (int b = a + 1; b < fam[f][1]; b++)
+                        if (sig[a] == sig[b]) distinct = false;
+            CHECK(audible, "all MOD/DLY/REV models audible");
+            CHECK(distinct, "MOD/DLY/REV models distinct in family");
+            CHECK(bounded, "MOD/DLY/REV models never hard-clip");
+            CHECK(decays, "MOD/DLY/REV tails decay to near-silence");
+        }
+        /* Anti-aliasing: 5 kHz sine into high-gain DIST/RECTO,
+         * DRIVE+AMP only (cab would mask the measurement).
+         * Legit harmonics 5/10/15/20 kHz vs fold-down aliases
+         * of 25/30/35/40/45 kHz. The 1x path measured about
+         * -14 dB alias/legit in simulation; 2x must beat
+         * -18 dB through the real chain. */
+        {
+            flip_fx_params_t pp = base;
+            pp.enabled = FLIP_FX_DRIVE | FLIP_FX_AMP;
+            pp.drive_model = FLIP_DRIVE_DIST;
+            pp.amp_model = FLIP_AMP_RECTO;
+            pp.drive = 90; pp.master = 70; pp.input_gain = 60;
+            flip_fx_init(&flip_fx, &pp);
+            static int16_t in[FLIP_BLOCK_SIZE];
+            static int16_t ol[FLIP_BLOCK_SIZE], orr[FLIP_BLOCK_SIZE];
+            const double legit_f[4] = {5000, 10000, 15000, 20000};
+            const double alias_f[5] = {19118, 14118, 9118, 4118, 882};
+            double legit = 0, alias = 0;
+            /* Stored output, exact DFT sums at each bin. */
+            {
+                static int16_t out[22059];
+                flip_fx_init(&flip_fx, &pp);
+                uint32_t pos = 0;
+                for (int blk = 0; blk < 414 && pos < 22059; blk++) {
+                    for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                        uint32_t n = (uint32_t)blk * FLIP_BLOCK_SIZE + i;
+                        in[i] = (int16_t)(12000.0 * sin(
+                            2.0 * 3.141592653589793 * 5000.0 *
+                            (double)n / 44118.0));
+                    }
+                    flip_fx_process(&flip_fx, in, in, ol, orr,
+                                    FLIP_BLOCK_SIZE);
+                    if (blk < 69) continue;
+                    for (uint32_t i = 0; i < FLIP_BLOCK_SIZE &&
+                                        pos < 22059; i++)
+                        out[pos++] = ol[i];
+                }
+                legit = alias = 0;
+                for (int k = 0; k < 9; k++) {
+                    double f = k < 4 ? legit_f[k] : alias_f[k - 4];
+                    double re = 0, im = 0;
+                    for (uint32_t n = 0; n < pos; n++) {
+                        double ph = 2.0 * 3.141592653589793 * f *
+                                    (double)n / 44118.0;
+                        double y = out[n] / 32768.0;
+                        re += y * cos(ph);
+                        im -= y * sin(ph);
+                    }
+                    double power = re * re + im * im;
+                    if (k < 4) legit += power; else alias += power;
+                }
+            }
+            double ratio_db = 10.0 * log10(alias / legit);
+            printf("  info: drive alias/legit %.1f dB (2x oversampled)\n",
+                   ratio_db);
+            CHECK(legit > 0 && ratio_db < -18.0,
+                  "2x oversampled drive alias below -18 dB");
+        }
+        /* Cab FIR 64: symmetric, unity DC, centre-weighted. */
+        {
+            flip_fx_params_t pp = base;
+            pp.cab_model = FLIP_CAB_2X12;
+            flip_fx_init(&flip_fx, &pp);
+            int64_t sum = 0;
+            bool sym = true;
+            for (int i = 0; i < 64; i++) {
+                sum += flip_fx.cab_taps[i];
+                int32_t d = flip_fx.cab_taps[i] -
+                            flip_fx.cab_taps[63 - i];
+                if (d < -4 || d > 4) sym = false;
+            }
+            double dc = (double)sum / 2097152.0;
+            CHECK(sym && dc > 0.99 && dc < 1.01 &&
+                  flip_fx.cab_taps[31] > 400000 &&
+                  flip_fx.cab_taps[31] > -flip_fx.cab_taps[16] &&
+                  flip_fx.cab_taps[0] > -10000 &&
+                  flip_fx.cab_taps[0] < 10000,
+                  "cab FIR 64 symmetric unity-DC centre-weighted");
+        }
+    }
+
     /* KEYS synth: BLE/USB notes sound, sustain holds, release ends. */
     {
         flip_app_init(); flip_app_load_preset(0);
@@ -3263,6 +4061,230 @@ int main(void)
         for(int b=0;b<400;b++) flip_app_process_block(sil,sil,ol,orr,64);
         CHECK(flip_app_keys_active()==0, "all-notes-off clears keys");
         flip_app_load_preset(0);
+    }
+
+    /* ---- Block L: expression cal, hold, clock, spillover ---- */
+    {
+        stub_flash_reset();
+        stub_ms = 100000;
+        flip_app_init();
+        flip_app_load_preset(1);
+        /* Calibration: pedal only reaches CC 20..110. */
+        flip_footswitch_t cfg = *flip_app_footswitch();
+        cfg.expr_min = 20; cfg.expr_max = 110;
+        cfg.expr_curve = FLIP_EXPR_CURVE_LINEAR;
+        cfg.expr_pid = FLIP_PID_MASTER;
+        CHECK(flip_app_footswitch_set(&cfg, true) == 0,
+              "expr cal config accepted");
+        flip_app_midi_cc(11, 20);
+        CHECK(flip_app_expression_permille() == 0 &&
+              flip_app_current_preset()->fx.master == 0,
+              "expr heel at cal min = 0");
+        flip_app_midi_cc(11, 110);
+        CHECK(flip_app_expression_permille() == 1000 &&
+              flip_app_current_preset()->fx.master == 100,
+              "expr toe at cal max = full");
+        flip_app_midi_cc(11, 65); /* midpoint of 20..110 */
+        CHECK(flip_app_expression_permille() >= 490 &&
+              flip_app_expression_permille() <= 510,
+              "expr cal midpoint ~500 permille");
+        flip_app_midi_cc(11, 0); /* below heel clamps */
+        CHECK(flip_app_expression_permille() == 0,
+              "expr below heel clamps to 0");
+        /* Curves fix endpoints, bend the middle. */
+        cfg = *flip_app_footswitch();
+        cfg.expr_curve = FLIP_EXPR_CURVE_EXP;
+        (void)flip_app_footswitch_set(&cfg, false);
+        flip_app_midi_cc(11, 65);
+        CHECK(flip_app_expression_permille() < 400,
+              "expr EXP curve softens low end");
+        cfg.expr_curve = FLIP_EXPR_CURVE_SOFT;
+        (void)flip_app_footswitch_set(&cfg, false);
+        flip_app_midi_cc(11, 65);
+        CHECK(flip_app_expression_permille() > 600,
+              "expr SOFT curve lifts low end");
+        cfg.expr_min = 100; cfg.expr_max = 104; /* span < 8 */
+        CHECK(flip_app_footswitch_set(&cfg, false) == -1,
+              "expr cal degenerate span rejected");
+        /* Persistence across reboot (record v2). */
+        cfg = *flip_app_footswitch();
+        cfg.expr_min = 20; cfg.expr_max = 110;
+        cfg.expr_curve = FLIP_EXPR_CURVE_LINEAR;
+        cfg.hold_action[1] = FLIP_FS_TUNER;
+        (void)flip_app_footswitch_set(&cfg, true);
+        flip_app_init();
+        CHECK(flip_app_footswitch()->expr_min == 20 &&
+              flip_app_footswitch()->expr_max == 110 &&
+              flip_app_footswitch()->hold_action[1] == FLIP_FS_TUNER,
+              "expr cal + hold persist (slot 125 v2)");
+
+        /* Hold: B tap = preset+, hold = tuner. Short press
+         * defers to release; long press fires hold once and
+         * the tap never fires. */
+        flip_app_load_preset(1);
+        stub_ms = 200000;
+        flip_app_midi_cc(21, 127); /* press B */
+        CHECK(flip_preset_slot == 1,
+              "hold-assigned tap deferred on press");
+        stub_ms += 200;
+        flip_app_midi_cc(21, 0); /* short release -> tap */
+        CHECK(flip_preset_slot == 2, "short release fires tap");
+        flip_app_midi_cc(21, 127);
+        stub_ms += 700;
+        flip_app_footswitch_poll(stub_ms);
+        CHECK(flip_app_ui_mode() == UI_TUNER &&
+              flip_preset_slot == 2,
+              "hold fires hold action, not tap");
+        flip_app_footswitch_poll(stub_ms + 5000);
+        flip_app_midi_cc(21, 0); /* release after hold: nothing */
+        CHECK(flip_app_ui_mode() == UI_TUNER &&
+              flip_preset_slot == 2,
+              "release after hold fires nothing");
+        /* No-hold switch still fires on press (legacy). */
+        flip_app_midi_cc(20, 127); /* A preset- */
+        CHECK(flip_preset_slot == 1, "no-hold tap fires on press");
+        go_home();
+
+        /* MIDI clock: 120 BPM = 500 ms beat, 24 clocks/beat.
+         * Feed start + 49 clocks at 500/24 ms spacing via
+         * integer ms (beat boundaries exact at 500/1000). */
+        flip_app_load_preset(1);
+        flip_app_midi_realtime(0xFA, 300000);
+        for (int i = 0; i <= 24; i++)
+            flip_app_midi_realtime(0xF8,
+                300000u + (uint32_t)((i * 500) / 24));
+        CHECK(flip_app_midi_clock_locked() &&
+              flip_app_midi_clock_bpm() == 120,
+              "midi clock locks exact on first full beat");
+        for (int i = 25; i <= 48; i++)
+            flip_app_midi_realtime(0xF8,
+                300000u + (uint32_t)((i * 500) / 24));
+        CHECK(flip_app_midi_clock_locked() &&
+              flip_app_midi_clock_bpm() == 120 &&
+              flip_app_current_preset()->fx.delay_ms == 500 &&
+              flip_app_ui_stub()->metro_bpm == 120,
+              "midi clock 120bpm syncs delay+metro");
+        flip_app_midi_realtime(0xFC, 301100);
+        CHECK(!flip_app_midi_clock_locked(),
+              "midi clock stop unlocks");
+        /* Tap tempo unlocks clock and syncs metro too. */
+        flip_app_tap_tempo(400000);
+        flip_app_tap_tempo(400400);
+        CHECK(flip_app_current_preset()->fx.delay_ms == 400 &&
+              flip_app_ui_stub()->metro_bpm == 150,
+              "tap tempo syncs delay+metro (150bpm)");
+        /* Footswitch TAP TEMPO action. */
+        cfg = *flip_app_footswitch();
+        cfg.action[3] = FLIP_FS_TAP_TEMPO;
+        cfg.hold_action[3] = FLIP_FS_NONE;
+        (void)flip_app_footswitch_set(&cfg, false);
+        stub_ms = 500000;
+        flip_app_midi_cc(23, 127);
+        stub_ms = 500600;
+        flip_app_midi_cc(23, 127);
+        CHECK(flip_app_current_preset()->fx.delay_ms == 600 &&
+              flip_app_ui_stub()->metro_bpm == 100,
+              "footswitch tap tempo action");
+        /* BLE realtime clock byte reaches the app. */
+        flip_ble_midi_reset();
+        const uint8_t clk_pkt[3] = {0x80, 0x80, 0xF8};
+        stub_ms = 600000;
+        flip_ble_midi_rx_packet(clk_pkt, 3, NULL, NULL);
+        CHECK(flip_app_midi_clock_bpm() == 120,
+              "ble realtime clock dispatched (bpm kept)");
+
+        /* Spillover + gapless: excite delay/reverb, switch to
+         * a preset with both disabled; tail must keep ringing
+         * in silence, and the switch click must stay near the
+         * steady-state sample delta. */
+        {
+            static flip_fx_chain_t fx2;
+            flip_fx_params_t pa, pb;
+            memset(&pa, 0, sizeof(pa));
+            pa.enabled = FLIP_FX_ALL; pa.input_gain = 50;
+            pa.bass = pa.mid = pa.treble = 50;
+            pa.eq_low = pa.eq_mid = pa.eq_high = 50;
+            pa.delay_ms = 250; pa.delay_fb = 55; pa.delay_mix = 60;
+            pa.reverb_mix = 60; pa.reverb_decay = 70; pa.master = 80;
+            pa.mod_rate = 30; pa.mod_depth = 30; pa.mod_mix = 20;
+            for (int i = 0; i < 8; i++) pa.order[i] = (uint8_t)i;
+            pb = pa;
+            pb.enabled &= (uint8_t)~(FLIP_FX_DELAY | FLIP_FX_REVERB |
+                                     FLIP_FX_MOD);
+            flip_fx_init(&fx2, &pa);
+            int16_t in[64], ol[64], orr[64];
+            for (int blk = 0; blk < 200; blk++) {
+                for (int i = 0; i < 64; i++) {
+                    double t = (blk * 64 + i) / 44118.0;
+                    in[i] = (int16_t)(12000 *
+                        sin(2 * 3.14159265 * 220 * t) * exp(-t * 2));
+                }
+                flip_fx_process(&fx2, in, in, ol, orr, 64);
+            }
+            flip_fx_preset_switch(&fx2, &pb);
+            CHECK(flip_fx_spillover_active(&fx2),
+                  "spillover armed on switch to delay/rev off");
+            memset(in, 0, sizeof(in));
+            int peak = 0;
+            for (int blk = 0; blk < 700; blk++) {
+                flip_fx_process(&fx2, in, in, ol, orr, 64);
+                if (blk < 40) continue; /* past filter ring */
+                for (int i = 0; i < 64; i++)
+                    if (abs(ol[i]) > peak) peak = abs(ol[i]);
+            }
+            printf("  spillover tail peak=%d (cut was 35)\n", peak);
+            CHECK(peak > 500, "spillover tail rings after switch");
+            /* Gapless click measure. */
+            pa.enabled &= (uint8_t)~(FLIP_FX_DELAY | FLIP_FX_REVERB |
+                                     FLIP_FX_MOD);
+            pb = pa; pb.master = 15; pb.drive = 90;
+            pb.drive_model = 2; pb.amp_model = 5;
+            flip_fx_init(&fx2, &pa);
+            int prev = 0, maxd = 0, maxref = 0;
+            for (int blk = 0; blk < 400; blk++) {
+                if (blk == 200) flip_fx_preset_switch(&fx2, &pb);
+                for (int i = 0; i < 64; i++) {
+                    double t = (blk * 64 + i) / 44118.0;
+                    in[i] = (int16_t)(10000 *
+                        sin(2 * 3.14159265 * 110 * t));
+                }
+                flip_fx_process(&fx2, in, in, ol, orr, 64);
+                for (int i = 0; i < 64; i++) {
+                    int d = abs(ol[i] - prev);
+                    if (blk >= 190 && blk < 200 && d > maxref)
+                        maxref = d;
+                    if (blk >= 200 && blk < 210 && d > maxd)
+                        maxd = d;
+                    prev = ol[i];
+                }
+            }
+            printf("  gapless delta steady=%d switch=%d "
+                   "(was 1661)\n", maxref, maxd);
+            CHECK(maxd < maxref * 3,
+                  "gapless switch delta near steady state");
+        }
+        /* CONNECT EXP CAL capture flow. */
+        stub_flash_reset();
+        flip_app_init();
+        go_home();
+        for (int i = 0; i < 16 && flip_app_ui_mode() != UI_CONNECT; i++)
+            tap_btn(FLIP_BTN_HOME);
+        flip_app_handle_input(0, 11); /* EXP CAL row */
+        CHECK(flip_app_ui_stub()->connect_sel == 11,
+              "CONNECT EXP CAL row reachable");
+        flip_app_midi_cc(11, 18); /* heel position */
+        tap_btn(FLIP_BTN_PUSH);   /* start */
+        CHECK(flip_app_expr_cal_stage() == 1, "exp cal heel stage");
+        tap_btn(FLIP_BTN_PUSH);   /* capture heel 18 */
+        CHECK(flip_app_expr_cal_stage() == 2, "exp cal toe stage");
+        flip_app_midi_cc(11, 112); /* toe position */
+        tap_btn(FLIP_BTN_PUSH);    /* capture toe, apply */
+        CHECK(flip_app_expr_cal_stage() == 0 &&
+              flip_app_footswitch()->expr_min == 18 &&
+              flip_app_footswitch()->expr_max == 112,
+              "exp cal capture applies heel/toe");
+        flip_app_render_ui();
+        go_home();
     }
     /* ---- SBC frame layer (BT audio): real encoder vectors ----
      * Frames below are verbatim ffmpeg SBC encoder output

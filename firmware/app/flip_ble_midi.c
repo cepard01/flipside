@@ -202,8 +202,9 @@ void flip_ble_midi_rx_packet(const uint8_t *pkt, uint16_t len,
                 if (i + 1 < len &&
                     (pkt[i + 1] == 0xF7 || pkt[i + 1] >= 0xF8)) {
                     i++;
-                    if (pkt[i] >= 0xF8) { /* real-time: skip,
-                                             SysEx continues */
+                    if (pkt[i] >= 0xF8) { /* real-time: clock
+                        sync, SysEx continues */
+                        flip_app_midi_realtime(pkt[i], flip_hal_ms());
                         stats.messages++;
                         i++;
                     }
@@ -228,6 +229,7 @@ void flip_ble_midi_rx_packet(const uint8_t *pkt, uint16_t len,
             continue;
         }
         if (b >= 0xF8) { /* real-time: running status survives */
+            flip_app_midi_realtime(b, flip_hal_ms());
             stats.messages++;
             i++;
             expect_ts = true;

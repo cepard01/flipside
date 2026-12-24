@@ -4,7 +4,7 @@
   <img alt="License GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-22D3EE">
   <img alt="Platform AC791N" src="https://img.shields.io/badge/platform-JieLi%20AC791N-2DD4BF">
   <img alt="Status emulator-proven" src="https://img.shields.io/badge/status-emulator--proven%2C%20not%20flashed-F59E0B">
-  <img alt="Stock coverage" src="https://img.shields.io/badge/stock%20coverage-~78%25-22D3EE">
+  <img alt="Stock coverage" src="https://img.shields.io/badge/stock%20coverage-~83%25-22D3EE">
 </p>
 
 # FLIPSIDE
@@ -29,21 +29,24 @@ not plans. Full detail: [`firmware/docs/parity-map.md`](firmware/docs/parity-map
 |---|---|---|---:|
 | Presets | 80 slots, 80 factory | 80 slots (P01–P80), 80 original factory voicings, save/rename/backup | **95%** |
 | Blocks | 8 blocks, reorderable | GATE COMP DRIVE AMP MOD CAB DLY REV, pre-tails reorder | **90%** |
-| Amp models | 20 | 20 AMP + 4 DRIVE, original voicings (not stock clones) | **75%** |
-| Cab sims / IR | 20 + user IR | 20 cabs + user IR ≤128 taps (RAM only) | **75%** |
-| MOD / DLY / REV | full sets | 4 + 4 + 4 models, stereo MOD | **80%** |
+| Amp models | 20 | 20 AMP + 4 DRIVE, original voicings (not stock clones), 2x-oversampled saturation | **75%** |
+| Cab sims / IR | 20 + user IR | 20 cabs (64-tap FIR) + user IR ≤128 taps (RAM only) | **75%** |
+| MOD / DLY / REV | full sets | 7 + 9 + 7 models, stereo MOD | **85%** |
 | Tuner / metronome / looper | tuner | tuner + metronome + 3 s looper w/ overdub/reverse | **100%** |
 | UI | 240×240 panel UI | 16 screens, signal-chain HOME, dialogs, rename | **90%** |
-| USB | MIDI + audio + editor | USB-MIDI + editor SysEx + UAC1 audio (emulator ~84% iso frames) | **80%** |
-| Bluetooth | BLE control + audio | BLE-MIDI decoder + original LL/L2CAP/SMP + ATT/GATT stack (loopback-tested) + A2DP/RTP SBC unpacking; **radio/crypto/SBC decode UNVERIFIED** | **50%** |
-| Footswitch / expression | Chocolate Plus | CC20–23 assignable + CC11 expression (virtual peer) | **70%** |
+| USB | MIDI + audio + editor | USB-MIDI + editor SysEx + UAC1 audio (emulator 100% iso frames, 0 empty) | **85%** |
+| Bluetooth | BLE control + audio | BLE-MIDI + original LL/L2CAP/SMP + ATT/GATT + AES-128/CCM/c1/s1 crypto + connection-event scheduler, endpoint wired into app/chip path with bond journal + CONNECT real state, CSA#2/DLE/PHY(1M) procedures, Chocolate CC via loopback-proven encrypted link; A2DP/RTP SBC unpacking + SBC-shaped synthesis pipeline (own-encoder roundtrip, **not spec-exact**); **AC791N RF UNVERIFIED** | **68%** |
+| Footswitch / expression | Chocolate Plus | CC20–23 tap+hold assignable, tap tempo, MIDI clock sync, CC11 expression with heel/toe calibration + curve (encrypted BLE loopback), preset spillover/gapless crossfade | **85%** |
 | Persistence | presets survive power | journal bank, atomic, power-cut tested (emulator) | **90%** |
 | Battery / power | gauge + states | stock ch9 scale measured (red <550, full >=625, ch15-invariant), shell fills on it, `~NN% EST` low-confidence model, divider UNVERIFIED | **55%** |
 | Firmware update | `.fwsc` OTA | packager + vendor-shaped validation/dry-run + SFC vectors + acceptance matrix; vendor acceptance unproven | **50%** |
-| **Overall vs stock** | | | **~78%** |
+| **Overall vs stock** | | | **~83%** |
 
 **Beyond stock:** global 5-band EQ, setlist, KEYS FM synth (16 voices),
-live pedalboard mode in the host emulator, backup/restore, NAM A2-Lite
+live pedalboard mode in the host emulator, backup/restore, read-only
+USB telemetry/debug protocol (log ring, counters, allowlisted RAM/reg
+dump, fault record + host tool, docs in `firmware/docs/telemetry.md`),
+NAM A2-Lite
 benchmark (dedicated-mode only). **Parked by design:** A↔B morph, the
 original FLIPSIDE differentiator, until the base is hardware-proven.
 
@@ -85,6 +88,7 @@ flipside/
 ├── firmware/        # the firmware (GPL-3.0-only) + host emulator
 │   ├── app/ dsp/ hal/ emu/ tests/ tools/ docs/
 ├── emulator/        # 1:1 Pocket AMP emulator (boots stock/Onyx/Pendel/FLIPSIDE)
+├── editor/          # single-file web/desktop editor companion (mock/WebMIDI/WebUSB)
 ├── reverse-engineering/  # study notes (clean-room: facts, never copied code)
 └── README.md
 ```

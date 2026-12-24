@@ -123,8 +123,10 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   with bounded waits. Proven in the Pocket AMP emulator only
   (`emulator/tools/flipside-usb-check.py` enumeration/identity/
   editor round-trips; `flipside-usb-audio-check.py` UAC data
-  probe: 7300 capture packets, 1175 empty (~16%, DSP-ISR CPU
-  bound in the emulator model), playback 6132/7299 acked,
+  probe: 7420 capture packets, 0 empty, playback 7419/7419
+  acked (per-DSP-block ISR iso service + 1 ms main-poll
+  cadence; continuous main polling held the SIE busy flag
+  against the ISR service and measured ~14% empty),
   host sine peak visible in the capture tap). UNVERIFIED on
   hardware: VBUS sensing (none wired; presence = SIE answers),
   pull-up drive, USB clock domain, real-host enumeration, SIE

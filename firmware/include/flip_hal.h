@@ -230,6 +230,21 @@ void flip_hal_usb_poll(void);
 bool flip_hal_usb_needs_service(void);
 
 /* ========================================================================
+ *  Crash record (telemetry fault import, block J)
+ * ======================================================================== */
+
+/* Last fatal-vector record, kept in .noinit on chip so it
+ * survives the watchdog reset that follows a fault. regs are
+ * r0..r15 from the crt0 fatal frame. flip_hal_last_crash
+ * returns false when no valid record exists (always, in the
+ * host emulator: it has no fatal vectors). Read-only. */
+typedef struct {
+    uint32_t count, vec, rets, psr, icfg, usp, ssp, sp;
+    uint32_t regs[16];
+} flip_crash_info_t;
+bool flip_hal_last_crash(flip_crash_info_t *out);
+
+/* ========================================================================
  *  Log / console (CDC-ACM or stdout on emulator)
  * ======================================================================== */
 

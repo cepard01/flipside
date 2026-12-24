@@ -1,0 +1,2051 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FLIPSIDE Editor — Pocket AMP companion</title>
+<!--
+  FLIPSIDE Editor: single-file web/desktop companion for the FLIPSIDE
+  firmware editor protocol (firmware/include/flip_proto.h).
+  License: GPL-3.0-only (see ../firmware/LICENSE)
+
+  Honest scope (read editor/README.md):
+  - Works offline from file:// ; no network, no build step, no deps.
+  - Mock device: full protocol loopback in-page, for trying the UI
+    and for tests. It is NOT the pedal and makes no sound.
+  - WebMIDI: real SysEx transport where the browser supports it
+    (Chromium-class, secure context or file:// per browser policy;
+    SysEx needs the { sysex: true } permission grant).
+  - WebUSB: raw bulk access to the FLIPSIDE USB-MIDI interface
+    (VID 0x1209 / PID 0x4653 provisional, interface 3, EP1 pair).
+    Chromium-class only; the OS MIDI driver may claim the interface
+    first, in which case WebMIDI is the right transport.
+  - Nothing here flashes firmware. Backup/restore and preset writes
+    go through the editor protocol's own CRC + journal validation.
+  - Protocol gaps are shown, not faked: there is no block on/off,
+    rename, scene-select or save-live command, so those are either
+    read-only or done explicitly through a whole preset record.
+-->
+<style>
+  :root{
+    --bg:#0b1220; --panel:#101a2e; --panel2:#0e1626; --line:#1e2c47;
+    --text:#e6eefc; --muted:#8fa3c4; --cyan:#22d3ee; --teal:#2dd4bf;
+    --amber:#f59e0b; --ink:#06202b;
+    --mono:ui-monospace,"IBM Plex Mono",SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:system-ui,"Archivo",-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);
+       font-size:14px;line-height:1.45}
+  header{border-bottom:1px solid var(--line);padding:14px 20px;
+         display:flex;flex-wrap:wrap;gap:12px;align-items:baseline}
+  header h1{font-size:20px;margin:0;letter-spacing:.14em}
+  header h1 .flip{color:var(--cyan)}
+  header .tag{color:var(--muted);font-family:var(--mono);font-size:12px}
+  #status{margin-left:auto;font-family:var(--mono);font-size:12px;
+          color:var(--muted)}
+  #status b{color:var(--teal);font-weight:600}
+  #status .warn{color:var(--amber)}
+  main{max-width:1180px;margin:0 auto;padding:16px 20px 48px;
+       display:grid;gap:14px}
+  section{background:var(--panel);border:1px solid var(--line);
+          border-radius:10px;padding:14px 16px}
+  section>h2{margin:0 0 4px;font-size:13px;letter-spacing:.16em;
+             text-transform:uppercase;color:var(--cyan);font-weight:600}
+  section>p.note{margin:0 0 10px;color:var(--muted);font-size:12.5px;
+                 max-width:72ch}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  button,select,input[type=text],input[type=number]{
+    background:var(--panel2);color:var(--text);border:1px solid var(--line);
+    border-radius:7px;padding:7px 11px;font:inherit;font-size:13px}
+  button{cursor:pointer}
+  button:hover:not(:disabled){border-color:var(--cyan)}
+  button:disabled{opacity:.42;cursor:not-allowed}
+  button.primary{background:var(--cyan);color:var(--ink);border-color:var(--cyan);
+                 font-weight:600}
+  button[aria-pressed=true]{border-color:var(--teal);color:var(--teal)}
+  label{color:var(--muted);font-size:12.5px}
+  .mono{font-family:var(--mono);font-size:12px}
+  .muted{color:var(--muted)} .amber{color:var(--amber)} .teal{color:var(--teal)}
+  /* preset bar */
+  #preset-now{display:flex;flex-wrap:wrap;gap:10px;align-items:baseline;
+              margin-bottom:10px}
+  #preset-now .slot{font-family:var(--mono);font-size:22px;color:var(--cyan)}
+  #preset-now .name{font-size:22px;font-weight:600;letter-spacing:.04em}
+  #preset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));
+               gap:5px}
+  #preset-grid button{padding:5px 2px;font-family:var(--mono);font-size:11.5px;
+                      text-align:center}
+  #preset-grid button.current{border-color:var(--cyan);color:var(--cyan)}
+  /* chain */
+  #chain{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));
+         gap:8px}
+  .block{border:1px solid var(--line);border-radius:9px;padding:9px 10px;
+         background:var(--panel2)}
+  .block.off{opacity:.45}
+  .block .bname{font-family:var(--mono);font-size:12px;letter-spacing:.14em;
+                display:flex;justify-content:space-between;align-items:center}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--line);
+       display:inline-block}
+  .block.on .dot{background:var(--teal)}
+  .block select{width:100%;margin-top:7px;padding:5px 6px;font-size:12.5px}
+  .block .fixed{margin-top:7px;color:var(--muted);font-size:12.5px;
+                font-family:var(--mono)}
+  /* params */
+  #params{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));
+          gap:6px 28px}
+  .param{display:grid;grid-template-columns:118px 1fr 58px;gap:10px;
+         align-items:center;padding:3px 0}
+  .param label{font-family:var(--mono);font-size:11.5px;letter-spacing:.06em}
+  .param output{font-family:var(--mono);font-size:12px;text-align:right}
+  input[type=range]{-webkit-appearance:none;appearance:none;width:100%;
+    height:3px;background:var(--line);border-radius:2px;outline:none}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:15px;
+    height:15px;border-radius:50%;background:var(--cyan);cursor:pointer;
+    border:2px solid var(--bg)}
+  input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%;
+    background:var(--cyan);cursor:pointer;border:2px solid var(--bg)}
+  input[type=range]:disabled{opacity:.4}
+  /* eq / lists */
+  #eq-bands{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+            gap:6px 22px}
+  .eqband{display:grid;grid-template-columns:52px 1fr 62px;gap:8px;
+          align-items:center}
+  .eqband label,.eqband output{font-family:var(--mono);font-size:12px}
+  .eqband output{text-align:right}
+  ol#setlist{margin:6px 0;padding-left:26px;font-family:var(--mono);
+             font-size:12.5px}
+  ol#setlist li{padding:2px 0}
+  ol#setlist li.active{color:var(--cyan)}
+  ol#setlist button{padding:1px 7px;margin-left:8px;font-size:11.5px}
+  #ir-canvas{width:100%;height:90px;background:var(--panel2);
+             border:1px solid var(--line);border-radius:8px}
+  progress{width:220px;height:10px;accent-color:var(--teal)}
+  #log{background:#08101e;border:1px solid var(--line);border-radius:8px;
+       padding:10px 12px;height:170px;overflow:auto;font-family:var(--mono);
+       font-size:11.5px;white-space:pre-wrap;word-break:break-all}
+  #log .err{color:var(--amber)} #log .ok{color:var(--teal)}
+  .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));
+        gap:14px}
+  .cols>section{margin:0}
+  footer{color:var(--muted);font-size:12px;padding:0 20px 28px;
+         max-width:1180px;margin:0 auto}
+  @media (max-width:640px){.param{grid-template-columns:96px 1fr 50px}}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="flip">FLIP</span>SIDE EDITOR</h1>
+  <span class="tag">Flip your tone. · Pocket AMP companion · editor protocol v1</span>
+  <span id="status">not connected</span>
+</header>
+<main>
+  <section id="connect">
+    <h2>Connect</h2>
+    <p class="note">Three transports, one protocol
+      (<span class="mono">F0 'F' 'S'</span> + 7-bit-packed
+      <span class="mono">flip_proto</span> frame + <span class="mono">F7</span>).
+      <b>Mock</b> is an in-page loopback device for trying the UI — no pedal,
+      no sound. <b>WebMIDI</b> is the normal path to a real FLIPSIDE pedal
+      (USB-MIDI SysEx). <b>WebUSB</b> talks raw bulk to the same interface and
+      fails honestly when the OS MIDI driver already owns it. The firmware
+      has never been flashed to hardware; treat a real connection as
+      unverified until it answers PING.</p>
+    <div class="row">
+      <button id="btn-mock" class="primary">Mock device (demo)</button>
+      <button id="btn-midi">WebMIDI…</button>
+      <select id="midi-out" aria-label="MIDI output" disabled></select>
+      <select id="midi-in" aria-label="MIDI input" disabled></select>
+      <button id="btn-usb">WebUSB…</button>
+      <button id="btn-disconnect" disabled>Disconnect</button>
+      <button id="btn-refresh" disabled>Refresh from device</button>
+    </div>
+    <p class="note mono" id="transport-note"></p>
+  </section>
+
+  <section id="preset">
+    <h2>Preset</h2>
+    <div id="preset-now">
+      <span class="slot" id="now-slot">P--</span>
+      <span class="name" id="now-name">—</span>
+      <span class="mono muted" id="now-meta"></span>
+    </div>
+    <p class="note">Selecting a preset is an explicit editor action: the
+      firmware discards unsaved edits on the pedal. Names below are the
+      factory names; a saved user preset may have been renamed on the
+      pedal (the protocol only reports the resident preset's name).</p>
+    <div id="preset-grid"></div>
+    <div class="row" style="margin-top:10px">
+      <button id="btn-prev" disabled>← Prev</button>
+      <button id="btn-next" disabled>Next →</button>
+      <label>Save live sound to slot
+        <select id="save-slot"></select></label>
+      <label>as <input type="text" id="save-name" maxlength="15" size="16"
+             placeholder="NAME (15 chars)"></label>
+      <button id="btn-save-record" disabled>Write preset record…</button>
+    </div>
+    <p class="note">There is no “save live” or “rename” command in protocol
+      v1. Writing a record builds a whole 768&nbsp;B schema-v3 preset from
+      the live parameters (scene A = live sound, scenes B–D = disabled
+      clones, side B preserved as a clone) and sends it with
+      <span class="mono">SET_PRESET</span>; the firmware validates CRC +
+      schema before its journal append. Existing scenes in that slot are
+      replaced — you will be asked to confirm.</p>
+  </section>
+
+  <section id="chain-sec">
+    <h2>Signal chain</h2>
+    <p class="note">Model selectors write the model PID at once. The dot is
+      the block enable bit reported by <span class="mono">GET_PRESET</span>;
+      protocol v1 has no block on/off command, so the dot is read-only here
+      (toggle blocks on the pedal). Chain order is likewise pedal-only.</p>
+    <div id="chain"></div>
+  </section>
+
+  <section id="params-sec">
+    <h2>Parameters</h2>
+    <p class="note">Every stable PID from
+      <span class="mono">firmware/dsp/flip_param.c</span>. Sliders send
+      <span class="mono">SET_PARAM</span> (coalesced while dragging) and show
+      the value the device echoes back, clamped to the metadata range.
+      Edits are live and mark the preset dirty on the pedal; they are not
+      saved until you write a record above or save on the pedal.</p>
+    <div id="params"></div>
+  </section>
+
+  <div class="cols">
+    <section id="eq-sec">
+      <h2>Global EQ</h2>
+      <p class="note">Output correction, not preset state
+        (<span class="mono">GET/SET_GLOBAL_EQ</span>, saves at once).</p>
+      <div class="row"><label><input type="checkbox" id="eq-enabled">
+        Enabled</label></div>
+      <div id="eq-bands"></div>
+    </section>
+
+    <section id="setlist-sec">
+      <h2>Setlist</h2>
+      <p class="note">Up to 32 presets (<span class="mono">GET/SET_SETLIST</span>,
+        saves at once). Step loads the next/previous entry and discards
+        unsaved edits, like preset select.</p>
+      <ol id="setlist"></ol>
+      <div class="row">
+        <button id="btn-setlist-add" disabled>Add current preset</button>
+        <button id="btn-setlist-prev" disabled>Step −</button>
+        <button id="btn-setlist-next" disabled>Step +</button>
+      </div>
+    </section>
+
+    <section id="foot-sec">
+      <h2>Chocolate Plus</h2>
+      <p class="note">Footswitch A–D actions (CC20–23) and expression
+        assignment (<span class="mono">GET/SET_FOOTSWITCH</span>, saves at
+        once). Expression CC may not be 20–23.</p>
+      <div id="foot-rows"></div>
+      <div class="row" style="margin-top:8px">
+        <label>Expression CC <input type="number" id="expr-cc" min="0"
+          max="127" style="width:64px"></label>
+        <label>drives <select id="expr-pid"></select></label>
+        <button id="btn-foot-apply" disabled>Apply</button>
+      </div>
+    </section>
+
+    <section id="ir-sec">
+      <h2>User cab IR</h2>
+      <p class="note">Load a WAV (mono or stereo, PCM/float). It is downmixed,
+        resampled to the device rate 44118&nbsp;Hz and truncated to
+        <b>128 taps (~2.9&nbsp;ms)</b> — a short cab colour, not a full
+        impulse response. Peak-normalised to 0.89; the firmware additionally
+        gain-stages and rejects silence. Upload is
+        <span class="mono">IR_CHUNK</span> + <span class="mono">IR_COMMIT</span>
+        (persisted by the firmware, journal-atomic). Select cab model
+        “IR CUSTOM” in the chain to hear it.</p>
+      <canvas id="ir-canvas" width="640" height="90"></canvas>
+      <p class="note mono" id="ir-info">no IR file loaded</p>
+      <div class="row">
+        <input type="file" id="ir-file" accept=".wav,audio/wav,audio/x-wav">
+        <button id="btn-ir-upload" disabled>Upload IR to device</button>
+        <button id="btn-ir-clear" disabled>Clear device IR</button>
+      </div>
+    </section>
+  </div>
+
+  <section id="backup-sec">
+    <h2>Backup / restore</h2>
+    <p class="note">Full device backup over
+      <span class="mono">BACKUP</span>: 84 records (80 presets + global EQ,
+      setlist, footswitch, user IR), each the raw 768&nbsp;B bank payload,
+      saved as one JSON file (<span class="mono">.flipside-backup.json</span>,
+      base64 records + CRC32). Absent presets are recorded as absent.
+      Restore declares the manifest first; the firmware validates CRC +
+      record format before any write and commits per record (a rejected
+      record writes nothing; earlier commits stay). Restoring an absent
+      preset is a reported skip — it cannot erase a stored preset back to
+      factory. This is a preset/settings backup, <b>not</b> a flash image
+      and not a firmware update path.</p>
+    <div class="row">
+      <button id="btn-backup" disabled>Download backup</button>
+      <input type="file" id="restore-file"
+             accept=".json,.flipside-backup.json,application/json">
+      <button id="btn-restore" disabled>Restore from file…</button>
+      <progress id="backup-progress" value="0" max="100" hidden></progress>
+      <span class="mono muted" id="backup-status"></span>
+    </div>
+  </section>
+
+  <section id="log-sec">
+    <h2>Log</h2>
+    <div id="log" aria-live="polite"></div>
+  </section>
+</main>
+<footer>
+  FLIPSIDE is original GPL-3.0-only firmware for the M-VAVE / Donner Pocket
+  AMP. This editor never flashes firmware and never writes flash directly;
+  every write goes through the editor protocol. Morph A↔B is parked in the
+  firmware and intentionally absent here.
+</footer>
+<script id="flip-core">
+/* =====================================================================
+ * flip-core: pure protocol logic, no DOM. Extracted and unit-tested
+ * by editor/tests/editor.test.mjs (node). Mirrors, byte for byte:
+ *   firmware/include/flip_proto.h  (framing, CRC16, pack7)
+ *   firmware/app/flip_app.c        (editor handler payload layouts)
+ *   firmware/dsp/flip_param.c      (PID metadata, preset record v3)
+ *   firmware/app/flip_usb_midi.c   (SysEx carriage F0 'F' 'S' .. F7)
+ * License: GPL-3.0-only
+ * ===================================================================== */
+'use strict';
+const FlipCore = (() => {
+
+const PROTO_VERSION = 1;
+const MAX_PAYLOAD = 256;
+const CMD = {
+  PING: 0x01, GET_PARAM: 0x10, SET_PARAM: 0x11,
+  GET_PRESET: 0x20, SET_PRESET: 0x21, SELECT_PRESET: 0x22,
+  BACKUP: 0x30, RESTORE: 0x31, IR_CHUNK: 0x40, IR_COMMIT: 0x41,
+  GET_GLOBAL_EQ: 0x50, SET_GLOBAL_EQ: 0x51,
+  GET_SETLIST: 0x52, SET_SETLIST: 0x53, SETLIST_STEP: 0x54,
+  GET_FOOTSWITCH: 0x55, SET_FOOTSWITCH: 0x56,
+  RESPONSE: 0x7E, ERROR: 0x7F,
+};
+const PRESET_COUNT = 80;
+const BACKUP_RECORDS = 84;          /* 80 presets + EQ/setlist/foot/IR */
+const BACKUP_CHUNK = 128, BACKUP_CHUNKS = 6, RECORD_SIZE = 768;
+const IR_MAX_TAPS = 128;
+const SAMPLE_RATE = 44118;          /* FLIP_SAMPLE_RATE */
+const USB_VID = 0x1209, USB_PID = 0x4653;  /* provisional, flip_usb.h */
+const USB_IF_MIDI = 3, USB_EP_MIDI_OUT = 1, USB_EP_MIDI_IN = 1;
+
+/* PID metadata: id, stable name, label, min, max, default.
+ * Source: param_table in firmware/dsp/flip_param.c (append-only IDs). */
+const PARAMS = [
+  [0,'input_gain','INPUT GAIN',0,100,50],[1,'gate','GATE',0,100,20],
+  [2,'comp','COMP',0,100,20],[3,'drive','DRIVE',0,100,40],
+  [4,'drive_model','DRIVE MODEL',0,3,0],[5,'bass','BASS',0,100,50],
+  [6,'mid','MID',0,100,50],[7,'treble','TREBLE',0,100,50],
+  [8,'eq_low','EQ LOW',0,100,50],[9,'eq_mid','EQ MID',0,100,50],
+  [10,'eq_high','EQ HIGH',0,100,50],[11,'delay_ms','DELAY MS',30,900,380],
+  [12,'delay_fb','DELAY FB',0,95,35],[13,'delay_mix','DELAY MIX',0,100,15],
+  [14,'reverb_mix','REVERB MIX',0,100,25],
+  [15,'reverb_decay','REVERB DECAY',0,100,50],
+  [16,'master','MASTER',0,100,80],[17,'output_profile','OUTPUT',0,2,0],
+  [18,'delay_model','DELAY MODEL',0,8,0],
+  [19,'reverb_model','REVERB MODEL',0,6,0],
+  [20,'amp_model','AMP MODEL',0,19,0],[21,'mod_model','MOD MODEL',0,6,0],
+  [22,'mod_rate','MOD RATE',0,100,35],[23,'mod_depth','MOD DEPTH',0,100,50],
+  [24,'mod_mix','MOD MIX',0,100,40],[25,'cab_model','CAB MODEL',0,20,0],
+].map(([pid,name,label,min,max,def]) => ({pid,name,label,min,max,def}));
+const PID_COUNT = PARAMS.length; /* 26 */
+
+/* Model names: firmware/app/flip_app.c *_model_name tables. */
+const MODELS = {
+  4:  ['BOOST','OD','DIST','FUZZ'],
+  20: ['CLEAN','CRUNCH','LEAD','BRIT','TWEED','RECTO','CHIME','WARM',
+       'JAZZ','SURF','EDGE','BLUES','STACK','GRIT','SLUDGE','THRASH',
+       'TIGHT','DOOM','SOLO','ACOUSTIC'],
+  21: ['CHORUS','PHASER','TREMOLO','FLANGER','VIBRATO','ROTARY','AUTO-WAH'],
+  25: ['2X12','1X12','4X12','IR CUSTOM','1X10','2X10','4X10','1X15','2X15',
+       'OPEN 1X12','OPEN 2X12','CLOSED 2X12','VINTAGE 4X12','MODERN 4X12',
+       'BRIGHT 1X12','DARK 2X12','SCOOP 4X12','MID 2X12','SMALL 1X8',
+       'SUB 2X12','AIR 2X12'],
+  18: ['DIGITAL','ANALOG','TAPE','PING-PONG','DUCKING','DOTTED','DUAL',
+       'REVERSE','MODULATED'],
+  19: ['HALL','ROOM','PLATE','SPRING','SWELL','SHIMMER','CLOUD'],
+  17: ['PHONES','AMP','MIXER'],
+};
+/* Chain blocks: enable bit (flip_fx.h), label, model PID or fixed text,
+ * parameter PIDs shown under Parameters in chain order. */
+const BLOCKS = [
+  {bit:0x01,label:'GATE', fixed:'THRESH',  params:[1]},
+  {bit:0x02,label:'COMP', fixed:'LEVEL',   params:[2]},
+  {bit:0x04,label:'DRIVE',modelPid:4,      params:[3]},
+  {bit:0x08,label:'AMP',  modelPid:20,     params:[5,6,7,8,9,10]},
+  {bit:0x10,label:'MOD',  modelPid:21,     params:[22,23,24]},
+  {bit:0x20,label:'CAB',  modelPid:25,     params:[]},
+  {bit:0x40,label:'DLY',  modelPid:18,     params:[11,12,13]},
+  {bit:0x80,label:'REV',  modelPid:19,     params:[14,15]},
+];
+const MASTER_PARAMS = [0,16,17];
+const GEQ_FREQS = [80,250,800,2500,8000];
+const FOOT_ACTIONS = ['NONE','PRESET -','PRESET +','SCENE A','SCENE B',
+  'TUNER','LOOPER','BYPASS','MUTE','SETLIST -','SETLIST +','SCENE C',
+  'SCENE D'];
+/* Factory preset names P01..P80: factory_preset_name/factory_table
+ * in firmware/app/flip_app.c. Display only; saved presets may differ. */
+const FACTORY_NAMES = [
+  'CLEAN','CRUNCH','HIGH GAIN','LEAD',
+  'GLASS LAKE','WARM ROOM','JAZZ CLUB','SURF BREAK','ACOUSTIC AIR',
+  'PORCH LIGHT','CLEAN STACK','MIDNIGHT CLEAN',
+  'EDGE OF TOWN','BLUES PORCH','SWAMP GRIT','TWEED SMOKE','CRUNCH TIME',
+  'BRIT BITE','STACK ATTACK','GARAGE DOOR',
+  'ARENA ROCK','LEAD SINGER','SOLO FLIGHT','BRIT LEAD','CRUNCH LEAD',
+  'POWER CHORD','HIGHWAY DRIVE','STADIUM','FLYING SOLO','ROCK BOTTOM',
+  'THRASH CAN','TIGHT ROPE','RECTO RIOT','DOOM BELLS','SLUDGE POND',
+  'CORE BREAKER','SCOOPED','SUB DROP','RIFF MACHINE','WALL OF FUZZ',
+  'CLOUD CHORUS','PHASE MOON','TREMOLO BAY','FLANGE RIVER','ECHO CANYON',
+  'TAPE GHOST','GLASS ECHO','SLOW SWELL','SPRING TANK','DREAM POP',
+  'DEEP POCKET','BASS CAB','SUB BASS','FUNK CHOP','JAZZ BOX',
+  'ACOUSTIC WARM','NYLON TOUCH','PICKIN PORCH','CHICKEN PICK','LOW RIDER',
+  'FUZZ BOX','BROKEN RADIO','LO FI LOOP','DOOM ROOM','SLUDGE HAMMER',
+  'THRASH LEAD','TIGHT SOLO','RECTO LEAD','SOLO BURN','STACK BURN',
+  'FIRST LIGHT','LAST TRAIN','BLUE HOUR','GOLDEN HOUR','MIDNIGHT RIFF',
+  'HEAVY WEATHER','CLEAR SKY','ROUGH EDGE','FINAL SOLO','FLIPSIDE',
+];
+
+/* ---- byte helpers ---- */
+const u8 = (a) => Uint8Array.from(a);
+const clampParam = (pid, v) => {
+  const m = PARAMS[pid]; if (!m) throw new Error('unknown PID ' + pid);
+  return Math.max(m.min, Math.min(m.max, Math.round(v)));
+};
+function putU16(a, o, v){ a[o]=v&0xFF; a[o+1]=(v>>8)&0xFF; }
+function putU32(a, o, v){ for(let i=0;i<4;i++) a[o+i]=(v>>>(8*i))&0xFF; }
+function getU16(a, o){ return a[o] | (a[o+1]<<8); }
+function getI32(a, o){
+  return (a[o] | (a[o+1]<<8) | (a[o+2]<<16) | (a[o+3]<<24)) | 0;
+}
+function hex(bytes, max){
+  const b = max ? bytes.slice(0,max) : bytes;
+  return [...b].map(x=>x.toString(16).padStart(2,'0')).join(' ') +
+         (max && bytes.length>max ? ' …' : '');
+}
+
+/* ---- CRCs (flip_proto.c CRC16-CCITT poly 0x1021 init 0xFFFF;
+ *      flip_param.c CRC32 IEEE reflected) ---- */
+function crc16(data){
+  let crc = 0xFFFF;
+  for (const byte of data){
+    crc ^= byte << 8;
+    for (let b=0;b<8;b++)
+      crc = (crc & 0x8000) ? ((crc<<1)^0x1021) : (crc<<1);
+    crc &= 0xFFFF;
+  }
+  return crc;
+}
+function crc32(data){
+  let crc = 0xFFFFFFFF;
+  for (const byte of data){
+    crc ^= byte;
+    for (let b=0;b<8;b++)
+      crc = (crc>>>1) ^ (0xEDB88320 & -(crc & 1));
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+/* ---- 7-bit packing (flip_proto_pack7/unpack7) ---- */
+function pack7(src){
+  const out = [];
+  for (let i=0;i<src.length;i+=7){
+    const n = Math.min(7, src.length-i);
+    let hdr = 0;
+    for (let j=0;j<n;j++) if (src[i+j] & 0x80) hdr |= 1<<j;
+    out.push(hdr);
+    for (let j=0;j<n;j++) out.push(src[i+j] & 0x7F);
+  }
+  return u8(out);
+}
+function unpack7(src){
+  const out = [];
+  let i = 0;
+  while (i < src.length){
+    const hdr = src[i++];
+    if (hdr & 0x80) throw new Error('pack7: header MSB set');
+    const n = Math.min(7, src.length-i);
+    for (let j=0;j<n;j++){
+      const b = src[i+j];
+      if (b & 0x80) throw new Error('pack7: data MSB set');
+      out.push(b | ((hdr>>j & 1) ? 0x80 : 0));
+    }
+    i += n;
+  }
+  return u8(out);
+}
+
+/* ---- framing ---- */
+/* Raw frame: F0 'F' 'S' ver cmd len_lo len_hi payload crc_lo crc_hi F7
+ * CRC16 over ver..payload. */
+function encodeFrame(cmd, payload){
+  payload = payload ? u8(payload) : new Uint8Array(0);
+  if (payload.length > MAX_PAYLOAD)
+    throw new Error('payload ' + payload.length + ' > ' + MAX_PAYLOAD);
+  const frame = new Uint8Array(10 + payload.length);
+  frame[0]=0xF0; frame[1]=0x46; frame[2]=0x53; /* 'F' 'S' */
+  frame[3]=PROTO_VERSION; frame[4]=cmd;
+  putU16(frame,5,payload.length);
+  frame.set(payload,7);
+  putU16(frame,7+payload.length, crc16(frame.subarray(3,7+payload.length)));
+  frame[9+payload.length]=0xF7;
+  return frame;
+}
+function decodeFrame(frame){
+  if (frame.length < 10 || frame[0]!==0xF0 || frame[1]!==0x46 ||
+      frame[2]!==0x53 || frame[frame.length-1]!==0xF7)
+    throw new Error('bad frame magic/end');
+  if (frame[3] !== PROTO_VERSION)
+    throw new Error('proto version ' + frame[3] + ' != ' + PROTO_VERSION);
+  const len = getU16(frame,5);
+  if (len > MAX_PAYLOAD || frame.length !== 10+len)
+    throw new Error('bad frame length ' + len);
+  const want = getU16(frame,7+len);
+  const got = crc16(frame.subarray(3,7+len));
+  if (want !== got) throw new Error('frame CRC16 mismatch');
+  return {cmd: frame[4], payload: frame.slice(7,7+len)};
+}
+/* SysEx carriage: F0 'F' 'S' pack7(ver..crc) F7 (flip_usb_midi.c). */
+function frameToSysex(frame){
+  decodeFrame(frame); /* never emit a frame we cannot parse back */
+  const packed = pack7(frame.subarray(3, frame.length-1));
+  const out = new Uint8Array(4 + packed.length);
+  out[0]=0xF0; out[1]=0x46; out[2]=0x53;
+  out.set(packed,3); out[out.length-1]=0xF7;
+  return out;
+}
+function sysexToFrame(sysex){
+  if (sysex.length < 5 || sysex[0]!==0xF0 || sysex[1]!==0x46 ||
+      sysex[2]!==0x53 || sysex[sysex.length-1]!==0xF7)
+    throw new Error('not a FLIPSIDE editor SysEx');
+  const body = unpack7(sysex.subarray(3, sysex.length-1));
+  const frame = new Uint8Array(4 + body.length);
+  frame[0]=0xF0; frame[1]=0x46; frame[2]=0x53;
+  frame.set(body,3); frame[frame.length-1]=0xF7;
+  decodeFrame(frame); /* validates version/length/CRC */
+  return frame;
+}
+const requestSysex = (cmd, payload) => frameToSysex(encodeFrame(cmd,payload));
+
+/* USB-MIDI event packets (CIN 0x4 start/continue, 0x5/0x6/0x7 end
+ * with 1/2/3 bytes) — mirror of send_sysex in flip_usb_midi.c. */
+function sysexToUsbMidiPackets(sysex){
+  const packets = [];
+  let pos = 0;
+  while (pos < sysex.length){
+    const remain = sysex.length - pos;
+    const pkt = new Uint8Array(4);
+    if (remain > 3){
+      pkt[0]=0x04; pkt.set(sysex.subarray(pos,pos+3),1); pos += 3;
+    } else {
+      pkt[0]=0x04+remain; pkt.set(sysex.subarray(pos),1); pos = sysex.length;
+    }
+    packets.push(pkt);
+  }
+  return packets;
+}
+/* Stateful USB-MIDI packet -> SysEx reassembler (WebUSB IN side). */
+class UsbMidiSysexRx {
+  constructor(){ this.buf = []; this.active = false; }
+  /* Feed one 4-byte packet; returns a complete SysEx or null. */
+  feed(pkt){
+    const cin = pkt[0] & 0x0F;
+    if (cin === 0x04){
+      if (!this.active && pkt[1] !== 0xF0) return null;
+      this.active = true;
+      this.buf.push(pkt[1],pkt[2],pkt[3]);
+      return null;
+    }
+    if (cin >= 0x05 && cin <= 0x07){
+      const n = cin - 0x04;
+      if (!this.active && pkt[1] !== 0xF0) return null;
+      this.active = true;
+      for (let i=0;i<n;i++) this.buf.push(pkt[1+i]);
+      this.active = false;
+      const out = u8(this.buf); this.buf = [];
+      return (out.length && out[out.length-1]===0xF7) ? out : null;
+    }
+    return null; /* CC/PC/note packets: not editor replies */
+  }
+}
+
+/* ---- preset record (schema v3, flip_param.c) ----
+ * magic FLPR | u16 ver=3 | u16 hdr=8 | name[16] | fx | fx_b |
+ * 4 x (scene_enabled u8 + params) | zero pad | CRC32 at 764.
+ * Param set (37 B): enabled, dither, order[8], PIDs in ID order
+ * (delay_ms u16, rest u8). */
+function writeParamSet(out, pos, enabled, dither, order, values){
+  out[pos++] = enabled & 0xFF;
+  out[pos++] = dither ? 1 : 0;
+  for (let i=0;i<8;i++) out[pos++] = order[i] & 0xFF;
+  for (let pid=0;pid<PID_COUNT;pid++){
+    const v = clampParam(pid, values[pid]);
+    if (pid === 11){ putU16(out,pos,v); pos += 2; }
+    else out[pos++] = v;
+  }
+  return pos;
+}
+function readParamSet(bytes, pos, pidCount){
+  const enabled = bytes[pos], dither = bytes[pos+1] !== 0;
+  const order = [...bytes.subarray(pos+2,pos+10)];
+  pos += 10;
+  const values = PARAMS.map(p=>p.def);
+  for (let pid=0;pid<pidCount;pid++){
+    if (pid === 11){ values[pid]=clampParam(pid,getU16(bytes,pos)); pos+=2; }
+    else values[pid]=clampParam(pid,bytes[pos++]);
+  }
+  return {enabled,dither,order,values,next:pos};
+}
+function buildPresetRecord({name, enabled, dither, order, values}){
+  const out = new Uint8Array(RECORD_SIZE);
+  out.set([0x46,0x4C,0x50,0x52],0); /* FLPR */
+  putU16(out,4,3); putU16(out,6,8);
+  const clean = String(name||'').toUpperCase().replace(/[^\x20-\x7E]/g,'')
+                    .slice(0,15);
+  for (let i=0;i<clean.length;i++) out[8+i]=clean.charCodeAt(i);
+  const ord = order && order.length===8 ? order : [0,1,2,3,4,5,6,7];
+  let pos = 24;
+  pos = writeParamSet(out,pos,enabled,dither,ord,values);   /* fx */
+  pos = writeParamSet(out,pos,enabled,dither,ord,values);   /* fx_b clone */
+  for (let s=0;s<4;s++){                                    /* scenes */
+    out[pos++] = s===0 ? 1 : 0;                             /* A on, B-D off */
+    pos = writeParamSet(out,pos,enabled,dither,ord,values);
+  }
+  putU32(out, RECORD_SIZE-4, crc32(out.subarray(0,RECORD_SIZE-4)));
+  return out;
+}
+function parsePresetRecord(bytes){
+  if (bytes.length !== RECORD_SIZE) throw new Error('record not 768 B');
+  if (bytes[0]!==0x46||bytes[1]!==0x4C||bytes[2]!==0x50||bytes[3]!==0x52)
+    throw new Error('record magic not FLPR');
+  const version = getU16(bytes,4);
+  if (version < 2 || version > 3)
+    throw new Error('preset schema v'+version+' unsupported by editor');
+  if (getU32(bytes,RECORD_SIZE-4) !== crc32(bytes.subarray(0,RECORD_SIZE-4)))
+    throw new Error('preset record CRC32 mismatch');
+  let name = '';
+  for (let i=0;i<16 && bytes[8+i];i++) name += String.fromCharCode(bytes[8+i]);
+  const fx = readParamSet(bytes,24, version>=3 ? PID_COUNT : 25);
+  return {name:name.trim(), version, enabled:fx.enabled, dither:fx.dither,
+          order:fx.order, values:fx.values};
+}
+function getU32(a,o){ return (a[o]|(a[o+1]<<8)|(a[o+2]<<16)|(a[o+3]<<24))>>>0; }
+
+/* ---- backup file (.flipside-backup.json) ---- */
+function bytesToB64(bytes){
+  let s = '';
+  for (let i=0;i<bytes.length;i+=0x8000)
+    s += String.fromCharCode(...bytes.subarray(i,i+0x8000));
+  return btoa(s);
+}
+function b64ToBytes(text){
+  const s = atob(text);
+  const out = new Uint8Array(s.length);
+  for (let i=0;i<s.length;i++) out[i]=s.charCodeAt(i);
+  return out;
+}
+const BACKUP_KIND_LABEL = (kind) =>
+  kind < PRESET_COUNT ? 'P'+String(kind+1).padStart(2,'0') :
+  ['GLOBAL EQ','SETLIST','FOOTSWITCH','USER IR'][kind-PRESET_COUNT] ||
+  ('KIND '+kind);
+/* records: [{kind, present, data:Uint8Array|null}] (present 0/1/2). */
+function serializeBackup(records, createdIso){
+  const doc = {
+    format:'flipside-backup', version:2,
+    created: createdIso || new Date().toISOString(),
+    recordSize: RECORD_SIZE,
+    note:'Raw FLIPSIDE bank records via editor BACKUP. Restore '+
+         'validates CRC32 here and record format on the device.',
+    records: records.map(r=>({
+      kind:r.kind, label:BACKUP_KIND_LABEL(r.kind), present:r.present,
+      crc32: r.data ? crc32(r.data).toString(16).padStart(8,'0') : null,
+      data: r.data ? bytesToB64(r.data) : null,
+    })),
+  };
+  return JSON.stringify(doc,null,1);
+}
+function parseBackup(text){
+  let doc;
+  try { doc = JSON.parse(text); }
+  catch(e){ throw new Error('backup file is not JSON'); }
+  if (!doc || doc.format !== 'flipside-backup')
+    throw new Error('not a flipside-backup file');
+  if (doc.version !== 2)
+    throw new Error('backup version '+doc.version+' unsupported (want 2)');
+  if (!Array.isArray(doc.records) || !doc.records.length)
+    throw new Error('backup has no records');
+  const seen = new Set();
+  const records = doc.records.map(r=>{
+    if (!Number.isInteger(r.kind) || r.kind<0 || r.kind>=BACKUP_RECORDS)
+      throw new Error('bad record kind '+r.kind);
+    if (seen.has(r.kind)) throw new Error('duplicate record kind '+r.kind);
+    seen.add(r.kind);
+    if (![0,1,2].includes(r.present))
+      throw new Error('bad present flag for kind '+r.kind);
+    let data = null;
+    if (r.present === 0){
+      if (r.data) throw new Error('absent kind '+r.kind+' carries data');
+    } else {
+      if (!r.data) throw new Error('present kind '+r.kind+' has no data');
+      data = b64ToBytes(r.data);
+      if (data.length !== RECORD_SIZE)
+        throw new Error('kind '+r.kind+' data is '+data.length+' B, want 768');
+      const crc = crc32(data).toString(16).padStart(8,'0');
+      if (r.crc32 && r.crc32.toLowerCase() !== crc)
+        throw new Error('kind '+r.kind+' CRC32 mismatch in file');
+    }
+    return {kind:r.kind, present:r.present, data};
+  });
+  records.sort((a,b)=>a.kind-b.kind);
+  return {created:doc.created||null, records};
+}
+
+/* ---- WAV -> user IR taps ---- */
+/* Parse RIFF/WAVE PCM16/24/32 or float32, downmix, linear-resample
+ * to 44118 Hz, keep first 128 taps, peak-normalise to 0.89.
+ * Throws on anything it cannot honestly convert. */
+function wavToIr(buffer){
+  const v = new DataView(buffer);
+  const tag = (o)=>String.fromCharCode(v.getUint8(o),v.getUint8(o+1),
+                                       v.getUint8(o+2),v.getUint8(o+3));
+  if (buffer.byteLength < 44 || tag(0)!=='RIFF' || tag(8)!=='WAVE')
+    throw new Error('not a RIFF/WAVE file');
+  let fmt=null, dataOff=-1, dataLen=0;
+  for (let o=12; o+8<=buffer.byteLength; ){
+    const id=tag(o), size=v.getUint32(o+4,true);
+    if (id==='fmt '){
+      fmt={format:v.getUint16(o+8,true), channels:v.getUint16(o+10,true),
+           rate:v.getUint32(o+12,true), bits:v.getUint16(o+22,true)};
+    } else if (id==='data'){ dataOff=o+8; dataLen=size; }
+    o += 8 + size + (size & 1);
+  }
+  if (!fmt || dataOff<0) throw new Error('WAV missing fmt/data chunk');
+  if (fmt.channels<1 || fmt.channels>8 || fmt.rate<4000 || fmt.rate>384000)
+    throw new Error('unsupported WAV channels/rate');
+  const bytesPer = fmt.bits/8;
+  if (![2,3,4].includes(bytesPer) || ![1,3].includes(fmt.format))
+    throw new Error('unsupported WAV encoding (want PCM16/24/32 or float32)');
+  const frames = Math.floor(Math.min(dataLen,buffer.byteLength-dataOff) /
+                            (bytesPer*fmt.channels));
+  if (!frames) throw new Error('WAV has no samples');
+  const mono = new Float64Array(frames);
+  for (let f=0;f<frames;f++){
+    let sum=0;
+    for (let c=0;c<fmt.channels;c++){
+      const o=dataOff+(f*fmt.channels+c)*bytesPer;
+      if (fmt.format===3) sum += v.getFloat32(o,true);
+      else if (fmt.bits===16) sum += v.getInt16(o,true)/32768;
+      else if (fmt.bits===24){
+        let x=v.getUint8(o)|(v.getUint8(o+1)<<8)|(v.getUint8(o+2)<<16);
+        if (x & 0x800000) x -= 0x1000000;
+        sum += x/8388608;
+      } else sum += v.getInt32(o,true)/2147483648;
+    }
+    mono[f]=sum/fmt.channels;
+  }
+  /* Resample (linear) to device rate; keep IR_MAX_TAPS. */
+  const ratio = fmt.rate / SAMPLE_RATE;
+  const available = Math.floor(frames / ratio);
+  const tapsF = [];
+  for (let i=0;i<Math.min(IR_MAX_TAPS,available);i++){
+    const src=i*ratio, i0=Math.floor(src), frac=src-i0;
+    const a=mono[i0], b=mono[Math.min(frames-1,i0+1)];
+    tapsF.push(a+(b-a)*frac);
+  }
+  let peak=0; for (const x of tapsF) peak=Math.max(peak,Math.abs(x));
+  if (!(peak>1e-6)) throw new Error('IR is silent (firmware would reject it)');
+  const gain=0.89/peak;
+  const taps=new Int16Array(tapsF.length);
+  tapsF.forEach((x,i)=>{
+    taps[i]=Math.max(-32768,Math.min(32767,Math.round(x*gain*32767)));
+  });
+  if (![...taps].some(x=>x!==0)) throw new Error('IR quantises to silence');
+  return {taps, sourceRate:fmt.rate, channels:fmt.channels,
+          sourceFrames:frames, truncated:available>IR_MAX_TAPS,
+          peakBefore:peak};
+}
+/* IR_CHUNK payloads: [offset u16, count u8, count x int16 LE]. */
+function irChunkPayloads(taps){
+  const out=[];
+  for (let off=0; off<taps.length; off+=64){
+    const n=Math.min(64,taps.length-off);
+    const p=new Uint8Array(3+2*n);
+    putU16(p,0,off); p[2]=n;
+    for (let i=0;i<n;i++) putU16(p,3+2*i,taps[off+i]&0xFFFF);
+    out.push(p);
+  }
+  return out;
+}
+
+/* ---- Mock device: faithful in-page editor-protocol loopback ----
+ * Mirrors flip_app_editor_handle semantics (clamping, error replies,
+ * chunk sessions, per-record restore atomicity, absent-preset skip)
+ * so the UI and tests exercise the real wire format. It is not DSP
+ * and not the pedal. */
+class MockDevice {
+  constructor(){
+    this.slot = 0;
+    this.name = FACTORY_NAMES[0];
+    this.enabled = 0xFF & ~0x10; /* MOD off, like factory P01 base */
+    this.dirty = false;
+    this.scene = 0; this.sceneMask = 1;
+    this.values = PARAMS.map(p=>p.def);
+    this.values[3]=25; this.values[2]=45; this.values[1]=15;
+    this.values[5]=55; this.values[6]=45; this.values[7]=60;
+    this.values[13]=18; this.values[14]=35; this.values[16]=91;
+    this.values[0]=58; this.enabled = 0xFF;
+    this.values[21]=0; this.values[22]=30; this.values[23]=45;
+    this.values[24]=35;
+    this.eq = {enabled:false, gains:[0,0,0,0,0]}; /* half-dB */
+    this.setlist = {count:4,pos:0,active:false,entries:[0,1,2,3]};
+    this.foot = {actions:[1,2,5,6], exprCc:11, exprPid:16};
+    this.irTaps = new Int16Array(0);
+    this.irStage = new Int16Array(IR_MAX_TAPS); this.irStageLen = 0;
+    /* Bank records: a few saved presets + globals present, rest absent. */
+    this.records = new Map();
+    for (const slot of [0,1,4]){
+      const vals = PARAMS.map(p=>p.def);
+      vals[20]=slot===1?1:slot===4?6:0; vals[3]=25+slot*15;
+      this.records.set(slot, buildPresetRecord({
+        name:FACTORY_NAMES[slot], enabled:0xFF, dither:true,
+        order:[0,1,2,3,4,5,6,7], values:vals}));
+    }
+    this.records.set(80,this.globalRecord([0x46,0x4C,0x45,0x51])); /* FLEQ */
+    this.records.set(81,this.globalRecord([0x46,0x4C,0x53,0x4C])); /* FLSL */
+    this.records.set(82,this.globalRecord([0x46,0x4C,0x46,0x53])); /* FLFS */
+    this.restore = null; this.setPreset = null;
+    this.stage = new Uint8Array(RECORD_SIZE);
+  }
+  globalRecord(magic){
+    const r=new Uint8Array(RECORD_SIZE); r.set(magic,0);
+    putU32(r,RECORD_SIZE-4,crc32(r.subarray(0,RECORD_SIZE-4)));
+    return r;
+  }
+  recordPresent(kind){
+    if (this.records.has(kind)) return 1;
+    if (kind>=80 && kind<=82) return 1; /* globals serialise current */
+    return 0;
+  }
+  recordBytes(kind){
+    if (this.records.has(kind)) return this.records.get(kind);
+    if (kind>=80 && kind<=82)
+      return this.globalRecord([[0x46,0x4C,0x45,0x51],
+        [0x46,0x4C,0x53,0x4C],[0x46,0x4C,0x46,0x53]][kind-80]);
+    return null;
+  }
+  loadSlot(slot){
+    this.slot = slot % PRESET_COUNT;
+    const rec = this.records.get(this.slot);
+    if (rec){
+      try{
+        const p=parsePresetRecord(rec);
+        this.name=p.name||FACTORY_NAMES[this.slot];
+        this.enabled=p.enabled; this.values=p.values;
+      }catch(e){ this.name=FACTORY_NAMES[this.slot]; }
+    } else {
+      this.name = FACTORY_NAMES[this.slot];
+      this.values = PARAMS.map(p=>p.def);
+      this.enabled = 0xFF;
+    }
+    this.dirty=false; this.scene=0; this.sceneMask=1;
+  }
+  /* Returns {cmd, payload} like flip_app_editor_handle. */
+  handle(cmd, payload){
+    const err = ()=>({cmd:CMD.ERROR, payload:u8([cmd])});
+    const ok = (p)=>({cmd:CMD.RESPONSE, payload:u8(p)});
+    switch(cmd){
+    case CMD.PING:
+      return ok([PROTO_VERSION,this.slot,PID_COUNT&0xFF,PID_COUNT>>8,
+                 this.irTaps.length & 0xFF]);
+    case CMD.GET_PARAM: {
+      if (payload.length<2) return err();
+      const pid=getU16(payload,0);
+      if (pid>=PID_COUNT) return err();
+      const p=new Uint8Array(6); putU16(p,0,pid);
+      putU32(p,2,this.values[pid]>>>0); return ok(p);
+    }
+    case CMD.SET_PARAM: {
+      if (payload.length<6) return err();
+      const pid=getU16(payload,0);
+      if (pid>=PID_COUNT) return err();
+      this.values[pid]=clampParam(pid,getI32(payload,2));
+      this.dirty=true;
+      const p=new Uint8Array(6); putU16(p,0,pid);
+      putU32(p,2,this.values[pid]>>>0); return ok(p);
+    }
+    case CMD.GET_PRESET: {
+      const p=new Uint8Array(22);
+      p[0]=this.slot;
+      const name=this.name.slice(0,15);
+      for(let i=0;i<name.length;i++) p[1+i]=name.charCodeAt(i);
+      p[17]=this.enabled; p[18]=this.values[25];
+      p[19]=this.dirty?1:0; p[20]=this.scene; p[21]=this.sceneMask;
+      return ok(p);
+    }
+    case CMD.SELECT_PRESET:
+      if (payload.length<1) return err();
+      this.loadSlot(payload[0]); return ok([this.slot]);
+    case CMD.GET_GLOBAL_EQ:
+      return ok([this.eq.enabled?1:0,
+                 ...this.eq.gains.map(g=>g&0xFF)]);
+    case CMD.SET_GLOBAL_EQ: {
+      if (payload.length<6) return err();
+      this.eq.enabled=payload[0]!==0;
+      this.eq.gains=[...payload.subarray(1,6)].map(
+        b=>Math.max(-24,Math.min(24,b>127?b-256:b)));
+      return ok([this.eq.enabled?1:0,...this.eq.gains.map(g=>g&0xFF)]);
+    }
+    case CMD.GET_SETLIST:
+      return ok([this.setlist.count,this.setlist.pos,
+                 this.setlist.active?1:0,
+                 ...this.setlist.entries.slice(0,this.setlist.count)]);
+    case CMD.SET_SETLIST: {
+      if (payload.length<2) return err();
+      const n=payload[0], entries=[...payload.subarray(1,1+n)];
+      if (n<1||n>32||entries.length<n||entries.some(e=>e>=PRESET_COUNT))
+        return err();
+      this.setlist.entries=entries; this.setlist.count=n;
+      if (this.setlist.pos>=n) this.setlist.pos=n-1;
+      return this.handle(CMD.GET_SETLIST,new Uint8Array(0));
+    }
+    case CMD.SETLIST_STEP: {
+      if (payload.length<1) return err();
+      const dir=(payload[0]>127?payload[0]-256:payload[0])<0?-1:1;
+      const n=this.setlist.count;
+      this.setlist.pos=((this.setlist.pos+dir)%n+n)%n;
+      this.setlist.active=true;
+      this.loadSlot(this.setlist.entries[this.setlist.pos]);
+      return ok([this.setlist.pos,this.slot]);
+    }
+    case CMD.GET_FOOTSWITCH: {
+      const p=new Uint8Array(7);
+      p.set(this.foot.actions,0); p[4]=this.foot.exprCc;
+      putU16(p,5,this.foot.exprPid); return ok(p);
+    }
+    case CMD.SET_FOOTSWITCH: {
+      if (payload.length<7) return err();
+      const actions=[...payload.subarray(0,4)], cc=payload[4];
+      const pid=getU16(payload,5);
+      if (actions.some(a=>a>=FOOT_ACTIONS.length)||cc>127||
+          (cc>=20&&cc<24)||pid>=PID_COUNT) return err();
+      this.foot={actions,exprCc:cc,exprPid:pid};
+      return this.handle(CMD.GET_FOOTSWITCH,new Uint8Array(0));
+    }
+    case CMD.IR_CHUNK: {
+      if (payload.length<3) return err();
+      const off=getU16(payload,0), n=payload[2];
+      if (!n||off+n>IR_MAX_TAPS||payload.length<3+2*n) return err();
+      for(let i=0;i<n;i++){
+        let x=getU16(payload,3+2*i); if(x>32767)x-=65536;
+        this.irStage[off+i]=x;
+      }
+      this.irStageLen=Math.max(this.irStageLen,off+n);
+      const p=new Uint8Array(2); putU16(p,0,this.irStageLen); return ok(p);
+    }
+    case CMD.IR_COMMIT: {
+      if (payload.length<2) return err();
+      const total=getU16(payload,0);
+      if (total>this.irStageLen) return err();
+      if (total>0 && ![...this.irStage.subarray(0,total)].some(x=>x!==0))
+        return err();
+      this.irTaps=Int16Array.from(this.irStage.subarray(0,total));
+      if (total>0){
+        const rec=new Uint8Array(RECORD_SIZE);
+        rec.set([0x46,0x4C,0x49,0x52],0); putU16(rec,4,total);
+        for(let i=0;i<total;i++) putU16(rec,16+2*i,this.irTaps[i]&0xFFFF);
+        this.records.set(83,rec);
+      } else this.records.delete(83);
+      this.irStageLen=0;
+      const p=new Uint8Array(3); putU16(p,0,this.irTaps.length); p[2]=1;
+      return ok(p);
+    }
+    case CMD.BACKUP: return this.backup(payload,ok,err);
+    case CMD.RESTORE: return this.restoreCmd(payload,ok,err);
+    case CMD.SET_PRESET: return this.setPresetCmd(payload,ok,err);
+    default: return err();
+    }
+  }
+  backup(payload,ok,err){
+    if (payload.length<1) return err();
+    const version=(payload.length>=2&&payload[0]===0&&payload[1]===1)||
+                  (payload.length>=3&&payload[0]===1&&payload[2]===1)||
+                  (payload.length>=4&&payload[0]===2&&payload[3]===1)?1:2;
+    const canon=(wire)=> version===1
+      ? (wire<40?wire:wire<=42?PRESET_COUNT+(wire-40):-1)
+      : (wire<BACKUP_RECORDS?wire:-1);
+    if (payload[0]===0){
+      const records=version===1?43:BACKUP_RECORDS;
+      const mask=version===1?6:11;
+      const p=new Uint8Array(5+mask);
+      p[0]=0;p[1]=version;p[2]=records;p[3]=BACKUP_CHUNK;p[4]=BACKUP_CHUNKS;
+      for(let wire=0;wire<records;wire++){
+        const kind=canon(wire);
+        if (kind>=0&&this.recordPresent(kind)!==0)
+          p[5+(wire>>3)]|=1<<(wire&7);
+      }
+      return ok(p);
+    }
+    if (payload[0]===1){
+      if (payload.length<2) return err();
+      const kind=canon(payload[1]); if(kind<0) return err();
+      const present=this.recordPresent(kind);
+      const p=new Uint8Array(9);
+      p[0]=1;p[1]=payload[1];p[2]=present;
+      putU32(p,3,present?crc32(this.recordBytes(kind)):0);
+      putU16(p,7,present?RECORD_SIZE:0);
+      return ok(p);
+    }
+    if (payload[0]===2){
+      if (payload.length<3||payload[2]>=BACKUP_CHUNKS) return err();
+      const kind=canon(payload[1]); if(kind<0) return err();
+      const present=this.recordPresent(kind);
+      if (!present) return ok([2,payload[1],payload[2],0]);
+      const p=new Uint8Array(4+BACKUP_CHUNK);
+      p[0]=2;p[1]=payload[1];p[2]=payload[2];p[3]=present;
+      p.set(this.recordBytes(kind).subarray(
+        payload[2]*BACKUP_CHUNK,(payload[2]+1)*BACKUP_CHUNK),4);
+      return ok(p);
+    }
+    return err();
+  }
+  restoreCmd(payload,ok,err){
+    if (payload.length<1) return err();
+    const sub=payload[0];
+    if (sub===0||sub===4||sub===5){
+      const version=sub===0?1:2, append=sub===5;
+      if (payload.length<2) return err();
+      if (append&&(!this.restore||this.restore.version!==2)) return err();
+      if (!append&&this.setPreset) return err();
+      const n=payload[1], entry=version===1?5:6;
+      const base=append?this.restore.entries.length:0;
+      if (n<1||base+n>BACKUP_RECORDS||payload.length<2+entry*n) return err();
+      if (!append) this.restore={version,entries:[],stageKind:-1,
+                                 stageMask:0,committed:0};
+      for(let i=0;i<n;i++){
+        const e=payload.subarray(2+entry*i,2+entry*(i+1));
+        let wire,present,crc;
+        if (version===1){ wire=e[0]&0x3F; present=e[0]>>6; crc=getU32(e,1); }
+        else { wire=e[0]; present=e[1]; crc=getU32(e,2); }
+        const kind=version===1
+          ? (wire<40?wire:wire<=42?PRESET_COUNT+(wire-40):-1)
+          : (wire<BACKUP_RECORDS?wire:-1);
+        if (kind<0||present>2||
+            this.restore.entries.some(x=>x.kind===kind)){
+          this.restore=null; return err();
+        }
+        this.restore.entries.push({kind,wire,present,crc,done:false});
+      }
+      return ok([sub,append?this.restore.entries.length:n]);
+    }
+    if (sub===1){
+      if (!this.restore||payload.length<3) return err();
+      const e=this.restore.entries.find(x=>x.wire===payload[1]);
+      const idx=payload[2];
+      if (!e||e.present===0||idx>=BACKUP_CHUNKS||
+          payload.length<3+BACKUP_CHUNK) return err();
+      if (this.restore.stageKind!==e.kind){
+        this.restore.stageKind=e.kind; this.restore.stageMask=0;
+      }
+      this.stage.set(payload.subarray(3,3+BACKUP_CHUNK),idx*BACKUP_CHUNK);
+      this.restore.stageMask|=1<<idx;
+      return ok([1,payload[1],idx,this.restore.stageMask]);
+    }
+    if (sub===2){
+      if (!this.restore||payload.length<2) return err();
+      const e=this.restore.entries.find(x=>x.wire===payload[1]);
+      if (!e) return err();
+      if (e.present===0) return ok([2,payload[1],1]); /* skip, no tombstone */
+      if (this.restore.stageKind!==e.kind||
+          this.restore.stageMask!==0x3F||
+          crc32(this.stage)!==e.crc) return err();
+      if (e.kind<PRESET_COUNT){
+        try{ parsePresetRecord(this.stage); }catch(x){ return err(); }
+      }
+      this.records.set(e.kind,Uint8Array.from(this.stage));
+      e.done=true; this.restore.committed++;
+      this.restore.stageKind=-1; this.restore.stageMask=0;
+      if (e.kind===this.slot) this.loadSlot(this.slot);
+      if (e.kind===83){ /* firmware ir_load() after restore commit */
+        const len=Math.min(IR_MAX_TAPS,getU16(this.stage,4));
+        this.irTaps=new Int16Array(len);
+        for(let i=0;i<len;i++){
+          let x=getU16(this.stage,16+2*i); if(x>32767)x-=65536;
+          this.irTaps[i]=x;
+        }
+      }
+      return ok([2,payload[1],0]);
+    }
+    if (sub===3){
+      const done=this.restore?this.restore.committed:0;
+      this.restore=null;
+      return ok([3,done]);
+    }
+    return err();
+  }
+  setPresetCmd(payload,ok,err){
+    if (payload.length<1) return err();
+    const sub=payload[0];
+    if (sub===0){
+      if (payload.length<6||payload[1]>=PRESET_COUNT||this.restore)
+        return err();
+      this.setPreset={slot:payload[1],mask:0,crc:getU32(payload,2)};
+      return ok([0,payload[1]]);
+    }
+    if (sub===1){
+      if (!this.setPreset||payload.length<3||
+          payload[1]!==this.setPreset.slot||payload[2]>=BACKUP_CHUNKS||
+          payload.length<3+BACKUP_CHUNK) return err();
+      this.stage.set(payload.subarray(3,3+BACKUP_CHUNK),
+                     payload[2]*BACKUP_CHUNK);
+      this.setPreset.mask|=1<<payload[2];
+      return ok([1,payload[1],payload[2],this.setPreset.mask]);
+    }
+    if (sub===2){
+      if (!this.setPreset||payload.length<2||
+          payload[1]!==this.setPreset.slot||this.setPreset.mask!==0x3F||
+          crc32(this.stage)!==this.setPreset.crc) return err();
+      try{ parsePresetRecord(this.stage); }catch(x){ return err(); }
+      const slot=this.setPreset.slot;
+      this.records.set(slot,Uint8Array.from(this.stage));
+      this.setPreset=null;
+      if (slot===this.slot) this.loadSlot(slot);
+      return ok([2,slot,0]);
+    }
+    if (sub===3){ this.setPreset=null; return ok([3]); }
+    return err();
+  }
+  /* Wire entry: SysEx in, SysEx out (throws on malformed input,
+   * like a device that simply never replies). */
+  handleSysex(sysex){
+    const {cmd,payload}=decodeFrame(sysexToFrame(sysex));
+    const r=this.handle(cmd,payload);
+    return requestSysex(r.cmd,r.payload);
+  }
+}
+
+/* ---- Editor client over a transport ----
+ * Transport contract: send(sysexBytes), onSysex = fn(sysexBytes),
+ * close(). The protocol has no sequence numbers, so requests are
+ * strictly serialised: one outstanding, matched by RESPONSE/ERROR. */
+class EditorClient {
+  constructor(transport, opts){
+    this.transport=transport;
+    this.timeoutMs=(opts&&opts.timeoutMs)||3000;
+    this.onLog=(opts&&opts.onLog)||(()=>{});
+    this.queue=Promise.resolve();
+    this.pending=null;
+    transport.onSysex=(bytes)=>this.rx(bytes);
+  }
+  rx(bytes){
+    let msg;
+    try{ msg=decodeFrame(sysexToFrame(bytes)); }
+    catch(e){ this.onLog('rx ignored: '+e.message,'err'); return; }
+    if (!this.pending){
+      this.onLog('rx unsolicited cmd 0x'+msg.cmd.toString(16),'err');
+      return;
+    }
+    const p=this.pending; this.pending=null;
+    clearTimeout(p.timer);
+    if (msg.cmd===CMD.ERROR)
+      p.reject(new Error('device ERROR for cmd 0x'+
+        (msg.payload[0]||0).toString(16).padStart(2,'0')));
+    else if (msg.cmd!==CMD.RESPONSE)
+      p.reject(new Error('unexpected reply cmd 0x'+msg.cmd.toString(16)));
+    else p.resolve(msg.payload);
+  }
+  request(cmd,payload){
+    const run=()=>new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{
+        if (this.pending&&this.pending.timer===timer){
+          this.pending=null;
+          reject(new Error('timeout waiting for reply to cmd 0x'+
+            cmd.toString(16).padStart(2,'0')+
+            ' (device silent: wrong port, no SysEx permission, '+
+            'or firmware not running)'));
+        }
+      },this.timeoutMs);
+      this.pending={resolve,reject,timer};
+      try{ this.transport.send(requestSysex(cmd,payload||[])); }
+      catch(e){ clearTimeout(timer); this.pending=null; reject(e); }
+    });
+    const result=this.queue.then(run,run);
+    this.queue=result.catch(()=>{});
+    return result;
+  }
+  async ping(){
+    const p=await this.request(CMD.PING,[]);
+    if (p.length<5) throw new Error('short PING reply');
+    return {version:p[0],slot:p[1],pidCount:getU16(p,2),irLen:p[4]};
+  }
+  async getPreset(){
+    const p=await this.request(CMD.GET_PRESET,[]);
+    if (p.length<20) throw new Error('short GET_PRESET reply');
+    let name='';
+    for(let i=0;i<16&&p[1+i];i++) name+=String.fromCharCode(p[1+i]);
+    return {slot:p[0],name:name.trim(),enabled:p[17],cabModel:p[18],
+            dirty:p[19]!==0,scene:p.length>20?p[20]:0,
+            sceneMask:p.length>21?p[21]:1};
+  }
+  async getParam(pid){
+    const p=await this.request(CMD.GET_PARAM,[pid&0xFF,pid>>8]);
+    if (p.length<6||getU16(p,0)!==pid) throw new Error('bad GET_PARAM reply');
+    return getI32(p,2);
+  }
+  async setParam(pid,value){
+    const payload=new Uint8Array(6);
+    putU16(payload,0,pid); putU32(payload,2,value>>>0);
+    const p=await this.request(CMD.SET_PARAM,payload);
+    if (p.length<6||getU16(p,0)!==pid) throw new Error('bad SET_PARAM reply');
+    return getI32(p,2);
+  }
+  async getAllParams(onProgress){
+    const values=new Array(PID_COUNT);
+    for(let pid=0;pid<PID_COUNT;pid++){
+      values[pid]=await this.getParam(pid);
+      if (onProgress) onProgress(pid+1,PID_COUNT);
+    }
+    return values;
+  }
+  async selectPreset(slot){
+    const p=await this.request(CMD.SELECT_PRESET,[slot]);
+    return p[0];
+  }
+  async writePresetRecord(slot,record){
+    if (record.length!==RECORD_SIZE) throw new Error('record not 768 B');
+    const begin=new Uint8Array(6);
+    begin[0]=0; begin[1]=slot; putU32(begin,2,crc32(record));
+    await this.request(CMD.SET_PRESET,begin);
+    try{
+      for(let idx=0;idx<BACKUP_CHUNKS;idx++){
+        const p=new Uint8Array(3+BACKUP_CHUNK);
+        p[0]=1;p[1]=slot;p[2]=idx;
+        p.set(record.subarray(idx*BACKUP_CHUNK,(idx+1)*BACKUP_CHUNK),3);
+        const r=await this.request(CMD.SET_PRESET,p);
+        if (r[3]!==((1<<(idx+1))-1))
+          throw new Error('SET_PRESET chunk mask '+r[3]);
+      }
+      const r=await this.request(CMD.SET_PRESET,[2,slot]);
+      if (r.length<3||r[2]!==0) throw new Error('SET_PRESET commit failed');
+    }catch(e){
+      try{ await this.request(CMD.SET_PRESET,[3]); }catch(x){}
+      throw e;
+    }
+  }
+  async getGlobalEq(){
+    const p=await this.request(CMD.GET_GLOBAL_EQ,[]);
+    if (p.length<6) throw new Error('short GET_GLOBAL_EQ reply');
+    return {enabled:p[0]!==0,
+            gains:[...p.subarray(1,6)].map(b=>b>127?b-256:b)};
+  }
+  async setGlobalEq(eq){
+    const p=await this.request(CMD.SET_GLOBAL_EQ,
+      [eq.enabled?1:0,...eq.gains.map(g=>g&0xFF)]);
+    return {enabled:p[0]!==0,
+            gains:[...p.subarray(1,6)].map(b=>b>127?b-256:b)};
+  }
+  async getSetlist(){
+    const p=await this.request(CMD.GET_SETLIST,[]);
+    if (p.length<3) throw new Error('short GET_SETLIST reply');
+    return {count:p[0],pos:p[1],active:p[2]!==0,
+            entries:[...p.subarray(3,3+p[0])]};
+  }
+  async setSetlist(entries){
+    if (!entries.length||entries.length>32)
+      throw new Error('setlist must hold 1..32 presets');
+    const p=await this.request(CMD.SET_SETLIST,[entries.length,...entries]);
+    return {count:p[0],pos:p[1],active:p[2]!==0,
+            entries:[...p.subarray(3,3+p[0])]};
+  }
+  async stepSetlist(dir){
+    const p=await this.request(CMD.SETLIST_STEP,[dir<0?0xFF:1]);
+    return {pos:p[0],slot:p[1]};
+  }
+  async getFootswitch(){
+    const p=await this.request(CMD.GET_FOOTSWITCH,[]);
+    if (p.length<7) throw new Error('short GET_FOOTSWITCH reply');
+    return {actions:[...p.subarray(0,4)],exprCc:p[4],
+            exprPid:getU16(p,5)};
+  }
+  async setFootswitch(cfg){
+    const payload=new Uint8Array(7);
+    payload.set(cfg.actions.slice(0,4),0); payload[4]=cfg.exprCc;
+    putU16(payload,5,cfg.exprPid);
+    const p=await this.request(CMD.SET_FOOTSWITCH,payload);
+    return {actions:[...p.subarray(0,4)],exprCc:p[4],
+            exprPid:getU16(p,5)};
+  }
+  async uploadIr(taps){
+    for (const payload of irChunkPayloads(taps))
+      await this.request(CMD.IR_CHUNK,payload);
+    const commit=new Uint8Array(2); putU16(commit,0,taps.length);
+    const p=await this.request(CMD.IR_COMMIT,commit);
+    if (p.length<3) throw new Error('short IR_COMMIT reply');
+    return {len:getU16(p,0),persisted:p[2]!==0};
+  }
+  async clearIr(){
+    const p=await this.request(CMD.IR_COMMIT,[0,0]);
+    return {len:getU16(p,0),persisted:p[2]!==0};
+  }
+  /* Full backup: manifest -> info+chunks per present record.
+   * Absent records are kept as present:0 with no data. */
+  async backupAll(onProgress){
+    const man=await this.request(CMD.BACKUP,[0]);
+    if (man.length<5||man[0]!==0) throw new Error('bad backup manifest');
+    const version=man[1], count=man[2];
+    if (version!==2||count!==BACKUP_RECORDS)
+      throw new Error('device backup v'+version+'/'+count+
+                      ' records; editor expects v2/84');
+    const records=[];
+    for(let kind=0;kind<count;kind++){
+      const info=await this.request(CMD.BACKUP,[1,kind]);
+      const present=info[2];
+      let data=null;
+      if (present!==0){
+        data=new Uint8Array(RECORD_SIZE);
+        for(let idx=0;idx<BACKUP_CHUNKS;idx++){
+          const c=await this.request(CMD.BACKUP,[2,kind,idx]);
+          if (c.length<4+BACKUP_CHUNK||c[3]===0)
+            throw new Error('short backup chunk kind '+kind+' idx '+idx);
+          data.set(c.subarray(4,4+BACKUP_CHUNK),idx*BACKUP_CHUNK);
+        }
+        const want=getU32(info,3);
+        if (crc32(data)!==want)
+          throw new Error('backup kind '+kind+' CRC32 mismatch on wire');
+      }
+      records.push({kind,present,data});
+      if (onProgress) onProgress(kind+1,count);
+    }
+    return records;
+  }
+  /* Restore parsed backup records. Returns per-kind outcomes;
+   * throws only on transport/session failure (device rejections
+   * are reported per record, matching firmware atomicity). */
+  async restoreAll(records,onProgress){
+    const outcomes=[];
+    const batches=[];
+    for(let i=0;i<records.length;i+=42)
+      batches.push(records.slice(i,i+42)); /* 2+42*6=254 <= 256 */
+    for(let b=0;b<batches.length;b++){
+      const batch=batches[b];
+      const p=new Uint8Array(2+6*batch.length);
+      p[0]=b===0?4:5; p[1]=batch.length;
+      batch.forEach((r,i)=>{
+        const o=2+6*i;
+        p[o]=r.kind; p[o+1]=r.present;
+        putU32(p,o+2,r.data?crc32(r.data):0);
+      });
+      await this.request(CMD.RESTORE,p);
+    }
+    let done=0;
+    for (const r of records){
+      if (r.present===0){
+        const resp=await this.request(CMD.RESTORE,[2,r.kind]);
+        outcomes.push({kind:r.kind,
+          status:resp[2]===1?'skipped-absent':'committed'});
+      } else {
+        try{
+          for(let idx=0;idx<BACKUP_CHUNKS;idx++){
+            const p=new Uint8Array(3+BACKUP_CHUNK);
+            p[0]=1;p[1]=r.kind;p[2]=idx;
+            p.set(r.data.subarray(idx*BACKUP_CHUNK,(idx+1)*BACKUP_CHUNK),3);
+            await this.request(CMD.RESTORE,p);
+          }
+          const resp=await this.request(CMD.RESTORE,[2,r.kind]);
+          outcomes.push({kind:r.kind,
+            status:resp[2]===0?'committed':'skipped-absent'});
+        }catch(e){
+          outcomes.push({kind:r.kind,status:'rejected: '+e.message});
+        }
+      }
+      done++;
+      if (onProgress) onProgress(done,records.length);
+    }
+    const end=await this.request(CMD.RESTORE,[3]);
+    return {outcomes,committed:end[1]};
+  }
+}
+
+/* Mock transport: loopback with a small async hop, like a wire. */
+class MockTransport {
+  constructor(device){ this.device=device||new MockDevice();
+                       this.onSysex=null; }
+  send(sysex){
+    const reply=this.device.handleSysex(u8(sysex));
+    setTimeout(()=>{ if(this.onSysex) this.onSysex(reply); },1);
+  }
+  close(){}
+}
+
+return {PROTO_VERSION,MAX_PAYLOAD,CMD,PRESET_COUNT,BACKUP_RECORDS,
+  BACKUP_CHUNK,BACKUP_CHUNKS,RECORD_SIZE,IR_MAX_TAPS,SAMPLE_RATE,
+  USB_VID,USB_PID,USB_IF_MIDI,USB_EP_MIDI_OUT,USB_EP_MIDI_IN,
+  PARAMS,PID_COUNT,MODELS,BLOCKS,MASTER_PARAMS,GEQ_FREQS,FOOT_ACTIONS,
+  FACTORY_NAMES,clampParam,hex,crc16,crc32,pack7,unpack7,encodeFrame,
+  decodeFrame,frameToSysex,sysexToFrame,requestSysex,
+  sysexToUsbMidiPackets,UsbMidiSysexRx,buildPresetRecord,
+  parsePresetRecord,serializeBackup,parseBackup,BACKUP_KIND_LABEL,
+  wavToIr,irChunkPayloads,MockDevice,MockTransport,EditorClient,
+  getU16,getU32,getI32,putU16,putU32};
+})();
+if (typeof module!=='undefined' && module.exports) module.exports=FlipCore;
+</script>
+<script>
+/* ================= UI + real transports (browser only) ================= */
+'use strict';
+const F = FlipCore;
+const $ = (id)=>document.getElementById(id);
+const state = {
+  client:null, transport:null, transportName:'',
+  preset:null, values:F.PARAMS.map(p=>p.def),
+  eq:{enabled:false,gains:[0,0,0,0,0]},
+  setlist:{count:0,pos:0,active:false,entries:[]},
+  foot:{actions:[1,2,5,6],exprCc:11,exprPid:16},
+  ir:null, busy:false, midiAccess:null,
+};
+function log(msg, cls){
+  const el=$('log');
+  const line=document.createElement('div');
+  if (cls) line.className=cls;
+  line.textContent=new Date().toTimeString().slice(0,8)+'  '+msg;
+  el.appendChild(line);
+  while (el.children.length>300) el.removeChild(el.firstChild);
+  el.scrollTop=el.scrollHeight;
+}
+function setStatus(html){ $('status').innerHTML=html; }
+function slotLabel(s){ return 'P'+String(s+1).padStart(2,'0'); }
+
+/* ---------- build static UI ---------- */
+const presetGrid=$('preset-grid'), saveSlot=$('save-slot');
+for (let s=0;s<F.PRESET_COUNT;s++){
+  const b=document.createElement('button');
+  b.textContent=slotLabel(s); b.title=F.FACTORY_NAMES[s];
+  b.dataset.slot=s; b.disabled=true;
+  b.addEventListener('click',()=>selectPreset(s));
+  presetGrid.appendChild(b);
+  const o=document.createElement('option');
+  o.value=s; o.textContent=slotLabel(s)+' '+F.FACTORY_NAMES[s];
+  saveSlot.appendChild(o);
+}
+const chainEl=$('chain');
+const blockEls=F.BLOCKS.map(block=>{
+  const div=document.createElement('div');
+  div.className='block off';
+  const head=document.createElement('div'); head.className='bname';
+  head.innerHTML='<span>'+block.label+'</span><span class="dot"></span>';
+  div.appendChild(head);
+  let select=null;
+  if (block.modelPid!==undefined){
+    select=document.createElement('select');
+    select.setAttribute('aria-label',block.label+' model');
+    F.MODELS[block.modelPid].forEach((name,i)=>{
+      const o=document.createElement('option');
+      o.value=i; o.textContent=name; select.appendChild(o);
+    });
+    select.disabled=true;
+    select.addEventListener('change',()=>{
+      sendParam(block.modelPid,Number(select.value));
+    });
+    div.appendChild(select);
+  } else {
+    const fixed=document.createElement('div');
+    fixed.className='fixed'; fixed.textContent=block.fixed;
+    div.appendChild(fixed);
+  }
+  chainEl.appendChild(div);
+  return {div,select,block};
+});
+/* Parameter sliders: every non-model PID, chain order + master. */
+const paramEls={};
+{
+  const wrap=$('params');
+  const order=[...F.BLOCKS.flatMap(b=>b.params),...F.MASTER_PARAMS];
+  for (const pid of order){
+    const meta=F.PARAMS[pid];
+    const row=document.createElement('div'); row.className='param';
+    const label=document.createElement('label');
+    label.textContent=meta.label; label.htmlFor='param-'+pid;
+    row.appendChild(label);
+    let input;
+    if (F.MODELS[pid]){ /* output_profile */
+      input=document.createElement('select');
+      F.MODELS[pid].forEach((name,i)=>{
+        const o=document.createElement('option');
+        o.value=i;o.textContent=name;input.appendChild(o);
+      });
+      input.addEventListener('change',()=>sendParam(pid,Number(input.value)));
+    } else {
+      input=document.createElement('input');
+      input.type='range'; input.min=meta.min; input.max=meta.max;
+      input.step=1; input.value=meta.def;
+      input.addEventListener('input',()=>{
+        output.textContent=input.value+(pid===11?' ms':'');
+        queueParam(pid,Number(input.value));
+      });
+    }
+    input.id='param-'+pid; input.disabled=true;
+    row.appendChild(input);
+    const output=document.createElement('output');
+    output.textContent=meta.def+(pid===11?' ms':'');
+    row.appendChild(output);
+    wrap.appendChild(row);
+    paramEls[pid]={input,output};
+  }
+}
+const eqEls=F.GEQ_FREQS.map((hz,i)=>{
+  const row=document.createElement('div'); row.className='eqband';
+  const label=document.createElement('label');
+  label.textContent=hz>=1000?(hz/1000)+'k':hz+'';
+  const input=document.createElement('input');
+  input.type='range'; input.min=-24; input.max=24; input.step=1; input.value=0;
+  input.disabled=true; input.setAttribute('aria-label','EQ '+hz+' Hz');
+  const output=document.createElement('output'); output.textContent='0.0 dB';
+  input.addEventListener('input',()=>{
+    state.eq.gains[i]=Number(input.value);
+    output.textContent=(state.eq.gains[i]/2).toFixed(1)+' dB';
+    queueEq();
+  });
+  row.append(label,input,output);
+  $('eq-bands').appendChild(row);
+  return {input,output};
+});
+$('eq-enabled').addEventListener('change',()=>{
+  state.eq.enabled=$('eq-enabled').checked; queueEq();
+});
+const footSelects=['A','B','C','D'].map((name,i)=>{
+  const row=document.createElement('div'); row.className='row';
+  const label=document.createElement('label');
+  label.textContent='Switch '+name+' (CC'+(20+i)+')';
+  const select=document.createElement('select');
+  F.FOOT_ACTIONS.forEach((action,a)=>{
+    const o=document.createElement('option');
+    o.value=a;o.textContent=action;select.appendChild(o);
+  });
+  select.disabled=true;
+  row.append(label,select);
+  $('foot-rows').appendChild(row);
+  return select;
+});
+{
+  const sel=$('expr-pid');
+  F.PARAMS.forEach(p=>{
+    const o=document.createElement('option');
+    o.value=p.pid;o.textContent=p.label;sel.appendChild(o);
+  });
+  sel.value=16; sel.disabled=true;
+  $('expr-cc').value=11; $('expr-cc').disabled=true;
+}
+
+/* ---------- render ---------- */
+function renderPreset(){
+  const p=state.preset;
+  $('now-slot').textContent=p?slotLabel(p.slot):'P--';
+  $('now-name').textContent=p?(p.name||F.FACTORY_NAMES[p.slot]):'—';
+  $('now-meta').textContent=p?
+    ('scene '+'ABCD'[p.scene]+' · scenes '+
+     [0,1,2,3].map(i=>(p.sceneMask>>i&1)?'ABCD'[i]:'·').join('')+
+     (p.dirty?' · UNSAVED EDITS':'')):'';
+  [...presetGrid.children].forEach((b,s)=>{
+    b.classList.toggle('current',!!p&&s===p.slot);
+    b.disabled=!state.client||state.busy;
+  });
+  if (p) saveSlot.value=p.slot;
+  blockEls.forEach(({div,block})=>{
+    const on=p&&(p.enabled&block.bit)!==0;
+    div.classList.toggle('on',!!on);
+    div.classList.toggle('off',!on);
+  });
+}
+function renderParams(){
+  for (const pid in paramEls){
+    const {input,output}=paramEls[pid];
+    input.value=state.values[pid];
+    output.textContent=F.MODELS[pid]?F.MODELS[pid][state.values[pid]]
+      :state.values[pid]+(Number(pid)===11?' ms':'');
+  }
+  blockEls.forEach(({select,block})=>{
+    if (select) select.value=state.values[block.modelPid];
+  });
+}
+function renderEq(){
+  $('eq-enabled').checked=state.eq.enabled;
+  eqEls.forEach(({input,output},i)=>{
+    input.value=state.eq.gains[i];
+    output.textContent=(state.eq.gains[i]/2).toFixed(1)+' dB';
+  });
+}
+function renderSetlist(){
+  const ol=$('setlist'); ol.innerHTML='';
+  state.setlist.entries.forEach((slot,i)=>{
+    const li=document.createElement('li');
+    if (state.setlist.active&&i===state.setlist.pos) li.className='active';
+    li.textContent=slotLabel(slot)+' '+F.FACTORY_NAMES[slot];
+    const rm=document.createElement('button');
+    rm.textContent='remove'; rm.disabled=!state.client||state.busy||
+      state.setlist.entries.length<=1;
+    rm.addEventListener('click',async()=>{
+      const entries=state.setlist.entries.filter((_,j)=>j!==i);
+      await guard(async()=>{
+        state.setlist=await state.client.setSetlist(entries);
+        renderSetlist(); log('setlist saved ('+entries.length+' entries)','ok');
+      });
+    });
+    li.appendChild(rm);
+    ol.appendChild(li);
+  });
+}
+function renderFoot(){
+  footSelects.forEach((s,i)=>s.value=state.foot.actions[i]);
+  $('expr-cc').value=state.foot.exprCc;
+  $('expr-pid').value=state.foot.exprPid;
+}
+function renderAll(){ renderPreset();renderParams();renderEq();
+                      renderSetlist();renderFoot(); }
+function setConnectedUI(){
+  const on=!!state.client&&!state.busy;
+  for (const id of ['btn-disconnect','btn-refresh','btn-prev','btn-next',
+                    'btn-save-record','btn-setlist-add','btn-setlist-prev',
+                    'btn-setlist-next','btn-foot-apply','btn-backup',
+                    'btn-ir-clear'])
+    $(id).disabled=!on;
+  $('btn-restore').disabled=!on||!$('restore-file').files.length;
+  $('btn-ir-upload').disabled=!on||!state.ir;
+  document.querySelectorAll('#params input,#params select,#chain select,'+
+    '#eq-bands input,#foot-rows select')
+    .forEach(el=>el.disabled=!on);
+  $('eq-enabled').disabled=!on;
+  $('expr-cc').disabled=!on; $('expr-pid').disabled=!on;
+  renderPreset(); renderSetlist();
+}
+async function guard(fn){
+  if (!state.client){ log('not connected','err'); return; }
+  try{ await fn(); }
+  catch(e){ log(e.message,'err'); }
+}
+async function refresh(){
+  const c=state.client;
+  const ping=await c.ping();
+  state.preset=await c.getPreset();
+  state.values=await c.getAllParams();
+  state.eq=await c.getGlobalEq();
+  state.setlist=await c.getSetlist();
+  state.foot=await c.getFootswitch();
+  renderAll();
+  setStatus('<b>connected</b> · '+state.transportName+
+    ' · proto v'+ping.version+' · '+ping.pidCount+' PIDs · IR '+
+    ping.irLen+' taps');
+  log('PING ok: proto v'+ping.version+', slot '+slotLabel(ping.slot)+
+      ', '+ping.pidCount+' PIDs, IR '+ping.irLen+' taps','ok');
+  if (ping.pidCount!==F.PID_COUNT)
+    log('device reports '+ping.pidCount+' PIDs, editor knows '+
+        F.PID_COUNT+' — extra PIDs are not shown','err');
+}
+
+/* ---------- param sending (coalesced) ---------- */
+const pendingParams=new Map(); let paramTimer=null;
+function queueParam(pid,value){
+  state.values[pid]=value;
+  pendingParams.set(pid,value);
+  if (!paramTimer) paramTimer=setTimeout(flushParams,40);
+}
+async function flushParams(){
+  paramTimer=null;
+  const batch=[...pendingParams]; pendingParams.clear();
+  for (const [pid,value] of batch) await sendParam(pid,value,true);
+  if (pendingParams.size&&!paramTimer)
+    paramTimer=setTimeout(flushParams,10);
+}
+async function sendParam(pid,value,quiet){
+  if (!state.client) return;
+  try{
+    const echoed=await state.client.setParam(pid,value);
+    state.values[pid]=echoed;
+    if (state.preset) state.preset.dirty=true;
+    renderParams(); renderPreset();
+    if (!quiet) log(F.PARAMS[pid].name+' = '+echoed);
+  }catch(e){ log(F.PARAMS[pid].name+': '+e.message,'err'); }
+}
+let eqTimer=null;
+function queueEq(){
+  if (eqTimer) clearTimeout(eqTimer);
+  eqTimer=setTimeout(async()=>{
+    eqTimer=null;
+    await guard(async()=>{
+      state.eq=await state.client.setGlobalEq(state.eq);
+      renderEq(); log('global EQ saved','ok');
+    });
+  },120);
+}
+
+/* ---------- preset actions ---------- */
+async function selectPreset(slot){
+  if (!state.client||state.busy) return;
+  if (state.preset&&state.preset.dirty&&
+      !confirm('Unsaved edits on the pedal will be discarded by '+
+               'selecting '+slotLabel(slot)+'. Continue?')) return;
+  await guard(async()=>{
+    await state.client.selectPreset(slot);
+    state.preset=await state.client.getPreset();
+    state.values=await state.client.getAllParams();
+    renderAll();
+    log('selected '+slotLabel(state.preset.slot)+' '+
+        state.preset.name,'ok');
+  });
+}
+$('btn-prev').addEventListener('click',()=>{
+  if (state.preset)
+    selectPreset((state.preset.slot+F.PRESET_COUNT-1)%F.PRESET_COUNT);
+});
+$('btn-next').addEventListener('click',()=>{
+  if (state.preset) selectPreset((state.preset.slot+1)%F.PRESET_COUNT);
+});
+$('btn-save-record').addEventListener('click',async()=>{
+  if (!state.client||state.busy) return;
+  const slot=Number(saveSlot.value);
+  const name=($('save-name').value.trim()||
+              (state.preset?state.preset.name:'')||'USER').toUpperCase();
+  if (!confirm('Write a whole preset record to '+slotLabel(slot)+
+      ' as "'+name+'"?\n\nScene A = live sound; scenes B–D become '+
+      'disabled clones and any scenes stored in that slot are replaced. '+
+      'The firmware validates CRC + schema before writing.')) return;
+  state.busy=true; setConnectedUI();
+  try{
+    const record=F.buildPresetRecord({
+      name, enabled:state.preset?state.preset.enabled:0xFF,
+      dither:true, order:[0,1,2,3,4,5,6,7], values:state.values});
+    await state.client.writePresetRecord(slot,record);
+    log('preset record written to '+slotLabel(slot)+' "'+name+'"','ok');
+    if (state.preset&&slot===state.preset.slot) await refresh();
+  }catch(e){ log('write record: '+e.message,'err'); }
+  state.busy=false; setConnectedUI();
+});
+
+/* ---------- setlist / footswitch ---------- */
+$('btn-setlist-add').addEventListener('click',()=>guard(async()=>{
+  if (!state.preset) return;
+  if (state.setlist.entries.length>=32)
+    throw new Error('setlist full (32)');
+  state.setlist=await state.client.setSetlist(
+    [...state.setlist.entries,state.preset.slot]);
+  renderSetlist(); log('added '+slotLabel(state.preset.slot)+
+                       ' to setlist','ok');
+}));
+for (const [id,dir] of [['btn-setlist-prev',-1],['btn-setlist-next',1]])
+  $(id).addEventListener('click',()=>guard(async()=>{
+    if (state.preset&&state.preset.dirty&&
+        !confirm('Setlist step discards unsaved edits. Continue?')) return;
+    const r=await state.client.stepSetlist(dir);
+    log('setlist step -> entry '+(r.pos+1)+', '+slotLabel(r.slot),'ok');
+    await refresh();
+  }));
+$('btn-foot-apply').addEventListener('click',()=>guard(async()=>{
+  const cfg={actions:footSelects.map(s=>Number(s.value)),
+             exprCc:Number($('expr-cc').value),
+             exprPid:Number($('expr-pid').value)};
+  if (cfg.exprCc>=20&&cfg.exprCc<24)
+    throw new Error('expression CC 20–23 is unreachable (footswitches)');
+  state.foot=await state.client.setFootswitch(cfg);
+  renderFoot(); log('footswitch assignment saved','ok');
+}));
+
+/* ---------- IR ---------- */
+function drawIr(taps){
+  const cv=$('ir-canvas'), ctx=cv.getContext('2d');
+  ctx.fillStyle='#0e1626'; ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.strokeStyle='#1e2c47';
+  ctx.beginPath(); ctx.moveTo(0,cv.height/2);
+  ctx.lineTo(cv.width,cv.height/2); ctx.stroke();
+  ctx.strokeStyle='#2dd4bf'; ctx.beginPath();
+  const n=Math.max(taps.length,1);
+  for (let i=0;i<taps.length;i++){
+    const x=i/(F.IR_MAX_TAPS-1)*cv.width;
+    const y=cv.height/2-(taps[i]/32768)*(cv.height/2-4);
+    i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+  }
+  ctx.stroke();
+  ctx.fillStyle='#8fa3c4'; ctx.font='11px monospace';
+  ctx.fillText(taps.length+' taps @ 44118 Hz',8,14);
+}
+$('ir-file').addEventListener('change',async()=>{
+  const file=$('ir-file').files[0];
+  state.ir=null; setConnectedUI();
+  if (!file) return;
+  try{
+    const ir=F.wavToIr(await file.arrayBuffer());
+    state.ir=ir; drawIr(ir.taps);
+    $('ir-info').textContent=file.name+': '+ir.sourceRate+' Hz, '+
+      ir.channels+' ch, '+ir.sourceFrames+' frames -> '+ir.taps.length+
+      ' taps'+(ir.truncated?' (truncated to 128)':'')+
+      ', peak was '+ir.peakBefore.toFixed(3);
+    log('IR ready: '+ir.taps.length+' taps from '+file.name,'ok');
+  }catch(e){
+    $('ir-info').textContent='IR load failed: '+e.message;
+    log('IR load: '+e.message,'err');
+  }
+  setConnectedUI();
+});
+$('btn-ir-upload').addEventListener('click',()=>guard(async()=>{
+  if (!state.ir) return;
+  const r=await state.client.uploadIr(state.ir.taps);
+  log('IR committed: '+r.len+' taps, persisted='+(r.persisted?'yes':
+      'NO (RAM only — bank unavailable on device)'),r.persisted?'ok':'err');
+  await refresh();
+}));
+$('btn-ir-clear').addEventListener('click',()=>guard(async()=>{
+  if (!confirm('Clear the user IR on the device?')) return;
+  const r=await state.client.clearIr();
+  log('IR cleared, persisted='+(r.persisted?'yes':'no'),'ok');
+  await refresh();
+}));
+
+/* ---------- backup / restore ---------- */
+function progress(done,total,label){
+  const bar=$('backup-progress');
+  bar.hidden=false; bar.value=total?done/total*100:0;
+  $('backup-status').textContent=label+' '+done+'/'+total;
+  if (done>=total) setTimeout(()=>{bar.hidden=true;},600);
+}
+$('btn-backup').addEventListener('click',async()=>{
+  if (!state.client||state.busy) return;
+  state.busy=true; setConnectedUI();
+  try{
+    const records=await state.client.backupAll(
+      (d,t)=>progress(d,t,'backup'));
+    const text=F.serializeBackup(records);
+    const blob=new Blob([text],{type:'application/json'});
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);
+    a.download='flipside-backup-'+
+      new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')+
+      '.flipside-backup.json';
+    a.click(); URL.revokeObjectURL(a.href);
+    const present=records.filter(r=>r.present!==0).length;
+    log('backup downloaded: '+present+' present / '+
+        (records.length-present)+' absent of '+records.length+
+        ' records','ok');
+  }catch(e){ log('backup: '+e.message,'err'); }
+  state.busy=false; setConnectedUI();
+});
+$('restore-file').addEventListener('change',setConnectedUI);
+$('btn-restore').addEventListener('click',async()=>{
+  if (!state.client||state.busy) return;
+  const file=$('restore-file').files[0];
+  if (!file) return;
+  let parsed;
+  try{ parsed=F.parseBackup(await file.text()); }
+  catch(e){ log('restore file: '+e.message,'err'); return; }
+  const present=parsed.records.filter(r=>r.present!==0).length;
+  if (!confirm('Restore '+parsed.records.length+' records ('+present+
+      ' present) from '+(parsed.created||file.name)+'?\n\n'+
+      'Each record is validated by the firmware before writing and '+
+      'commits individually. Absent presets are skipped (they cannot '+
+      'erase a stored preset).')) return;
+  state.busy=true; setConnectedUI();
+  try{
+    const {outcomes,committed}=await state.client.restoreAll(
+      parsed.records,(d,t)=>progress(d,t,'restore'));
+    for (const o of outcomes)
+      log('restore '+F.BACKUP_KIND_LABEL(o.kind)+': '+o.status,
+          o.status==='committed'?'ok':'err');
+    log('restore finished: device committed '+committed+' records','ok');
+    await refresh();
+  }catch(e){ log('restore: '+e.message,'err'); }
+  state.busy=false; setConnectedUI();
+});
+
+/* ---------- transports ---------- */
+async function connect(transport,name,note){
+  disconnect(true);
+  state.transport=transport; state.transportName=name;
+  state.client=new F.EditorClient(transport,{
+    timeoutMs:4000,onLog:log});
+  $('transport-note').textContent=note||'';
+  setStatus('connecting via '+name+'…');
+  try{
+    await refresh();
+    log('connected via '+name,'ok');
+  }catch(e){
+    log('connect via '+name+' failed: '+e.message,'err');
+    setStatus('<span class="warn">no reply</span> · '+name);
+    disconnect(true);
+    setStatus('<span class="warn">not connected</span>');
+  }
+  setConnectedUI();
+}
+function disconnect(quiet){
+  if (state.transport&&state.transport.close)
+    try{ state.transport.close(); }catch(e){}
+  state.transport=null; state.client=null; state.preset=null;
+  if (!quiet){ setStatus('not connected'); log('disconnected'); }
+  renderAll(); setConnectedUI();
+}
+$('btn-disconnect').addEventListener('click',()=>disconnect(false));
+$('btn-refresh').addEventListener('click',()=>guard(refresh));
+$('btn-mock').addEventListener('click',()=>{
+  connect(new F.MockTransport(),'mock device',
+    'Mock: in-page protocol loopback. Edits, backup and restore '+
+    'behave like the firmware handler, but nothing sounds and '+
+    'nothing persists after reload.');
+});
+
+/* WebMIDI transport: SysEx out on one port, SysEx in on another
+ * (usually the same device). Reassembles F0..F7 across messages. */
+class WebMidiTransport {
+  constructor(output,input){
+    this.output=output; this.input=input; this.onSysex=null;
+    this.buf=[];
+    this.handler=(ev)=>{
+      for (const b of ev.data){
+        if (b===0xF0) this.buf=[b];
+        else if (this.buf.length) this.buf.push(b);
+        if (b===0xF7&&this.buf.length){
+          const msg=Uint8Array.from(this.buf); this.buf=[];
+          if (this.onSysex) this.onSysex(msg);
+        }
+      }
+    };
+    input.addEventListener('midimessage',this.handler);
+  }
+  send(sysex){ this.output.send(sysex); }
+  close(){ this.input.removeEventListener('midimessage',this.handler); }
+}
+$('btn-midi').addEventListener('click',async()=>{
+  if (!navigator.requestMIDIAccess){
+    log('WebMIDI not available in this browser (use Chromium-class, '+
+        'or the mock)','err');
+    $('transport-note').textContent=
+      'WebMIDI unavailable here. Firefox/Safari need a flag or lack '+
+      'SysEx; the mock still works.';
+    return;
+  }
+  try{
+    if (!state.midiAccess){
+      state.midiAccess=await navigator.requestMIDIAccess({sysex:true});
+      const fill=(sel,ports)=>{
+        sel.innerHTML='';
+        for (const p of ports){
+          const o=document.createElement('option');
+          o.value=p.id;
+          o.textContent=(p.manufacturer?p.manufacturer+' ':'')+p.name;
+          sel.appendChild(o);
+        }
+        sel.disabled=!ports.length;
+      };
+      const outs=[...state.midiAccess.outputs.values()];
+      const ins=[...state.midiAccess.inputs.values()];
+      fill($('midi-out'),outs); fill($('midi-in'),ins);
+      const pick=(ports)=>{
+        const f=ports.find(p=>/flipside|pocket/i.test(
+          (p.manufacturer||'')+' '+(p.name||'')));
+        return f?f.id:(ports[0]&&ports[0].id);
+      };
+      if (outs.length) $('midi-out').value=pick(outs);
+      if (ins.length) $('midi-in').value=pick(ins);
+      $('btn-midi').textContent='Connect WebMIDI';
+      $('transport-note').textContent=
+        'MIDI access granted with SysEx. Pick the FLIPSIDE Pocket AMP '+
+        'ports (stock firmware will not answer this protocol), then '+
+        'Connect WebMIDI.';
+      log('WebMIDI: '+outs.length+' outputs, '+ins.length+' inputs');
+      if (!outs.length||!ins.length)
+        log('no MIDI ports — is the pedal plugged in and running '+
+            'FLIPSIDE?','err');
+      return;
+    }
+    const output=state.midiAccess.outputs.get($('midi-out').value);
+    const input=state.midiAccess.inputs.get($('midi-in').value);
+    if (!output||!input){ log('pick MIDI in/out ports first','err'); return; }
+    await input.open(); await output.open();
+    connect(new WebMidiTransport(output,input),
+      'WebMIDI ('+output.name+')',
+      'WebMIDI SysEx. If PING times out: wrong port, stock firmware, '+
+      'or SysEx permission denied.');
+  }catch(e){
+    log('WebMIDI: '+e.message+' (SysEx permission is required)','err');
+  }
+});
+
+/* WebUSB transport: raw USB-MIDI bulk on interface 3, EP1 pair.
+ * Honest failure when the OS MIDI driver owns the interface. */
+class WebUsbTransport {
+  constructor(device){
+    this.device=device; this.onSysex=null; this.closed=false;
+    this.rx=new F.UsbMidiSysexRx();
+    this.pump();
+  }
+  async pump(){
+    while(!this.closed){
+      let result;
+      try{
+        result=await this.device.transferIn(F.USB_EP_MIDI_IN,64);
+      }catch(e){
+        if (!this.closed) log('WebUSB read stopped: '+e.message,'err');
+        return;
+      }
+      const data=new Uint8Array(result.data.buffer,
+                                result.data.byteOffset,
+                                result.data.byteLength);
+      for (let i=0;i+4<=data.length;i+=4){
+        const sysex=this.rx.feed(data.subarray(i,i+4));
+        if (sysex&&this.onSysex) this.onSysex(sysex);
+      }
+    }
+  }
+  send(sysex){
+    const packets=F.sysexToUsbMidiPackets(sysex);
+    const all=new Uint8Array(packets.length*4);
+    packets.forEach((p,i)=>all.set(p,i*4));
+    /* Client send() is synchronous; surface bulk errors in the log
+     * and let the request timeout report the missing reply. */
+    this.device.transferOut(F.USB_EP_MIDI_OUT,all)
+      .catch(e=>log('WebUSB write failed: '+e.message,'err'));
+  }
+  close(){
+    this.closed=true;
+    const d=this.device;
+    (async()=>{ try{await d.releaseInterface(F.USB_IF_MIDI);}catch(e){}
+                try{await d.close();}catch(e){} })();
+  }
+}
+$('btn-usb').addEventListener('click',async()=>{
+  if (!navigator.usb){
+    log('WebUSB not available in this browser (Chromium-class only)','err');
+    return;
+  }
+  try{
+    const device=await navigator.usb.requestDevice({filters:[
+      {vendorId:F.USB_VID,productId:F.USB_PID}]});
+    await device.open();
+    if (!device.configuration) await device.selectConfiguration(1);
+    try{
+      await device.claimInterface(F.USB_IF_MIDI);
+    }catch(e){
+      log('WebUSB cannot claim the MIDI interface ('+e.message+'). '+
+          'The OS MIDI driver probably owns it — use WebMIDI instead.','err');
+      try{ await device.close(); }catch(x){}
+      return;
+    }
+    connect(new WebUsbTransport(device),
+      'WebUSB ('+(device.productName||'FLIPSIDE')+')',
+      'WebUSB bulk EP1, interface 3. VID/PID 1209:4653 is provisional '+
+      'in the firmware.');
+  }catch(e){
+    log('WebUSB: '+e.message,'err');
+  }
+});
+
+renderAll(); setConnectedUI();
+log('FLIPSIDE editor ready. Start with the mock device, or connect '+
+    'WebMIDI/WebUSB to a pedal running FLIPSIDE.');
+if (!navigator.requestMIDIAccess)
+  log('note: this browser has no WebMIDI; mock still works','err');
+if (!navigator.usb)
+  log('note: this browser has no WebUSB','err');
+</script>
+</body>
+</html>

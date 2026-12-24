@@ -696,6 +696,20 @@ void flip_audio_isr_c(void)
 
                 audio_cb(in_l, in_r, out_l, out_r, FLIP_BLOCK_SIZE,
                          audio_user_data);
+                /* Iso service between/after the DSP blocks too:
+                 * one service per 64-frame half is 689 Hz against
+                 * the 1 kHz iso frame rate, so frames whose SOF
+                 * lands mid-half wait for the main loop and some
+                 * expire empty (measured ~14% in the emulator).
+                 * Servicing after each 32-frame block spaces the
+                 * checks by the DSP block time (~0.5 ms), inside
+                 * every 1 ms frame. Bounded: two endpoint checks
+                 * plus at most one packet copy each way; no-op
+                 * unless streaming. */
+                {
+                    void flip_usb_jieli_audio_service(void);
+                    flip_usb_jieli_audio_service();
+                }
 
                 for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
                     uint32_t f = base + i;
@@ -896,16 +910,17 @@ int flip_hal_run(void)
             uint32_t start = flip_hal_ms();
             while (flip_hal_usb_needs_service() &&
                    (uint32_t)(flip_hal_ms() - start) < 25u) {
-                /* While UAC audio streams, poll continuously:
-                 * isochronous frames have a 1 ms deadline with
-                 * no retry, and a once-per-ms tick wait drifts
-                 * against the host SOF phase and misses frames
-                 * (measured ~1/3 empty in the emulator). The
-                 * SIE round trips pace the loop; the audio ISR
-                 * preempts throughout. Editor/MIDI traffic
-                 * keeps the gentler 1 ms cadence. */
-                if (!flip_usb_audio_capture_streaming() &&
-                    !flip_usb_audio_playback_streaming()) {
+                /* 1 ms cadence, streaming or not. The audio ISR
+                 * services EP2/EP3 after every DSP block, so
+                 * the iso deadline no longer depends on this
+                 * loop; polling continuously here only held
+                 * the SIE busy flag against the ISR service
+                 * and burned the CPU the DSP needed (measured
+                 * in the emulator: ~14% empty iso frames with
+                 * continuous poll + once-per-half ISR service,
+                 * ~7% with per-block ISR service alone, 0 empty
+                 * and 7419/7419 playback acked with both). */
+                {
                     uint32_t t = flip_hal_ms();
                     while (flip_hal_ms() == t) flip_hal_wdt_feed();
                 }
@@ -1021,6 +1036,22 @@ int flip_lcd_clear(flip_color_t color)
 }
 
 
+int flip_lcd_backlight(uint32_t pct)
+{
+    if (pct > 100u) return -1;
+    /* PA9 backlight, on = low (PA-MOD, spi1_init above). No
+     * PWM/brightness control is traced for this pin, so the
+     * honest chip behaviour is on/off: 0 = off, anything else
+     * = on. Dim levels from the power model therefore read as
+     * "on" on hardware until a brightness path is verified;
+     * sleep blanking (0) is real. */
+    if (pct == 0)
+        FM1_PR(FM1_PA, FM1_OUT) |= (1u << 9);
+    else
+        FM1_PR(FM1_PA, FM1_OUT) &= ~(1u << 9);
+    return 0;
+}
+
 /* ---- Logging ----
  * No UART/USB-CDC console is brought up on chip yet, so logging is a
  * deliberate no-op (not fake output). Wire this to CDC once the USB
@@ -1058,6 +1089,10 @@ struct flip_crash {
     uint32_t vec;
     uint32_t rets;       /* interrupted return address */
     uint32_t psr;
+    /* Block J: full fatal frame for the telemetry fault dump.
+     * Appended fields; the five above keep their offsets. */
+    uint32_t icfg, usp, ssp, sp;
+    uint32_t regs[16];   /* r0..r15 */
 };
 static struct flip_crash flip_crash
     __attribute__((section(".noinit"), used));
@@ -1074,6 +1109,28 @@ void flip_fault_c(const uint32_t *frame)
     flip_crash.vec = (frame[19] - (uint32_t)(uintptr_t)flip_fatal_stubs) / 6u - 1u;
     flip_crash.rets = frame[25];
     flip_crash.psr = frame[20];
+    flip_crash.icfg = frame[21];
+    flip_crash.usp = frame[22];
+    flip_crash.ssp = frame[23];
+    flip_crash.sp = frame[24];
+    for (uint32_t i = 0; i < 16u; i++) flip_crash.regs[i] = frame[i];
+}
+
+bool flip_hal_last_crash(flip_crash_info_t *out)
+{
+    if (!out || flip_crash.magic != 0x464C4950u ||
+        flip_crash.count == 0 || flip_crash.count > 1000000u)
+        return false;
+    out->count = flip_crash.count;
+    out->vec = flip_crash.vec;
+    out->rets = flip_crash.rets;
+    out->psr = flip_crash.psr;
+    out->icfg = flip_crash.icfg;
+    out->usp = flip_crash.usp;
+    out->ssp = flip_crash.ssp;
+    out->sp = flip_crash.sp;
+    for (uint32_t i = 0; i < 16u; i++) out->regs[i] = flip_crash.regs[i];
+    return true;
 }
 
 static void flip_irq_init(void)

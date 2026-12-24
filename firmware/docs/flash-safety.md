@@ -173,6 +173,35 @@ head, not a boot head with SPL/isd_config, so installing it would
 overwrite the boot head; SFC unproven or plaintext app;
 preset-bank overlap; staging-sector reuse). Writes nothing.
 
+## OTA staging simulation (exists today, model flash only)
+
+`tools/make_fwsc.py --simulate-ota out.fwsc --loader loader.bin`
+runs the traced two-stage update flow end to end on the NOR
+model (`simulate_ota`, block H): stage the loader image into
+`[0xB8000,0xBD000)` (erase five sectors, program body, verify,
+JLFS head `LOADER.BIN` written last), program the 112-byte
+UPDATA_PARM record at `0xBCF00` (CRC16 over `[2,80)`, `0x5A0D`/
+`0x5A01`, `"AT"`, identity, OTA address), decide the next boot
+from the record + loader CRCs (`app` / `loader` / `recovery`),
+then run the loader stage: app sectors only, already-equal
+sectors skipped, record invalidated, staging erased. Boot
+head, preset bank and `[0xBD000,0x100000)` (BTIF/OTP/USR/
+key_mac) are verified byte-identical afterwards; a padded app
+reaching the preset bank is refused. The power-cut matrix in
+`tools/test_make_fwsc.py` cuts after every mutating operation
+and proves each cut boots the old app intact, resumes in the
+loader, or boots the completed new app -- never a torn app,
+never recovery.
+
+Limits, stated plainly: the loader bytes are caller-supplied
+model input (synthetic in tests), the package is still the
+non-vendor FLIPSIDE container, and the chip emulator
+(`emulator/`) has no SPL/OTA-record model, so this proves the
+staging/record/resume logic against the NOR model only. It
+does not prove a real loader, the vendor SPL, or SFC accepts
+anything, and it writes no hardware. Flashing stays blocked
+by the checklist below.
+
 ## Checklist before any future real flash
 
 Every box, every time. If any item cannot be checked, do not flash.

@@ -24,7 +24,9 @@
  * (see docs/sbc-decoder-research.md for what is needed and why).
  *
  * HONEST SCOPE / UNVERIFIED: there is NO Bluetooth audio transport
- * and NO SBC decoder here. The stock firmware, traced in the 1:1
+ * and NO spec-exact SBC decoder here (flip_sbc_decode.h is an
+ * experimental, self-consistent pipeline with FLIPSIDE's own
+ * conventions, not a decoder for real SBC streams). The stock firmware, traced in the 1:1
  * emulator with a virtual BLE peer, never touches a classic-BT
  * audio path past its BLE ISR acknowledge words (see
  * emulator/docs/ble-radio.md), so how the Pocket AMP receives

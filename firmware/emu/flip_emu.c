@@ -1407,6 +1407,12 @@ static int emu_dump_ppm(const char *path)
  * running the chip binary in the Pocket AMP emulator instead
  * (emulator/tools/flipside-usb-check.py). */
 flip_usb_state_t flip_hal_usb_state(void) { return FLIP_USB_OFF; }
+/* No fatal vectors in the host emulator: no crash record. */
+bool flip_hal_last_crash(flip_crash_info_t *out)
+{
+    (void)out;
+    return false;
+}
 void flip_hal_usb_poll(void) { }
 bool flip_hal_usb_needs_service(void) { return false; }
 

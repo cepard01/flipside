@@ -39,7 +39,7 @@ never leak into `app/` or `dsp/`.
   Host emulator text ~42 KiB; framebuffer 115,200 B static.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
-  pi32v2 cross-build can measure the real thing): text <= 208 KiB
+  pi32v2 cross-build can measure the real thing): text <= 288 KiB
   (measured 85,482 B after faithful-UI stage 0+1: 2bpp Archivo/Plex
   bitmap fonts + HOME, docs/ui-foundation.md; budget bumped
   32 -> 36 -> 44 -> 46 -> 48 -> 50 KiB across the DSP/UI blocks,
@@ -59,11 +59,23 @@ never leak into `app/` or `dsp/`.
   docs/connect-backup.md; 164 -> 168 KiB for KEYS FM synth,
   measured 167,722 B, cross bin 150,620 B; 168 -> 176 KiB for
   20 amp + 20 cab voicings / 80 factory presets + UAC1 audio +
-  battery gauge, measured 178,311 B, cross bin 159,476 B; 176 -> 192 KiB for BLE ATT/GATT server + A2DP/RTP SBC unpacking + battery EST model, measured 190,645 B; 192 -> 208 KiB for portable BLE LL/L2CAP/SMP stack + SBC unpack stage, measured 205,189 B, cross bin 172,188 B),
+  battery gauge, measured 178,311 B, cross bin 159,476 B; 176 -> 192 KiB for BLE ATT/GATT server + A2DP/RTP SBC unpacking + battery EST model, measured 190,645 B; 192 -> 208 KiB for portable BLE LL/L2CAP/SMP stack + SBC unpack stage, measured 205,189 B, cross bin 172,188 B; 208 -> 224 KiB for BLE radio HAL/scheduler + AES-CCM/c1/s1 crypto, measured 219,155 B host, cross bin not measured this block; 224 -> 256 KiB for BLE bonding persistence + LL control procedures + LE Secure Connections P-256/CMAC/f4/f5/f6, measured 247,051 B host, cross bin not measured this block;
+  256 -> 288 KiB 2026-12-24: blocks G/H/I (BLE app wiring,
+  power/OTA-sim/USB-host model, DSP quality) had already passed
+  256 KiB without a bump, block J telemetry adds ~5.5 KiB,
+  measured 279,524 B host, cross bin 213,852 B vs the 397,312 B
+  load gate),
   data <= 6,656 B
   (measured 6,128 B after amp/cab/preset tables + UAC1
-  descriptors; rodata on chip), BSS <= 364 KiB (real SRAM budget:
-  docs/memory-map.md) (measured 369,998 B host proxy after
+  descriptors; rodata on chip), BSS <= 374 KiB (real SRAM budget:
+  docs/memory-map.md) (measured 381,047 B host proxy after block J telemetry
+  (~1.7 KiB log ring/counters, RAM window on chip: cross .bss
+  27,888 B of 72 KiB, .pool unchanged ~19 KiB headroom);
+  376,555 B after
+  block G app BLE endpoint + bond store + GATT wired into the
+  app/chip path; endpoint+bonds are .pool on chip, cross
+  .pool 357,572 B of 376,832 B, ~19 KiB headroom; earlier
+  369,998 B after
   UAC1 capture/playback rings (~4.2 KiB) + battery gauge;
   real cross .pool 352,452 B of 368 KiB, ~24 KiB headroom;
   earlier 364,888 B after BLE scratch + restore staging +

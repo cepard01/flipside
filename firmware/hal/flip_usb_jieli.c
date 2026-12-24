@@ -570,11 +570,16 @@ static void usb_poll_inner(void)
     if (suspended) return;
     if (!sie_read(S_INTRTX1, &intrtx)) return;
     if (!sie_read(S_INTRRX1, &intrrx)) return;
+    /* Iso audio first: EP2/EP3 have a 1 ms deadline with no
+     * retry, EP0/EP1 bulk/control tolerate the delay. While
+     * this poll holds the SIE the audio ISR skips its service,
+     * so the iso endpoints must not wait behind an editor
+     * SysEx dispatch in the same poll. */
+    ep3_rx_service();
+    ep2_tx_service();
     ep0_service(intrtx);
     ep1_rx_service(intrrx);
     ep1_tx_service();
-    ep3_rx_service();
-    ep2_tx_service();
 }
 
 void flip_hal_usb_poll(void)

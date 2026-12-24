@@ -12,13 +12,13 @@
  * flip_app_editor_handle, emitting the packed response as
  * BLE-MIDI packets through the caller's TX sink.
  *
- * HONEST SCOPE: this is the packet layer only. There is NO chip
- * radio stack yet — the AC791N BLE controller/HAL path is
- * UNVERIFIED and nothing here advertises, pairs or connects.
- * Packets arrive from a virtual peer: the host emulator check
- * (flipside_emu --ble-check), the offline tests, and one day a
- * proven radio HAL feeding the same entry point. The CONNECT
- * screen says exactly that; it never fakes a connection.
+ * HONEST SCOPE: this is the packet layer only. The BLE
+ * endpoint/GATT/bonding stack now lives in the app path
+ * (flip_ble_app, block G) and feeds this decoder over the
+ * host loopback, but the AC791N RF path is still UNVERIFIED:
+ * nothing advertises, pairs or connects on real hardware
+ * yet. The CONNECT screen shows the real endpoint state
+ * (RF UNVERIF on chip); it never fakes a connection.
  * Malformed packets are counted and dropped, never fatal.
  * License: GPL-3.0-only (see LICENSE)
  */

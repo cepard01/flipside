@@ -25,34 +25,56 @@ the same `flip_ble_midi_rx_packet` entry point.
 ## Chocolate Plus footswitch + expression
 
 - Switches A-D are CC20-23, press = value >= 64, release
-  ignored. They **shadow** the parameter CCs 21/22/23 (delay
+  < 64. With no hold action assigned the tap fires on press
+  (legacy); with a hold action (CONNECT HOLD A-D rows) the
+  tap fires on a short release and the hold action fires
+  after 600 ms held (main-loop poll; release after a hold
+  fires nothing). They **shadow** the parameter CCs 21/22/23 (delay
   mix / reverb mix / mod mix stay editable via UI/editor).
 - Expression pedal defaults to **CC11** (standard expression
   controller) driving the assigned parameter (default MASTER).
   The expression CC may not be 20-23 (it would be unreachable).
-- Assignable actions: none, preset -/+, scene A/B (stub
-  selection only, morph is parked, no DSP change), tuner
+  Calibration (block L): CONNECT **EXP CAL** captures heel
+  then toe from the live raw CC (PUSH steps; span < 8 steps
+  rejected, old calibration kept), **EXP CURVE** picks
+  LINEAR/SOFT/EXP; values outside the span clamp. Defaults
+  0/127 linear = uncalibrated. Tap tempo (METRO PUSH or the
+  TAP TEMPO footswitch action) and MIDI clock (0xF8, 24 PPQN,
+  USB + BLE) both set delay + metronome BPM together; clock
+  locks after one measured beat, stop/>2 s silence/tap
+  unlocks. Preset/scene switches spill delay/reverb tails
+  (3 s) and crossfade 512 samples (gapless, measured in
+  `flip_test`).
+- Assignable actions: none, preset -/+, scene A/B/C/D (apply
+  that parameter snapshot at once, tails preserved; morph is
+  parked), tuner
   (enter/leave screen), looper transport, bypass (dry input to
   output, runtime only), master mute (runtime only), setlist
-  -/+. Preset/setlist steps keep the unsaved-edit dialog guard.
+  -/+, tap tempo. Preset/setlist steps keep the unsaved-edit
+  dialog guard.
 - Defaults: A preset -, B preset +, C tuner, D looper.
 - Assignment persists in reserved bank slot **125** (`FLFS`
   magic/version/CRC32 record; preset schema untouched), is
   editable on the CONNECT screen (PUSH edit, encoder/L/R assign,
   PARA defaults, 2 s debounce save) and via editor
   `GET/SET_FOOTSWITCH` (0x55/0x56, SET saves at once; payload
-  `[action A..D, expr_cc, expr_pid u16 LE]`).
+  `[action A..D, expr_cc, expr_pid u16 LE, hold A..D, expr_min,
+  expr_max, expr_curve, 0]` = 15 B; a legacy 7 B SET keeps
+  hold/calibration). Slot 125 record is v2 now; v1 records
+  load with hold/calibration defaulted.
 
 ## Editor backup/restore
 
 `FLIP_CMD_BACKUP` (0x30) / `FLIP_CMD_RESTORE` (0x31), chunked
 over the same editor transports (USB-MIDI and BLE-MIDI SysEx).
 Records (v2): kind 0-79 preset slots (P01-P80), 80 global EQ
-(bank 126), 81 setlist (127), 82 footswitch (125) — 83 records,
-11-byte present mask. Each record is the raw 768 B bank payload
-in six 128 B chunks. A full v2 restore manifest is declared in
-batches (begin sub-op 4 + append sub-op 5) because 83 entries
-exceed the 256 B proto payload. Legacy v1 numbering (0-39
+(bank 126), 81 setlist (127), 82 footswitch (125), 83 user IR
+(spare 124) — 84 records, 11-byte present mask. Each record is
+the raw 768 B bank payload in six 128 B chunks. A full v2
+restore manifest is declared in batches (begin sub-op 4 +
+append sub-op 5) because 84 entries exceed the 256 B proto
+payload. The IR kind has no v1 numbering; restoring a cleared
+(len-0) IR record clears the live IR. Legacy v1 numbering (0-39
 presets, 40/41/42 globals, 43 records) remains readable and
 restorable: append version byte `1` to backup requests, and
 restore begin sub-op 0 keeps v1 numbering for the session, so
@@ -60,9 +82,9 @@ an old backup lands in the same bank slots. Full sub-op layout
 is documented at `editor_backup` in `app/flip_app.c`.
 
 - Backup manifest/info/chunk report `present`: 0 absent (preset
-  never saved), 1 valid, 2 stored but corrupt (raw bytes still
-  readable). Global records absent from the bank back up as
-  their current serialized state.
+  never saved, IR never committed), 1 valid, 2 stored but
+  corrupt (raw bytes still readable). Global records absent
+  from the bank back up as their current serialized state.
 - Restore declares the set with per-record CRC32 first, stages
   one record at a time, and **validates CRC + record format
   before any write**. Commit appends to the bank journal, so
@@ -73,6 +95,36 @@ is documented at `editor_backup` in `app/flip_app.c`.
   the journal has no tombstone, so a stored preset cannot be
   erased back to factory through restore.
 
+## Scenes, user IR, SET_PRESET
+
+- **Scenes A-D** are parameter snapshots inside each preset
+  record (schema v3 already carried them). Scene A is the base
+  (`fx`); selecting an empty scene clones the live sound and
+  marks the preset dirty, edits belong to the active scene,
+  and switching preserves delay/reverb tails. The active scene
+  is runtime only (preset load starts on A); morph A<->B is
+  parked and side-B data is preserved across saves. Panel:
+  SCENE screen L/R/PUSH apply, PARA snapshots the live sound
+  into the next scene. Footswitch actions SCENE_A..D apply
+  directly (C/D are appended action IDs, slot-125 records from
+  older builds keep their meaning).
+- **User IR** uploads chunked (`IR_CHUNK` stages taps in RAM);
+  `IR_COMMIT` validates (non-silent), appends one CRC32 record
+  to spare bank slot **124** before changing the live chain,
+  and reloads at boot, so power loss during commit leaves the
+  old or the new IR. Commit total 0 persists a cleared
+  tombstone. Response `[len u16, persisted u8]`; `persisted=0`
+  only when the bank is closed and the IR loaded RAM-only.
+- **SET_PRESET** (`0x21`) writes a whole 768 B preset record
+  (scenes + side B included) to a user slot 0..79 in six 128 B
+  chunks: begin `[0, slot, crc32 LE]`, chunk
+  `[1, slot, idx, data]`, commit `[2, slot]`, abort `[3]`.
+  Commit validates chunk mask, declared CRC32 and the preset
+  schema before the journal append (power-cut atomic).
+  Writing the resident slot reloads it, discarding unsaved
+  edits; spare/reserved slots are rejected. Its staging buffer
+  is shared with RESTORE; the two sessions exclude each other.
+
 ## CONNECT / SYSTEM screens
 
 Appended after SETLIST in the HOME cycle (established order
@@ -82,3 +134,17 @@ state, BLE RX/malformed stats. SYSTEM (scroll-only): build git
 hash, preset, bank journal generation/appends, battery `--%`
 (stock scale), flash LOCKED (no chip write proven; backup
 via editor), backup ready, BLE radio, USB state.
+
+## Editor companion
+
+`editor/flipside-editor.html` (repo root) is the single-file
+web/desktop editor for this protocol: preset select + whole-record
+write, all 26 PIDs, global EQ, setlist, footswitch assignment,
+user-IR WAV upload (128 taps at 44118 Hz) and 84-record
+backup/restore to a `.flipside-backup.json` file. Transports: an
+in-page mock loopback, WebMIDI SysEx, and WebUSB bulk on the
+MIDI interface (honest failure when the OS MIDI driver owns it).
+Protocol gaps (no block on/off, rename, scene-select or save-live
+command) are shown read-only or done explicitly through a whole
+preset record, never faked. See `editor/README.md`; tests:
+`node --test editor/tests/editor.test.mjs`.

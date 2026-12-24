@@ -18,6 +18,9 @@
  *     0x555555) and data whitening (7-bit LFSR x^7+x^4+1 seeded
  *     from the channel index), plus whole air-packet framing
  *     (preamble + access address + whitened PDU + CRC).
+ *   - CONNECT_IND carries the ChSel bit (CSA#2 selected by
+ *     the central) in ll_data.ch_sel; ADV_IND built by the
+ *     radio endpoint sets ChSel to advertise CSA#2 support.
  *   - L2CAP over the fixed LE channels (ATT 0x0004, signaling
  *     0x0005, SMP 0x0006): fragmentation of outbound SDUs into
  *     LL data PDUs, reassembly of inbound fragments, the LE
@@ -30,28 +33,32 @@
  *     material), and honest handling of LE Secure Connections
  *     feature bits (see below).
  *
- * HONEST SCOPE: this is the portable protocol layer only. There
- * is no radio driver, no LL connection-event scheduling, no
- * channel hopping, no LL control procedures (encryption setup,
- * feature exchange, PHY/data-length updates are parsed at the
- * header level and reported, not executed), no AES-CCM link
- * encryption, and no ATT/GATT here (flip_ble_gatt owns that;
- * ATT SDUs are handed to the caller's callback). The AC791N
- * radio/HAL path is UNVERIFIED: nothing in this file
- * advertises, connects or encrypts by itself. A future proven
- * radio HAL owns RF timing and hands whole LL PDUs to this
- * layer, transmitting whatever the TX sink emits.
+ * HONEST SCOPE: this is the portable protocol layer only.
+ * Scheduling, channel hopping, LL encryption setup, LL
+ * control procedures (feature exchange, version, ping,
+ * connection update, channel map, terminate) and AES-CCM
+ * live in flip_ble_radio/flip_ble_crypto (loopback-proven
+ * central<->peripheral); ATT/GATT is flip_ble_gatt. PHY and
+ * data-length procedures run there honestly (1M only;
+ * 2M/Coded requests are rejected, never faked). The AC791N radio path is
+ * still UNVERIFIED: nothing here advertises, connects or
+ * encrypts on real hardware by itself.
  *
  * CRYPTO IS NEVER FAKED: SMP confirm/STK derivation and random
  * generation are caller callbacks (the c1/s1 functions and a
  * real RNG). If a needed callback is missing or fails, pairing
  * is refused with Pairing Failed instead of inventing values.
- * LE Secure Connections (ECDH) is not implemented: the SC bit
- * is parsed, never set by us, and cleared in our Pairing
- * Response so pairing falls back to legacy; a peer that then
- * sends a Pairing Public Key / DHKey Check gets Pairing
- * Failed. A caller that requires SC can set require_sc, in
- * which case a peer without SC is refused up front.
+ * LE Secure Connections (ECDH P-256 + f4/f5/f6, Just Works
+ * only) runs only when the caller opts in with
+ * secure_connections AND supplies the SC callbacks
+ * (flip_ble_lesc_callbacks); it is off by default because the
+ * f4/f5/f6 wire shapes are not yet interop-verified against a
+ * real peer (see flip_ble_lesc.h). With SC off the SC bit is
+ * never set by us and is cleared in our Pairing Response so
+ * pairing falls back to legacy; a peer that then sends a
+ * Pairing Public Key / DHKey Check gets Pairing Failed.
+ * require_sc additionally refuses peers without SC up front,
+ * and refuses to start at all when SC is not enabled.
  *
  * No heap; all state lives in the caller's flip_ble_stack_t.
  * Addresses are stored in wire order (least significant octet
@@ -240,6 +247,7 @@ typedef struct {
     uint8_t channel_map[5];
     uint8_t hop;
     uint8_t sca;
+    bool ch_sel; /* CONNECT_IND ChSel: CSA#2 when true */
 } flip_ble_ll_data_t;
 
 /* Number of used channels in a channel map (spec: at least 2
@@ -342,7 +350,15 @@ enum {
     FLIP_BLE_EV_PAIRING_TIMEOUT,
     FLIP_BLE_EV_KEYS_RECEIVED,  /* key distribution stored */
     FLIP_BLE_EV_LL_CONTROL,     /* LL control PDU seen (opcode) */
-    FLIP_BLE_EV_KEYPRESS        /* SMP keypress notification */
+    FLIP_BLE_EV_KEYPRESS,       /* SMP keypress notification */
+    FLIP_BLE_EV_LL_FEATURES,    /* feature exchange done */
+    FLIP_BLE_EV_LL_VERSION,     /* peer LL version received */
+    FLIP_BLE_EV_LL_PING,        /* ping answered / requested */
+    FLIP_BLE_EV_LL_CONN_UPDATE, /* conn params applied (instant) */
+    FLIP_BLE_EV_LL_CHANNEL_MAP, /* channel map applied */
+    FLIP_BLE_EV_LL_TERMINATE,   /* terminate sent/received */
+    FLIP_BLE_EV_LL_LENGTH,      /* data-length exchange done */
+    FLIP_BLE_EV_LL_PHY          /* PHY procedure outcome */
 };
 
 typedef struct {
@@ -362,7 +378,19 @@ typedef struct {
     uint8_t enc_key_size; /* negotiated, 7..16 */
     bool authenticated;   /* MITM protection (never for JW) */
     bool bonding;
-    bool secure_connections; /* always false here, honestly */
+    bool secure_connections; /* SC pairing actually used */
+    /* LL control procedure detail (radio endpoint emits these
+     * through the same observer): peer feature set, peer
+     * version, terminate reason in `reason`. */
+    uint8_t features[8];
+    uint8_t version;       /* LL VersNr */
+    uint16_t company_id;
+    uint16_t subversion;
+    /* Data-length outcome: effective maxTx/maxRx octets.
+     * PHY outcome: phy_tx/phy_rx are LL PHY values
+     * (1 = LE 1M; 2M/Coded are never claimed here). */
+    uint16_t max_tx_octets, max_rx_octets;
+    uint8_t phy_tx, phy_rx;
 } flip_ble_event_t;
 typedef void (*flip_ble_event_fn)(void *ctx,
                                   const flip_ble_event_t *ev);
@@ -396,11 +424,47 @@ typedef bool (*flip_ble_stk_fn)(void *ctx, const uint8_t tk[16],
                                 const uint8_t srand[16],
                                 const uint8_t mrand[16],
                                 uint8_t out[16]);
+/* Secure Connections callbacks (flip_ble_lesc): keypair from
+ * a caller-drawn private scalar, ECDH shared X, and the
+ * f4/f5/f6 functions. All values wire order; addresses in
+ * 7-octet form (type || wire address). Any NULL callback
+ * disables SC honestly. */
+typedef bool (*flip_ble_sc_keypair_fn)(void *ctx,
+                                       const uint8_t priv[32],
+                                       uint8_t pub[64]);
+typedef bool (*flip_ble_sc_ecdh_fn)(void *ctx,
+                                    const uint8_t priv[32],
+                                    const uint8_t peer_pub[64],
+                                    uint8_t dhkey[32]);
+typedef bool (*flip_ble_sc_f4_fn)(void *ctx, const uint8_t u[32],
+                                  const uint8_t v[32],
+                                  const uint8_t x[16], uint8_t z,
+                                  uint8_t out[16]);
+typedef bool (*flip_ble_sc_f5_fn)(void *ctx, const uint8_t w[32],
+                                  const uint8_t n1[16],
+                                  const uint8_t n2[16],
+                                  const uint8_t a1[7],
+                                  const uint8_t a2[7],
+                                  uint8_t mackey[16],
+                                  uint8_t ltk[16]);
+typedef bool (*flip_ble_sc_f6_fn)(void *ctx, const uint8_t mackey[16],
+                                  const uint8_t n1[16],
+                                  const uint8_t n2[16],
+                                  const uint8_t r[16],
+                                  const uint8_t iocap[3],
+                                  const uint8_t a1[7],
+                                  const uint8_t a2[7],
+                                  uint8_t out[16]);
 typedef struct {
     flip_ble_random_fn random;
     flip_ble_confirm_fn confirm;
     flip_ble_stk_fn stk;
     void *ctx;
+    flip_ble_sc_keypair_fn sc_keypair;
+    flip_ble_sc_ecdh_fn sc_ecdh;
+    flip_ble_sc_f4_fn sc_f4;
+    flip_ble_sc_f5_fn sc_f5;
+    flip_ble_sc_f6_fn sc_f6;
 } flip_ble_crypto_t;
 
 /* Key material we can distribute after encryption when the
@@ -473,6 +537,8 @@ typedef struct {
                           0 means DisplayOnly) */
     bool bonding;      /* request bonding in AuthReq */
     bool mitm;         /* request MITM in AuthReq */
+    bool secure_connections; /* opt in to LE SC (needs the SC
+                                crypto callbacks + RNG) */
     bool require_sc;   /* refuse peers without LE SC */
     uint8_t max_enc_key_size; /* 0 -> 16; clamped to 7..16 */
     uint8_t initiator_key_dist; /* key-distribution wire fields
@@ -498,9 +564,11 @@ enum {
     FLIP_BLE_SMP_WAIT_RESPONSE, /* central: request sent */
     FLIP_BLE_SMP_WAIT_CONFIRM,  /* peer confirm expected */
     FLIP_BLE_SMP_WAIT_RANDOM,   /* peer random expected */
-    FLIP_BLE_SMP_WAIT_ENCRYPTION, /* STK ready, LL encrypting */
+    FLIP_BLE_SMP_WAIT_ENCRYPTION, /* STK/LTK ready, encrypting */
     FLIP_BLE_SMP_KEY_DISTRIBUTION,
-    FLIP_BLE_SMP_DONE
+    FLIP_BLE_SMP_DONE,
+    FLIP_BLE_SMP_WAIT_PUBLIC_KEY, /* SC: peer public key */
+    FLIP_BLE_SMP_WAIT_DHKEY_CHECK /* SC: peer DHKey check */
 };
 
 typedef struct {
@@ -525,6 +593,11 @@ typedef struct {
     bool negotiated_bonding;
     uint8_t peer_auth_req;
     bool peer_sc; /* peer asked for LE Secure Connections */
+    bool sc_active; /* this pairing runs Secure Connections */
+    uint8_t sc_priv[32], sc_pub[64], sc_peer_pub[64];
+    uint8_t sc_dhkey[32], sc_mackey[16], sc_ltk[16];
+    uint8_t sc_peer_random[16];
+    bool sc_have_peer_random, sc_check_sent;
     uint32_t smp_elapsed_ms;
     /* Received key distribution (valid flags per key). */
     bool have_peer_ltk, have_peer_irk, have_peer_csrk;

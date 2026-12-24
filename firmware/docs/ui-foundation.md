@@ -221,8 +221,8 @@ enumerates in the Pocket AMP emulator as "FLIPSIDE Pocket AMP";
 editor SysEx (flip_proto, 7-bit packed), CC and PC reach the
 app handlers and replies return over bulk IN
 (`emulator/tools/flipside-usb-check.py`); UAC streaming is
-proven by `flipside-usb-audio-check.py` (~84% of iso frames in
-the emulator model, counted honestly). Status icon and the
+proven by `flipside-usb-audio-check.py` (100% of iso frames in
+the emulator model: 0 empty capture, playback fully acked). Status icon and the
 SETTINGS/CONNECT/SYSTEM USB rows show the live state
 (OFF/WAIT/MIDI/AUDIO); the host emulator has no cable model and
 honestly stays OFF. Render throttles to 5 fps while audio

@@ -181,7 +181,10 @@ int main(void)
     int before_hold = flip_app_param_value(FLIP_PARAM_MASTER);
     for (int i = 0; i < 30; i++) step(FLIP_BTN_PLUS, 0);
     step(0, 0);
-    CHECK(flip_app_param_value(FLIP_PARAM_MASTER) == before_hold + 5,
+    /* +5 once, clamped at the 100 rail (factory master is
+     * near it after loudness compensation). */
+    CHECK(flip_app_param_value(FLIP_PARAM_MASTER) ==
+              (before_hold + 5 > 100 ? 100 : before_hold + 5),
           "held VOL+ fires once");
     /* Clamp at both rails, never wrap (stock rails unobserved). */
     for (int i = 0; i < 30; i++) tap(FLIP_BTN_PLUS);
