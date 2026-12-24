@@ -75,6 +75,22 @@ static inline bool flip_live_ring_pop(flip_live_ring_t *r,
     pthread_mutex_unlock(&r->lock);
     return true;
 }
+typedef struct {
+    uint64_t pushed, popped, dropped, underruns;
+    uint32_t count;
+} flip_live_ring_stats_t;
+static inline flip_live_ring_stats_t flip_live_ring_stats(
+    flip_live_ring_t *r)
+{
+    flip_live_ring_stats_t st = { 0, 0, 0, 0, 0 };
+    if (!r->ready) return st;
+    pthread_mutex_lock(&r->lock);
+    st.pushed = r->pushed; st.popped = r->popped;
+    st.dropped = r->dropped; st.underruns = r->underruns;
+    st.count = r->count;
+    pthread_mutex_unlock(&r->lock);
+    return st;
+}
 static inline uint32_t flip_live_ring_count(flip_live_ring_t *r)
 {
     if (!r->ready) return 0;

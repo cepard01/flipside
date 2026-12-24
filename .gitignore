@@ -24,3 +24,6 @@ __pycache__/
 
 # Operational tooling
 .numasec/
+
+# Branding assets are tracked
+!assets/*.png

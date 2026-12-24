@@ -18,8 +18,11 @@
  *   guitar from ALSA into a ring buffer, the main loop pops 32-frame
  *   blocks through the same app/DSP chain and writes ALSA playback.
  *   --input-device/--output-device pick ALSA names (default "default";
- *   use hw: names for lowest latency), --live-channel left|right|stereo
- *   (default left duplicated, the usual DI channel), --live-mock
+ *   use hw:/plughw: names for a specific interface), --live-channel
+ *   auto|left|right|stereo (default auto = loudest channel duplicated),
+ *   --live-gain DB (input trim, default 0), --live-meter SECONDS
+ *   (input level log period, default 1, 0 = warnings/final only),
+ *   --list-audio-devices prints ALSA PCM names, --live-mock
  *   file.wav feeds the ring from a looping WAV instead of a device
  *   (smoke test). If live capture cannot open, it falls back to the
  *   synthetic --tone riff instead of dying. See docs/live-audio.md.
@@ -87,7 +90,9 @@ static bool     emu_live = false;       /* --live pedalboard mode */
 static const char *emu_live_mock = NULL;/* --live-mock file.wav */
 static const char *emu_input_device = "default";
 static const char *emu_output_device = "default";
-static int      emu_live_channel = 0;   /* 0 left, 1 right, 2 stereo */
+static int      emu_live_channel = 3;   /* 0 L, 1 R, 2 stereo, 3 auto */
+static double   emu_live_gain_db = 0.0;
+static double   emu_live_meter_s = 1.0; /* 0 = no periodic meter */
 static uint32_t emu_max_frames = 0;      /* 0 = run until Esc */
 #ifndef FLIP_EMU_NO_MAIN
 static const char *emu_dump_path = NULL;
@@ -117,6 +122,24 @@ static GC         emu_gc  = 0;
 static XImage    *emu_ximg = NULL;
 static uint32_t   emu_xpix[FLIP_LCD_WIDTH * FLIP_LCD_HEIGHT];
 static int        emu_scale = 3;
+/* Scaled blit buffer: window is LCD*scale, XPutImage does no
+ * scaling, so expand nearest-neighbour before pushing. Without
+ * this the LCD rendered 240x240 in the corner of a 720 window. */
+#define EMU_MAX_SCALE 3
+static uint32_t emu_xpix_scaled[FLIP_LCD_WIDTH * EMU_MAX_SCALE *
+                                FLIP_LCD_HEIGHT * EMU_MAX_SCALE];
+static void emu_blit_scaled(void)
+{
+    int w = FLIP_LCD_WIDTH * emu_scale;
+    for (int y = 0; y < FLIP_LCD_HEIGHT; y++)
+        for (int x = 0; x < FLIP_LCD_WIDTH; x++) {
+            uint32_t px = emu_xpix[y * FLIP_LCD_WIDTH + x];
+            for (int dy = 0; dy < emu_scale; dy++)
+                for (int dx = 0; dx < emu_scale; dx++)
+                    emu_xpix_scaled[(y * emu_scale + dy) * w +
+                                    x * emu_scale + dx] = px;
+        }
+}
 
 static inline unsigned long rgb565_to_xpixel(uint16_t c565)
 {
@@ -133,6 +156,9 @@ static inline unsigned long rgb565_to_xpixel(uint16_t c565)
 #define EMU_BTN_KNOWN FLIP_BTN_ALL
 static uint32_t emu_buttons = 0;
 static uint32_t emu_mouse_button = 0; /* panel button held by mouse */
+/* Presses latched until the app polls: a tap shorter than the
+ * 16 ms UI frame used to vanish between polls (dead keys). */
+static uint32_t emu_buttons_latched = 0;
 static int32_t  emu_encoder_delta = 0;
 
 /* Saturating accumulate: injected/X11 deltas must never overflow
@@ -231,8 +257,9 @@ int flip_hal_init(void)
     }
 
     emu_ximg = XCreateImage(emu_dpy, CopyFromParent, 24, ZPixmap, 0,
-                            (char *)emu_xpix,
-                            FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT, 8, 0);
+                            (char *)emu_xpix_scaled,
+                            FLIP_LCD_WIDTH * emu_scale,
+                            FLIP_LCD_HEIGHT * emu_scale, 8, 0);
     if (!emu_ximg) {
         XCloseDisplay(emu_dpy); emu_dpy = NULL; emu_gc = 0;
         free(emu_sram); emu_sram = NULL;
@@ -250,8 +277,10 @@ int flip_hal_init(void)
             emu_xpix[y * FLIP_LCD_WIDTH + x] = (uint32_t)rgb565_to_xpixel((uint16_t)c);
         }
     }
+    emu_blit_scaled();
     XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
-              0, 0, 0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT);
+              0, 0, 0, 0, FLIP_LCD_WIDTH * emu_scale,
+              FLIP_LCD_HEIGHT * emu_scale);
     XFlush(emu_dpy);
 
     XMapWindow(emu_dpy, emu_win);
@@ -288,6 +317,9 @@ void flip_hal_deinit(void)
 #ifdef FLIP_HAVE_ALSA
 static snd_pcm_t *emu_pcm_play = NULL;
 static snd_pcm_t *emu_pcm_cap = NULL;
+static unsigned int emu_cap_channels = 2;
+static unsigned int emu_cap_rate = 0;
+static unsigned int emu_play_rate = 0;
 
 static void emu_alsa_quiet(const char *file, int line, const char *func,
                            int err, const char *fmt, ...)
@@ -295,44 +327,241 @@ static void emu_alsa_quiet(const char *file, int line, const char *func,
     (void)file; (void)line; (void)func; (void)err; (void)fmt;
 }
 
-static int emu_alsa_open(snd_pcm_t **pcm, snd_pcm_stream_t stream)
+static snd_pcm_format_t emu_cap_format = SND_PCM_FORMAT_S16_LE;
+static char emu_cap_device_used[128] = "";
+static char emu_play_device_used[128] = "";
+
+typedef struct {
+    snd_pcm_format_t format;
+    unsigned int channels;
+    unsigned int rate;
+} emu_alsa_try_t;
+
+/* One negotiation attempt. Every failure logs device + format/ch/rate
+ * + stage + snd_strerror: "capture failed" alone is undebuggable on
+ * PipeWire systems (busy card vs playback-only device vs format). */
+static int emu_alsa_try(snd_pcm_t **pcm, const char *device,
+                        snd_pcm_stream_t stream, emu_alsa_try_t want)
 {
-    const char *device = stream == SND_PCM_STREAM_CAPTURE
-                             ? emu_input_device : emu_output_device;
+    const char *what = stream == SND_PCM_STREAM_CAPTURE
+                           ? "capture" : "playback";
+    const char *stage = "open";
     snd_lib_error_set_handler(emu_alsa_quiet);
-    if (snd_pcm_open(pcm, device, stream, SND_PCM_NONBLOCK) < 0)
-        return -1;
+    int err = snd_pcm_open(pcm, device, stream, SND_PCM_NONBLOCK);
+    if (err < 0) goto fail;
     snd_pcm_hw_params_t *hw;
     snd_pcm_hw_params_alloca(&hw);
-    if (snd_pcm_hw_params_any(*pcm, hw) < 0) goto fail;
-    if (snd_pcm_hw_params_set_access(*pcm, hw,
-                                     SND_PCM_ACCESS_RW_INTERLEAVED) < 0)
-        goto fail;
-    if (snd_pcm_hw_params_set_format(*pcm, hw, SND_PCM_FORMAT_S16_LE) < 0)
-        goto fail;
-    if (snd_pcm_hw_params_set_channels(*pcm, hw, 2) < 0) goto fail;
-    unsigned int rate = FLIP_SAMPLE_RATE;
-    if (snd_pcm_hw_params_set_rate_near(*pcm, hw, &rate, NULL) < 0)
-        goto fail;
-    if (rate != FLIP_SAMPLE_RATE)
-        flip_log("emu: ALSA %s rate %u Hz != native %u (plug resamples; "
-                 "hw: may drift pitch/latency)\n",
-                 stream == SND_PCM_STREAM_CAPTURE ? "capture" : "playback",
-                 rate, FLIP_SAMPLE_RATE);
-    /* Live: one DSP block per period, small buffer = low latency.
-     * ALSA rounds to what the device supports; actuals are logged. */
+    stage = "hw_params_any";
+    if ((err = snd_pcm_hw_params_any(*pcm, hw)) < 0) goto fail_close;
+    stage = "set_access";
+    if ((err = snd_pcm_hw_params_set_access(
+             *pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0)
+        goto fail_close;
+    stage = "set_format";
+    if ((err = snd_pcm_hw_params_set_format(*pcm, hw, want.format)) < 0)
+        goto fail_close;
+    stage = "set_channels";
+    if ((err = snd_pcm_hw_params_set_channels(*pcm, hw,
+                                              want.channels)) < 0)
+        goto fail_close;
+    unsigned int rate = want.rate;
+    stage = "set_rate_near";
+    if ((err = snd_pcm_hw_params_set_rate_near(*pcm, hw, &rate,
+                                               NULL)) < 0)
+        goto fail_close;
     snd_pcm_uframes_t period = emu_live ? FLIP_BLOCK_SIZE : 128;
     snd_pcm_hw_params_set_period_size_near(*pcm, hw, &period, NULL);
     snd_pcm_uframes_t buffer = emu_live ? 256 : 1024;
     snd_pcm_hw_params_set_buffer_size_near(*pcm, hw, &buffer);
-    if (snd_pcm_hw_params(*pcm, hw) < 0) goto fail;
-    if (snd_pcm_prepare(*pcm) < 0) goto fail;
+    stage = "hw_params";
+    if ((err = snd_pcm_hw_params(*pcm, hw)) < 0) goto fail_close;
+    stage = "prepare";
+    if ((err = snd_pcm_prepare(*pcm)) < 0) goto fail_close;
+    /* Read back what was actually granted. */
+    snd_pcm_hw_params_current(*pcm, hw);
+    unsigned int channels = want.channels;
+    snd_pcm_hw_params_get_channels(hw, &channels);
+    snd_pcm_hw_params_get_rate(hw, &rate, NULL);
+    snd_pcm_hw_params_get_period_size(hw, &period, NULL);
+    snd_pcm_hw_params_get_buffer_size(hw, &buffer);
+    if (stream == SND_PCM_STREAM_CAPTURE) {
+        emu_cap_channels = channels;
+        emu_cap_rate = rate;
+        emu_cap_format = want.format;
+        snprintf(emu_cap_device_used, sizeof(emu_cap_device_used),
+                 "%s", device);
+    } else {
+        emu_play_rate = rate;
+        snprintf(emu_play_device_used, sizeof(emu_play_device_used),
+                 "%s", device);
+    }
+    flip_log("emu: ALSA %s '%s': %s %u ch, %u Hz, period %lu, "
+             "buffer %lu\n", what, device,
+             snd_pcm_format_name(want.format), channels, rate,
+             (unsigned long)period, (unsigned long)buffer);
+    if (rate != FLIP_SAMPLE_RATE)
+        flip_log("emu: WARNING ALSA %s rate %u Hz != DSP %u Hz: with "
+                 "hw: this drifts pitch and fills/starves the ring; "
+                 "plughw:/pipewire/default resample\n",
+                 what, rate, FLIP_SAMPLE_RATE);
     return 0;
-fail:
+fail_close:
     snd_pcm_close(*pcm);
     *pcm = NULL;
+fail:
+    flip_log("emu: ALSA %s '%s' %s/%uch/%uHz failed at %s: %s (%d)\n",
+             what, device, snd_pcm_format_name(want.format),
+             want.channels, want.rate, stage, snd_strerror(err), err);
+    if (err == -EBUSY)
+        flip_log("emu: hint: device busy — PipeWire probably owns "
+                 "the card; use --input-device pipewire (and set "
+                 "the Pocket AMP as default source in wpctl), or "
+                 "stop PipeWire grabbing it\n");
+    if (err == -ENODEV || err == -ENOENT)
+        flip_log("emu: hint: no such %s device — arecord -l / "
+                 "aplay -l show cards/devices (a card can be "
+                 "playback-only on dev 0; try plughw:CARD,1)\n",
+                 what);
+    return strcmp(stage, "open") == 0 ? -2 : -1;
+}
+
+static int emu_alsa_open_device(snd_pcm_t **pcm, const char *device,
+                                snd_pcm_stream_t stream)
+{
+    /* Negotiation ladder: native first, then the rates/formats USB
+     * pedalboards actually offer. Capture converts S24/S32/mono in
+     * emu_cap_read(); playback write path is S16 stereo only. */
+    static const emu_alsa_try_t cap_tries[] = {
+        { SND_PCM_FORMAT_S16_LE, 2, FLIP_SAMPLE_RATE },
+        { SND_PCM_FORMAT_S16_LE, 2, 48000 },
+        { SND_PCM_FORMAT_S16_LE, 2, 44100 },
+        { SND_PCM_FORMAT_S16_LE, 1, 48000 },
+        { SND_PCM_FORMAT_S16_LE, 1, 44100 },
+        { SND_PCM_FORMAT_S24_LE, 2, 48000 },
+        { SND_PCM_FORMAT_S32_LE, 2, 48000 },
+        { SND_PCM_FORMAT_S24_3LE, 2, 48000 },
+    };
+    static const emu_alsa_try_t play_tries[] = {
+        { SND_PCM_FORMAT_S16_LE, 2, FLIP_SAMPLE_RATE },
+        { SND_PCM_FORMAT_S16_LE, 2, 48000 },
+        { SND_PCM_FORMAT_S16_LE, 2, 44100 },
+    };
+    const emu_alsa_try_t *tries =
+        stream == SND_PCM_STREAM_CAPTURE ? cap_tries : play_tries;
+    size_t n = stream == SND_PCM_STREAM_CAPTURE
+                   ? sizeof(cap_tries) / sizeof(cap_tries[0])
+                   : sizeof(play_tries) / sizeof(play_tries[0]);
+    for (size_t i = 0; i < n; i++) {
+        int rc = emu_alsa_try(pcm, device, stream, tries[i]);
+        if (rc == 0) return 0;
+        if (rc == -2) break; /* open failed: format ladder won't help */
+    }
     return -1;
 }
+
+/* Requested device first; on failure fall back through the
+ * PipeWire/Pulse ALSA plugins before giving up to tone/silence.
+ * Direct hw:/plughw: commonly fails EBUSY while PipeWire owns the
+ * card (CachyOS), and 'pipewire' is the way in then — but it routes
+ * to the default source, so say so loudly. */
+static int emu_alsa_open(snd_pcm_t **pcm, snd_pcm_stream_t stream)
+{
+    const char *device = stream == SND_PCM_STREAM_CAPTURE
+                             ? emu_input_device : emu_output_device;
+    const char *what = stream == SND_PCM_STREAM_CAPTURE
+                           ? "capture" : "playback";
+    if (emu_alsa_open_device(pcm, device, stream) == 0) return 0;
+    static const char *fallbacks[] = { "pipewire", "pulse", "default" };
+    for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]);
+         i++) {
+        if (strcmp(device, fallbacks[i]) == 0) continue;
+        flip_log("emu: ALSA %s '%s' failed, trying fallback '%s'\n",
+                 what, device, fallbacks[i]);
+        if (emu_alsa_open_device(pcm, fallbacks[i], stream) == 0) {
+            flip_log("emu: WARNING %s is on fallback '%s', which "
+                     "routes to the PipeWire default %s — set the "
+                     "Pocket AMP as default with wpctl status / "
+                     "wpctl set-default ID, and watch the live "
+                     "meter\n", what, fallbacks[i],
+                     stream == SND_PCM_STREAM_CAPTURE ? "source"
+                                                      : "sink");
+            return 0;
+        }
+    }
+    flip_log("emu: ALSA %s: requested '%s' and fallbacks "
+             "pipewire/pulse/default all failed. Checks: arecord -l ; "
+             "aplay -l ; wpctl status ; pactl list short sources ; "
+             "pw-record /tmp/di.wav && aplay /tmp/di.wav ; "
+             "--list-audio-devices\n", what, device);
+    return -1;
+}
+
+/* Read up to `frames` capture frames, decoded to stereo S16
+ * (mono duplicated, S24/S32 shifted down). Returns frames read or
+ * a negative ALSA error. */
+static snd_pcm_sframes_t emu_cap_read(int16_t *inter, uint32_t frames)
+{
+    uint8_t raw[FLIP_BLOCK_SIZE * 2 * 4];
+    if (frames > FLIP_BLOCK_SIZE) frames = FLIP_BLOCK_SIZE;
+    snd_pcm_sframes_t got = snd_pcm_readi(emu_pcm_cap, raw, frames);
+    if (got <= 0) return got;
+    unsigned int bps = emu_cap_format == SND_PCM_FORMAT_S24_3LE ? 3
+                       : emu_cap_format == SND_PCM_FORMAT_S16_LE ? 2
+                                                                 : 4;
+    for (snd_pcm_sframes_t i = 0; i < got; i++) {
+        int16_t out[2] = { 0, 0 };
+        for (unsigned int ch = 0; ch < emu_cap_channels && ch < 2;
+             ch++) {
+            const uint8_t *p = raw +
+                ((size_t)i * emu_cap_channels + ch) * bps;
+            int32_t v;
+            if (bps == 2)
+                v = (int16_t)(p[0] | ((uint16_t)p[1] << 8));
+            else if (bps == 3)
+                v = ((int32_t)(p[0] | (p[1] << 8) | (p[2] << 16))
+                     << 8) >> 16;
+            else
+                v = (int32_t)(p[0] | (p[1] << 8) | (p[2] << 16) |
+                              ((uint32_t)p[3] << 24)) >> 16;
+            out[ch] = (int16_t)v;
+        }
+        if (emu_cap_channels == 1) out[1] = out[0];
+        inter[i * 2] = out[0];
+        inter[i * 2 + 1] = out[1];
+    }
+    return got;
+}
+
+#ifndef FLIP_EMU_NO_MAIN
+/* --list-audio-devices: ALSA PCM names usable as --input-device /
+ * --output-device, plus the PipeWire checks (CachyOS default). */
+static int emu_list_audio_devices(void)
+{
+    void **hints = NULL;
+    snd_lib_error_set_handler(emu_alsa_quiet);
+    flip_log("emu: ALSA PCM devices (name [io] description):\n");
+    if (snd_device_name_hint(-1, "pcm", &hints) == 0 && hints) {
+        for (void **h = hints; *h; h++) {
+            char *name = snd_device_name_get_hint(*h, "NAME");
+            char *desc = snd_device_name_get_hint(*h, "DESC");
+            char *ioid = snd_device_name_get_hint(*h, "IOID");
+            if (name)
+                flip_log("  %-28s [%s] %s\n", name,
+                         ioid ? ioid : "in/out",
+                         desc ? desc : "");
+            free(name); free(desc); free(ioid);
+        }
+        snd_device_name_free_hint(hints);
+    }
+    flip_log("emu: shell checks: arecord -l ; aplay -l ; wpctl status ; "
+             "pactl list short sources\n"
+             "emu: record check: arecord -D plughw:CARD,DEV -f S16_LE "
+             "-r 44100 -c 2 -d 5 /tmp/di.wav && aplay /tmp/di.wav\n"
+             "emu: PipeWire check: pw-record /tmp/di.wav (Ctrl-C) && "
+             "aplay /tmp/di.wav\n");
+    return 0;
+}
+#endif /* FLIP_EMU_NO_MAIN */
 #endif /* FLIP_HAVE_ALSA */
 
 /* ---- Live input: capture thread -> ring -> main-loop pump ---- */
@@ -340,6 +569,65 @@ static flip_live_ring_t emu_live_ring;
 static pthread_t emu_live_thread;
 static atomic_bool emu_live_thread_run = false;
 static bool emu_live_active = false; /* ring is the input source */
+static uint64_t emu_live_started_ns = 0;
+static uint64_t emu_live_watchdog_ns = 0;
+
+/* Diagnostics, written by the producer thread, read after join. */
+static uint32_t emu_live_peak_l = 0, emu_live_peak_r = 0; /* overall */
+static uint32_t emu_live_int_peak_l = 0, emu_live_int_peak_r = 0;
+static uint64_t emu_live_frames_in = 0;
+static uint64_t emu_live_clipped = 0;
+static uint32_t emu_live_silent_secs = 0;
+static bool emu_live_silence_warned = false;
+static int emu_live_auto_sel = 0; /* 0 left, 1 right */
+static double emu_live_smooth_l = 0.0, emu_live_smooth_r = 0.0;
+static uint64_t emu_live_meter_last_ns = 0;
+
+static double emu_dbfs(uint32_t peak)
+{
+    if (peak == 0) return -99.0;
+    return 20.0 * log10((double)peak / 32768.0);
+}
+static const char *emu_live_channel_name(void)
+{
+    switch (emu_live_channel) {
+    case 0: return "left";
+    case 1: return "right";
+    case 2: return "stereo";
+    default: return emu_live_auto_sel ? "auto(right)" : "auto(left)";
+    }
+}
+static void emu_live_meter_log(bool final)
+{
+    flip_live_ring_stats_t st = flip_live_ring_stats(&emu_live_ring);
+    uint32_t pl = final ? emu_live_peak_l : emu_live_int_peak_l;
+    uint32_t pr = final ? emu_live_peak_r : emu_live_int_peak_r;
+    char bar_l[11], bar_r[11];
+    for (int i = 0; i < 10; i++) {
+        bar_l[i] = emu_dbfs(pl) > -50.0 + 5.0 * i ? '#' : '-';
+        bar_r[i] = emu_dbfs(pr) > -50.0 + 5.0 * i ? '#' : '-';
+    }
+    bar_l[10] = bar_r[10] = '\0';
+    flip_log("emu: live %s in L [%s] %.1f dBFS (%u) R [%s] %.1f dBFS "
+             "(%u) sel=%s gain %+.1f dB ring %u f underruns %llu "
+             "dropped %llu clipped %llu\n",
+             final ? "final" : "meter", bar_l, emu_dbfs(pl), pl,
+             bar_r, emu_dbfs(pr), pr, emu_live_channel_name(),
+             emu_live_gain_db, st.count,
+             (unsigned long long)st.underruns,
+             (unsigned long long)st.dropped,
+             (unsigned long long)emu_live_clipped);
+    if (!final) emu_live_int_peak_l = emu_live_int_peak_r = 0;
+}
+
+static int16_t emu_live_apply_gain(int32_t v)
+{
+    double g = pow(10.0, emu_live_gain_db / 20.0);
+    double out = (double)v * g;
+    if (out > 32767.0) { emu_live_clipped++; return 32767; }
+    if (out < -32768.0) { emu_live_clipped++; return -32768; }
+    return (int16_t)lrint(out);
+}
 
 static void emu_live_push_mapped(const int16_t *inter, uint32_t frames)
 {
@@ -347,15 +635,77 @@ static void emu_live_push_mapped(const int16_t *inter, uint32_t frames)
     for (uint32_t base = 0; base < frames; base += FLIP_BLOCK_SIZE) {
         uint32_t n = frames - base;
         if (n > FLIP_BLOCK_SIZE) n = FLIP_BLOCK_SIZE;
+        uint32_t block_peak_l = 0, block_peak_r = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t al = (uint32_t)abs((int)inter[(base + i) * 2]);
+            uint32_t ar = (uint32_t)abs((int)inter[(base + i) * 2 + 1]);
+            if (al > block_peak_l) block_peak_l = al;
+            if (ar > block_peak_r) block_peak_r = ar;
+        }
+        if (block_peak_l > emu_live_peak_l)
+            emu_live_peak_l = block_peak_l;
+        if (block_peak_r > emu_live_peak_r)
+            emu_live_peak_r = block_peak_r;
+        if (block_peak_l > emu_live_int_peak_l)
+            emu_live_int_peak_l = block_peak_l;
+        if (block_peak_r > emu_live_int_peak_r)
+            emu_live_int_peak_r = block_peak_r;
+        /* Auto: loudest channel wins, smoothed so a mono DI on
+         * either side sticks instead of chattering per block. */
+        emu_live_smooth_l = fmax((double)block_peak_l,
+                                 emu_live_smooth_l * 0.98);
+        emu_live_smooth_r = fmax((double)block_peak_r,
+                                 emu_live_smooth_r * 0.98);
+        if (emu_live_channel == 3 &&
+            fmax(emu_live_smooth_l, emu_live_smooth_r) > 64.0)
+            emu_live_auto_sel =
+                emu_live_smooth_r > emu_live_smooth_l ? 1 : 0;
         for (uint32_t i = 0; i < n; i++) {
             int16_t l = inter[(base + i) * 2];
             int16_t r = inter[(base + i) * 2 + 1];
-            if (emu_live_channel == 0) r = l;
-            else if (emu_live_channel == 1) l = r;
-            mapped[i * 2] = l;
-            mapped[i * 2 + 1] = r;
+            if (emu_live_channel == 0 ||
+                (emu_live_channel == 3 && emu_live_auto_sel == 0))
+                r = l;
+            else if (emu_live_channel == 1 ||
+                     (emu_live_channel == 3 && emu_live_auto_sel == 1))
+                l = r;
+            mapped[i * 2] = emu_live_apply_gain(l);
+            mapped[i * 2 + 1] = emu_live_apply_gain(r);
         }
         flip_live_ring_push(&emu_live_ring, mapped, n);
+        emu_live_frames_in += n;
+    }
+    uint64_t now = emu_clock_ns();
+    if (emu_live_meter_last_ns == 0) emu_live_meter_last_ns = now;
+    double elapsed = (double)(now - emu_live_meter_last_ns) / 1e9;
+    if (emu_live_meter_s > 0.0 && elapsed >= emu_live_meter_s) {
+        uint32_t peak = emu_live_int_peak_l > emu_live_int_peak_r
+                            ? emu_live_int_peak_l : emu_live_int_peak_r;
+        emu_live_meter_log(false);
+        emu_live_meter_last_ns = now;
+        if (peak < 32) { /* below about -60 dBFS for a whole period */
+            emu_live_silent_secs++;
+            if (!emu_live_silence_warned &&
+                emu_live_frames_in > FLIP_SAMPLE_RATE * 2u) {
+                emu_live_silence_warned = true;
+                flip_log("emu: WARNING live input is silent (peak "
+                         "%.1f dBFS). 'default' on PipeWire is often "
+                         "the wrong source (mic/muted), not your "
+                         "pedalboard. Check: arecord -l ; wpctl "
+                         "status ; pactl list short sources ; "
+                         "pw-record /tmp/di.wav && aplay /tmp/di.wav. "
+                         "Then pick the card explicitly, e.g. "
+                         "--input-device plughw:CARD,DEV "
+                         "--live-channel auto --live-gain 12\n",
+                         emu_dbfs(peak));
+            }
+        } else {
+            emu_live_silent_secs = 0;
+        }
+        if (peak > 30000)
+            flip_log("emu: WARNING live input near clipping "
+                     "(%.1f dBFS); lower interface gain or use "
+                     "--live-gain -6\n", emu_dbfs(peak));
     }
 }
 
@@ -371,8 +721,7 @@ static void *emu_live_capture_thread(void *arg)
             continue;
         }
         if (ready == 0) continue;
-        snd_pcm_sframes_t got = snd_pcm_readi(emu_pcm_cap, inter,
-                                              FLIP_BLOCK_SIZE);
+        snd_pcm_sframes_t got = emu_cap_read(inter, FLIP_BLOCK_SIZE);
         if (got > 0) emu_live_push_mapped(inter, (uint32_t)got);
         else if (got < 0 && got != -EAGAIN &&
                  snd_pcm_recover(emu_pcm_cap, (int)got, 1) < 0)
@@ -438,6 +787,17 @@ static void *emu_live_mock_thread(void *arg)
 static int emu_live_start(void)
 {
     flip_live_ring_init(&emu_live_ring);
+    emu_live_peak_l = emu_live_peak_r = 0;
+    emu_live_int_peak_l = emu_live_int_peak_r = 0;
+    emu_live_frames_in = 0;
+    emu_live_clipped = 0;
+    emu_live_silent_secs = 0;
+    emu_live_silence_warned = false;
+    emu_live_auto_sel = 0;
+    emu_live_smooth_l = emu_live_smooth_r = 0.0;
+    emu_live_meter_last_ns = 0;
+    emu_live_started_ns = emu_clock_ns();
+    emu_live_watchdog_ns = 0;
     atomic_store(&emu_live_thread_run, true);
     void *(*fn)(void *) = emu_live_mock ? emu_live_mock_thread : NULL;
 #ifdef FLIP_HAVE_ALSA
@@ -457,15 +817,28 @@ static void emu_live_stop(void)
     if (!emu_live_active) return;
     atomic_store(&emu_live_thread_run, false);
     pthread_join(emu_live_thread, NULL);
-    flip_log("emu: live stats pushed %llu popped %llu dropped %llu "
-             "underruns %llu ring %u frames (%.1f ms)\\n",
-             (unsigned long long)emu_live_ring.pushed,
-             (unsigned long long)emu_live_ring.popped,
-             (unsigned long long)emu_live_ring.dropped,
-             (unsigned long long)emu_live_ring.underruns,
-             flip_live_ring_count(&emu_live_ring),
-             (double)flip_live_ring_count(&emu_live_ring) * 1000.0 /
-                 FLIP_SAMPLE_RATE);
+    emu_live_meter_log(true);
+    {
+        flip_live_ring_stats_t st = flip_live_ring_stats(&emu_live_ring);
+        flip_log("emu: live stats pushed %llu popped %llu dropped %llu "
+                 "underruns %llu ring %u frames (%.1f ms)\n",
+                 (unsigned long long)st.pushed,
+                 (unsigned long long)st.popped,
+                 (unsigned long long)st.dropped,
+                 (unsigned long long)st.underruns, st.count,
+                 (double)st.count * 1000.0 / FLIP_SAMPLE_RATE);
+        if (st.pushed == 0)
+            flip_log("emu: WARNING live capture delivered ZERO frames: "
+                     "wrong/muted source or device busy. Check "
+                     "arecord -l, wpctl status, then "
+                     "--input-device plughw:CARD,DEV\n");
+        else if (emu_live_peak_l < 32 && emu_live_peak_r < 32)
+            flip_log("emu: WARNING live capture ran but stayed silent "
+                     "(both channels < -60 dBFS): wrong source, "
+                     "muted input, or guitar not reaching this "
+                     "device. Verify with pw-record /tmp/di.wav && "
+                     "aplay /tmp/di.wav\n");
+    }
     flip_live_ring_destroy(&emu_live_ring);
     emu_live_active = false;
 }
@@ -515,13 +888,23 @@ int flip_audio_start(void)
         emu_pcm_cap = NULL;
     }
     if (emu_live && (emu_live_mock || emu_pcm_cap)) {
-        if (emu_live_start() == 0)
+        if (emu_live_start() == 0) {
             flip_log("emu: LIVE pedalboard: %s -> ring %u frames -> "
-                     "DSP -> %s (%u Hz, %u-frame blocks)\n",
+                     "DSP -> %s (%u Hz, %u-frame blocks, channel %s, "
+                     "gain %+.1f dB, meter %.1f s)\n",
                      emu_live_mock ? emu_live_mock : emu_input_device,
                      FLIP_LIVE_RING_FRAMES, emu_output_device,
-                     FLIP_SAMPLE_RATE, FLIP_BLOCK_SIZE);
-        else {
+                     FLIP_SAMPLE_RATE, FLIP_BLOCK_SIZE,
+                     emu_live_channel_name(), emu_live_gain_db,
+                     emu_live_meter_s);
+            if (!emu_live_mock &&
+                strcmp(emu_input_device, "default") == 0)
+                flip_log("emu: NOTE input 'default' = PipeWire/ALSA "
+                         "default source, often the mic, NOT your "
+                         "pedalboard. Watch the live meter; if silent "
+                         "run arecord -l / wpctl status and use "
+                         "--input-device plughw:CARD,DEV\n");
+        } else {
             emu_tone = true;
             flip_log("emu: live thread failed, synthetic DI fallback\n");
         }
@@ -599,8 +982,8 @@ static void emu_audio_block(int16_t *inter)
                 avail = snd_pcm_avail_update(emu_pcm_cap);
         }
         if (avail >= (snd_pcm_sframes_t)FLIP_BLOCK_SIZE) {
-            snd_pcm_sframes_t got = snd_pcm_readi(
-                emu_pcm_cap, inter, FLIP_BLOCK_SIZE);
+            snd_pcm_sframes_t got = emu_cap_read(inter,
+                                                 FLIP_BLOCK_SIZE);
             if (got == (snd_pcm_sframes_t)FLIP_BLOCK_SIZE) {
                 for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
                     in_l[i] = inter[i * 2];
@@ -643,6 +1026,27 @@ static void emu_audio_block(int16_t *inter)
 static void emu_audio_pump(void)
 {
     if (!emu_audio_cb || !emu_audio_running) return;
+    if (emu_live_active && !emu_live_mock) {
+        uint64_t now = emu_clock_ns();
+        flip_live_ring_stats_t st = flip_live_ring_stats(&emu_live_ring);
+        if (st.pushed == 0 && emu_live_started_ns != 0 &&
+            now - emu_live_started_ns > 2000000000ULL &&
+            now - emu_live_watchdog_ns > 5000000000ULL) {
+            emu_live_watchdog_ns = now;
+            flip_log("emu: WARNING live capture '%s' delivered no "
+                     "frames yet. Wrong/muted PipeWire source? "
+                     "arecord -l ; wpctl status ; pw-record "
+                     "/tmp/di.wav && aplay /tmp/di.wav ; then "
+                     "--input-device plughw:CARD,DEV\n",
+                     emu_input_device);
+        } else if (st.pushed > 0 && st.underruns > st.popped / 4 + 100 &&
+                   now - emu_live_watchdog_ns > 5000000000ULL) {
+            emu_live_watchdog_ns = now;
+            flip_log("emu: WARNING live underruns %llu (capture slower "
+                     "than playback; rate mismatch or wrong device?)\n",
+                     (unsigned long long)st.underruns);
+        }
+    }
 #ifdef FLIP_HAVE_ALSA
     if (emu_pcm_play) {
         int16_t inter[FLIP_BLOCK_SIZE * 2];
@@ -689,7 +1093,9 @@ uint32_t flip_hal_read_volume_pct(void)
 
 uint32_t flip_hal_read_buttons(void)
 {
-    return emu_buttons;
+    uint32_t b = emu_buttons | emu_buttons_latched;
+    emu_buttons_latched = 0;
+    return b;
 }
 
 int32_t flip_hal_read_encoder_delta(void)
@@ -830,6 +1236,7 @@ void flip_log_hex(const uint8_t *data, uint32_t len)
 
 static void emu_handle_key(KeySym keysym, bool pressed)
 {
+    uint32_t before = emu_buttons;
     switch (keysym) {
         case XK_Escape:   emu_running = false; break;
         case XK_h:
@@ -862,6 +1269,7 @@ static void emu_handle_key(KeySym keysym, bool pressed)
         case XK_Down:     if (pressed) emu_encoder_add(-1); break;
         default: break;
     }
+    if (pressed) emu_buttons_latched |= emu_buttons & ~before;
 }
 
 /* Draw the labeled front panel below the LCD from the same pure
@@ -914,6 +1322,19 @@ static void emu_pump_events(void)
         switch (ev.type) {
             case KeyPress:
             case KeyRelease: {
+                /* X autorepeat sends Release+Press pairs while a
+                 * key is held; without filtering, long-press never
+                 * fires and short actions repeat. Drop the pair. */
+                if (ev.type == KeyRelease && XPending(emu_dpy)) {
+                    XEvent next;
+                    XPeekEvent(emu_dpy, &next);
+                    if (next.type == KeyPress &&
+                        next.xkey.keycode == ev.xkey.keycode &&
+                        next.xkey.time == ev.xkey.time) {
+                        XNextEvent(emu_dpy, &next);
+                        break;
+                    }
+                }
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
                 emu_handle_key(ks, ev.type == KeyPress);
             } break;
@@ -924,6 +1345,7 @@ static void emu_pump_events(void)
                 if (r && r->button != 0) {
                     emu_mouse_button = r->button;
                     emu_buttons |= r->button;
+                    emu_buttons_latched |= r->button;
                 } else if (r) {
                     emu_encoder_add(r->detents); /* click = 1 detent */
                 }
@@ -1004,8 +1426,10 @@ int flip_hal_run(void)
 
             /* Push framebuffer to screen */
             if (emu_dpy && emu_ximg && emu_win) {
+                emu_blit_scaled();
                 XPutImage(emu_dpy, emu_win, emu_gc, emu_ximg,
-                          0, 0, 0, 0, FLIP_LCD_WIDTH, FLIP_LCD_HEIGHT);
+                          0, 0, 0, 0, FLIP_LCD_WIDTH * emu_scale,
+                          FLIP_LCD_HEIGHT * emu_scale);
                 emu_draw_panel();
                 XFlush(emu_dpy);
             }
@@ -1522,14 +1946,24 @@ int main(int argc, char **argv)
     const char *di_path = NULL, *render_path = NULL;
     const char *dump_screens_dir = NULL;
     bool ble_check = false;
+    bool list_devices = false;
     int render_preset = -1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--di") == 0 && i + 1 < argc)
             di_path = argv[++i];
         else if (strcmp(argv[i], "--render") == 0 && i + 1 < argc)
             render_path = argv[++i];
-        else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc)
-            render_preset = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--preset") == 0 && i + 1 < argc) {
+            /* 1-based like the pedal: --preset 2 = P02 (slot 1). */
+            char *end = NULL;
+            long n = strtol(argv[++i], &end, 10);
+            if (!end || *end != '\0' || n < 1 || n > 80) {
+                fprintf(stderr, "emu: --preset N is 1..80 "
+                                "(2 = P02)\n");
+                return 2;
+            }
+            render_preset = (int)n - 1;
+        }
         else if (strcmp(argv[i], "--ble-check") == 0) ble_check = true;
         else if (strcmp(argv[i], "--headless") == 0) emu_headless = true;
         else if (strcmp(argv[i], "--no-audio") == 0) emu_no_audio = true;
@@ -1546,11 +1980,38 @@ int main(int argc, char **argv)
             emu_output_device = argv[++i];
         else if (strcmp(argv[i], "--live-channel") == 0 && i + 1 < argc) {
             const char *ch = argv[++i];
+            emu_live = true;
             if (strcmp(ch, "left") == 0) emu_live_channel = 0;
             else if (strcmp(ch, "right") == 0) emu_live_channel = 1;
             else if (strcmp(ch, "stereo") == 0) emu_live_channel = 2;
-            else { fprintf(stderr, "emu: --live-channel left|right|stereo\n"); return 2; }
+            else if (strcmp(ch, "auto") == 0) emu_live_channel = 3;
+            else { fprintf(stderr, "emu: --live-channel auto|left|right|stereo\n"); return 2; }
         }
+        else if (strcmp(argv[i], "--live-gain") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            emu_live = true;
+            emu_live_gain_db = strtod(argv[++i], &end);
+            if (!end || *end != '\0' || emu_live_gain_db < -24.0 ||
+                emu_live_gain_db > 36.0) {
+                fprintf(stderr, "emu: --live-gain DB (-24..+36, "
+                                "e.g. 12)\n");
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--live-meter") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            emu_live = true;
+            emu_live_meter_s = strtod(argv[++i], &end);
+            if (!end || *end != '\0' || emu_live_meter_s < 0.0 ||
+                emu_live_meter_s > 60.0) {
+                fprintf(stderr, "emu: --live-meter SECONDS "
+                                "(0..60, 0=off)\n");
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--list-audio-devices") == 0 ||
+                 strcmp(argv[i], "--list-devices") == 0)
+            list_devices = true;
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
             emu_max_frames = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc)
@@ -1560,10 +2021,20 @@ int main(int argc, char **argv)
         else {
             fprintf(stderr, "usage: %s [--headless] [--frames N] "
                     "[--dump-frame out.ppm] [--tone] [--no-audio] "
-                    "[--dump-screens dir] [--ble-check] [--live [--input-device NAME] [--output-device NAME] [--live-channel left|right|stereo] [--live-mock file.wav] [--preset N]] [--di in.wav --render out.wav [--preset N]]\n",
+                    "[--dump-screens dir] [--ble-check] [--list-audio-devices] [--live [--input-device NAME] [--output-device NAME] [--live-channel auto|left|right|stereo] [--live-gain DB] [--live-meter SECONDS] [--live-mock file.wav] [--preset N]] [--di in.wav --render out.wav [--preset N]]\n",
                     argv[0]);
             return 2;
         }
+    }
+
+    if (list_devices) {
+#ifdef FLIP_HAVE_ALSA
+        return emu_list_audio_devices();
+#else
+        fprintf(stderr, "emu: built without ALSA; use arecord -l / "
+                        "aplay -l / wpctl status\n");
+        return 1;
+#endif
     }
 
     if (di_path || render_path) {

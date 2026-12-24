@@ -244,7 +244,7 @@ test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN)
 	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render2.wav --preset 1 > $(BUILDDIR)/render2.log
 	cmp $(BUILDDIR)/render1.wav $(BUILDDIR)/render2.wav
 	grep -q "hash" $(BUILDDIR)/render1.log && echo "ok: DI render deterministic (byte-identical)"
-	./$(HOST_BIN) --headless --frames 90 --live-mock $(BUILDDIR)/di_test.wav --preset 1 > $(BUILDDIR)/live_mock.log 2>&1; grep -q "LIVE pedalboard\|LIVE mock" $(BUILDDIR)/live_mock.log && grep -q "live stats" $(BUILDDIR)/live_mock.log && echo "ok: live mock ring -> DSP"
+	./$(HOST_BIN) --headless --frames 90 --live-mock $(BUILDDIR)/di_test.wav --live-channel auto --live-gain 6 --live-meter 0.1 --preset 1 > $(BUILDDIR)/live_mock.log 2>&1; grep -q "LIVE pedalboard\|LIVE mock" $(BUILDDIR)/live_mock.log && grep -q "live meter" $(BUILDDIR)/live_mock.log && grep -q "live final" $(BUILDDIR)/live_mock.log && grep -q "live stats" $(BUILDDIR)/live_mock.log && echo "ok: live mock ring -> DSP + meter"
 
 # Sanitizers: ASan+UBSan host test (memory safety / UB gate).
 SAN_BIN := $(BUILDDIR)/flip_test_san

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400">
+<rect width="1280" height="400" fill="#0F172A"/>
+<defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#22D3EE"/><stop offset="1" stop-color="#2DD4BF"/></linearGradient></defs>
+<path d="M60 290 Q 200 190 340 290 T 620 290 T 900 290 T 1220 290" fill="none" stroke="url(#g)" stroke-width="6"/>
+<text x="60" y="140" font-family="Archivo,Arial,sans-serif" font-size="92" font-weight="700" fill="#F1F5F9">FLIPSIDE</text>
+<text x="64" y="200" font-family="Archivo,Arial,sans-serif" font-size="40" fill="#22D3EE">Flip your tone.</text>
+<text x="64" y="245" font-family="Archivo,Arial,sans-serif" font-size="26" fill="#94A3B8">Open-source firmware for the M-VAVE / Donner Pocket AMP</text>
+</svg>
