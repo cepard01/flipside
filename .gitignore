@@ -1,5 +1,7 @@
 # Build outputs
 firmware/build/
+emulator/target/
+emulator/out/
 *.o
 *.elf
 *.bin
@@ -8,22 +10,35 @@ firmware/build/
 *.img
 *.wav
 *.png
+*.log
 
-# IDE
+# Secrets — never commit credentials or local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# IDE / editors
 .vscode/
 .idea/
 *.swp
 *~
+*.orig
 
 # Python
 __pycache__/
 *.pyc
 
+# Node (editor tests run dependency-free; keep it that way)
+node_modules/
+
 # OS
 .DS_Store
+Thumbs.db
 
 # Operational tooling
 .numasec/
 
-# Branding assets are tracked
+# Branding assets are tracked (new screenshots belong in assets/)
 !assets/*.png

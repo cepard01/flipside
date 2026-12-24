@@ -43,6 +43,9 @@ void flip_app_midi_note(bool on, uint8_t note, uint8_t velocity)
     (void)on; (void)note; (void)velocity;
     stub_note_count++;
 }
+void flip_app_midi_note_from(uint8_t source, bool on,
+                             uint8_t note, uint8_t velocity)
+{ (void)source; flip_app_midi_note(on, note, velocity); }
 void flip_app_midi_pitch_bend(int16_t bend) { (void)bend; }
 void flip_app_midi_realtime(uint8_t b, uint32_t ms)
 { (void)b; (void)ms; }

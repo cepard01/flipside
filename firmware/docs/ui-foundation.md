@@ -4,7 +4,9 @@ Pedro approved the HTML mockup (`flipside-ui-mockup`, 16 screens) and,
 after rejecting the first L1 interpretation (2026-12-23), approved the
 faithful plan: reproduce the mockup at 240×240 with its own measures
 (1cqw = 2.4px), stage by stage, each with side-by-side frames and his
-visual OK before the next stage pushes.
+visual OK before the next stage pushes. (A 17th screen, NAM
+dedicated mode, was appended after SYSTEM on 2026-12-24,
+beyond the approved mockup; docs/nam-a2lite.md.)
 
 ## Stage 0 — foundation (this block)
 
@@ -62,7 +64,7 @@ Known, deliberate divergences until their stage/decision lands:
   push opens PARAM (hint says so). Mockup semantics (enc = block,
   push = model list, hold = move/EXP) land with the MODEL screen and
   long-press stage.
-- Info-strip shows SCENE A (morph parked, not faked as A→B %) and
+- Info-strip shows SCENE A (at that stage morph was parked) and
   EXP — (no expression pedal yet).
 - Presets were 40 slots at this stage (chip `P01`); later expanded
   to 80 (P01-P80) in the same bank geometry.
@@ -117,8 +119,8 @@ with needle, IN TUNE/FLAT/SHARP + MUTE + A440 chips (NO SIGNAL
 honest). METRO: 56px BPM, tempo name, beat dots, TAP/4/4/CLICK
 chips. LOOPER: integer-trig progress ring (amber REC, teal
 play), state/time/speed center, chips. SCENE: 2x2 cards, ACTIVE
-tag, morph labeled PARKED with its stub percent bar (interpolates
-nothing). STAGE: P## 28px cyan, name 20px, NEXT preset, block
+tag, morph bar (then labeled PARKED; live A/B bar with heard
+% + mode since 2026-12-24, docs/morph.md). STAGE: P## 28px cyan, name 20px, NEXT preset, block
 dots, VOL/BPM/SCENE/EXP meta-strip, meters. VOL overlay restyled
 to the mockup panel. The legacy 5x7 font is gone: every screen
 now renders in the foundation system. Dialogs/rename/long-press
@@ -126,7 +128,7 @@ now renders in the foundation system. Dialogs/rename/long-press
 
 ## Next stages (each gated by Pedro's visual OK)
 4. TUNER/METRO/LOOPER/SCENE/STAGE (56px note/BPM, looper ring,
-   scene cards; morph labeled parked).
+   scene cards; morph bar live since 2026-12-24).
 5. Dialogs: rename, save/unsaved/overwrite, overlay, toast;
    long-press wired in the app.
 

@@ -53,7 +53,7 @@ static void tap(uint32_t button)
 }
 static void go_home(void)
 {
-    for (int i = 0; i < 16 && flip_app_ui_mode() != UI_HOME; i++)
+    for (int i = 0; i < 20 && flip_app_ui_mode() != UI_HOME; i++)
         tap(FLIP_BTN_HOME);
 }
 

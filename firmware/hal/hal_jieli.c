@@ -107,6 +107,16 @@
 #define FM1_ICFG(n)     REG32(0x1EEF100u + 4u * ((n) >> 3))
 #define FM1_ILAT_CLR    REG32(0x1EEF1A4u)
 #define FM1_IRQ_ALNK0   11u
+#define FM1_IRQ_TIMER1  5u   /* TIMER1: IRQ 4 + 1 (stock usr_timer) */
+/* TIMER1 (stock key/ADC scan timer): CON 0x10500 (low nibble 9 =
+ * 24 MHz crystal source, bits 4-7 prescaler, bit 15 pending,
+ * write bit 14 to clear), CNT 0x10504, PRD 0x10508. Register
+ * facts from the chip emulator's timer model, itself derived
+ * from the stock firmware's 2 ms usr_timer tick; UNVERIFIED on
+ * FLIPSIDE hardware like the rest of this HAL. */
+#define FM1_T1_CON      REG32(0x10500u)
+#define FM1_T1_CNT      REG32(0x10504u)
+#define FM1_T1_PRD      REG32(0x10508u)
 
 #define FM1_IRQ_OFF()   __asm__ volatile("cli" ::: "memory")
 #define FM1_IRQ_ON()    __asm__ volatile("csync\n\tsti" ::: "memory")
@@ -629,7 +639,6 @@ static int fl_read(uint32_t off, uint8_t *dst_ram, uint32_t n)
  * ======================================================================== */
 
 static bool hal_initialized = false;
-static uint32_t button_state = 0;
 /* TIMER4 epoch extension: the raw 24 MHz counter wraps every
  * ~179 s (2^32 ticks). t4_ticks accumulates unsigned raw deltas,
  * sampled every flip_hal_run iteration and on every ms/us read,
@@ -649,7 +658,85 @@ static uint64_t t4_now_ticks(void)
     t4_last = now;
     return t4_ticks;
 }
-static int32_t encoder_delta = 0;
+/* Panel scan: encoder PC0/PC1 quadrature + the six buttons,
+ * sampled every 1 ms by the TIMER1 interrupt (flip_scan_isr_c,
+ * priority above the audio ISR so a long DSP half cannot starve
+ * it), with flip_hal_run as a fallback sampler under irq_save
+ * before the timer starts. Sampling only between main-loop
+ * renders lost whole detents and short taps: a render blocks
+ * the loop ~100-300 ms (LCD DMA + drawing, audio ISR
+ * preempting), far longer than a quadrature state, so the
+ * contacts were back at rest by the next poll and the SCENE
+ * encoder never moved morph in the chip emulator
+ * (emulator/tools/morph-check.py). Sampling in the audio ISR
+ * was not enough either: measured ISR entry gaps of 5-9 ms
+ * while the DSP half overran its 1.45 ms budget in the
+ * emulator. The stock firmware scans its panel from this same
+ * timer (2 ms usr_timer); 1 ms here keeps a 2 ms quadrature
+ * state from aliasing.
+ *
+ * Encoder transitions accumulate in encoder_quad and emit one
+ * step per full detent (4 states), matching the stock decoder
+ * (scripted enc0:+3 moved the stock selection 3 rows) and the
+ * host emulator's one-detent-one-step contract; a reversal
+ * cancels the partial detent instead of emitting a spurious
+ * step. Buttons debounce over 3 stable samples (~3 ms, past a
+ * contact-bounce train) and press edges latch in button_edges
+ * until the main loop reads them, so a tap that starts and
+ * ends between renders still registers exactly once.
+ * encoder_delta/button_edges are written by the scan ISR and
+ * read-and-cleared by the main loop under irq_save. */
+static volatile int32_t encoder_delta = 0;
+static int32_t encoder_quad = 0;
+static uint32_t encoder_last_pc = 3u; /* contacts open, pulled up */
+static volatile uint32_t button_state = 0;
+static volatile uint32_t button_edges = 0;
+static uint32_t button_candidate = 0;
+static uint32_t button_stable = 0;
+static void panel_sample(void)
+{
+    static const int8_t lut[16] = {0, -1, 1, 0, 1, 0, 0, -1,
+                                   -1, 0, 0, 1, 0, 1, -1, 0};
+    uint32_t pc = FM1_PR(FM1_PC, FM1_IN) & 3u;
+    if (pc != encoder_last_pc) {
+        encoder_quad += lut[(encoder_last_pc << 2) | pc];
+        encoder_last_pc = pc;
+        while (encoder_quad >= 4) {
+            encoder_quad -= 4;
+            encoder_delta++;
+        }
+        while (encoder_quad <= -4) {
+            encoder_quad += 4;
+            encoder_delta--;
+        }
+    }
+    /* Stock pin map (active-low, inverted here): PH6=PUSH,
+     * PH8=HOME, PH9=MINUS, PA0=PLUS, PA1=LEFT, PA3=RIGHT.
+     * FLIP_BTN_PARA has no chip pin and is never reported. */
+    uint32_t a = ~FM1_PR(FM1_PA, FM1_IN);
+    uint32_t h = ~FM1_PR(FM1_PH, FM1_IN);
+    uint32_t raw = 0;
+    if (h & (1u << 6)) raw |= FLIP_BTN_PUSH;
+    if (h & (1u << 8)) raw |= FLIP_BTN_HOME;
+    if (h & (1u << 9)) raw |= FLIP_BTN_MINUS;
+    if (a & (1u << 0)) raw |= FLIP_BTN_PLUS;
+    if (a & (1u << 1)) raw |= FLIP_BTN_LEFT;
+    if (a & (1u << 3)) raw |= FLIP_BTN_RIGHT;
+    if (raw != button_candidate) {
+        button_candidate = raw;
+        button_stable = 0;
+    } else if (button_stable < 3u && ++button_stable == 3u) {
+        button_edges |= raw & ~button_state;
+        button_state = raw;
+    }
+}
+void flip_scan_isr_c(void);
+void flip_scan_isr_entry(void); /* hal/crt0.S: save/restore + rti */
+void flip_scan_isr_c(void)
+{
+    FM1_T1_CON |= 1u << 14; /* clear TIMER1 pending */
+    panel_sample();
+}
 static uint32_t adc_values[4] = {2048, 2048, 2048, 2048};
 
 /* ---- Audio ISR ---- */
@@ -752,6 +839,8 @@ int flip_hal_init(void)
     FM1_PR(FM1_PC, FM1_DIR) |= (1u << 0) | (1u << 1);
     FM1_PR(FM1_PC, FM1_DIE) |= (1u << 0) | (1u << 1);
     FM1_PR(FM1_PC, FM1_PU)  |= (1u << 0) | (1u << 1);
+    encoder_last_pc = FM1_PR(FM1_PC, FM1_IN) & 3u;
+    encoder_quad = 0;
 
     /* ADC pins: analog inputs, digital input and pulls OFF */
     FM1_PR(FM1_PA, FM1_DIR) |= (1u << 10);
@@ -847,6 +936,22 @@ int flip_hal_init(void)
     for (volatile uint32_t d = 0; d < 5 * 24000; d++);
     FM1_PR(FM1_PA, FM1_OUT) |= (1u << 2);
 
+    /* Panel scan on TIMER1, 1 ms (PRD 24000 at the 24 MHz
+     * crystal, prescaler 1), priority 6: above the audio ISR
+     * (3) so a DSP half that overruns cannot starve the scan,
+     * below the fault level. Interrupts go live in
+     * flip_audio_start (icfg master/global enables); until then
+     * flip_hal_run's fallback sampler covers the panel. */
+    FM1_VEC[FM1_IRQ_TIMER1] = (uint32_t)(uintptr_t)flip_scan_isr_entry;
+    FM1_ICFG(FM1_IRQ_TIMER1) =
+        (FM1_ICFG(FM1_IRQ_TIMER1) &
+         ~(0xFu << ((FM1_IRQ_TIMER1 & 7u) * 4u))) |
+        ((((6u & 7u) << 1) | 1u) << ((FM1_IRQ_TIMER1 & 7u) * 4u));
+    FM1_T1_CON = 0;
+    FM1_T1_PRD = 24000u;
+    FM1_T1_CNT = 0;
+    FM1_T1_CON = 9u; /* crystal source + on, prescaler 1 */
+
     /* Watchdog */
     fm1_wdt_arm(0xAu);
 
@@ -865,6 +970,7 @@ void flip_usb_jieli_stop(void); /* hal/flip_usb_jieli.c */
 void flip_hal_deinit(void)
 {
     if (!hal_initialized) return;
+    FM1_T1_CON = 0; /* panel scan off */
     flip_usb_jieli_stop();
     flip_audio_stop();
     fm1_wdt_stop();
@@ -879,25 +985,13 @@ int flip_hal_run(void)
         (void)t4_now_ticks(); /* keep the TIMER4 epoch current */
         if ((iter++ & 0x3FFu) == 0) saradc_poll();
 
-        /* Stock pin map (active-low, inverted here): PH6=PUSH,
-         * PH8=HOME, PH9=MINUS, PA0=PLUS, PA1=LEFT, PA3=RIGHT.
-         * FLIP_BTN_PARA has no chip pin and is never reported. */
-        uint32_t a = ~FM1_PR(FM1_PA, FM1_IN);
-        uint32_t h = ~FM1_PR(FM1_PH, FM1_IN);
-        button_state = 0;
-        if (h & (1u << 6)) button_state |= FLIP_BTN_PUSH;
-        if (h & (1u << 8)) button_state |= FLIP_BTN_HOME;
-        if (h & (1u << 9)) button_state |= FLIP_BTN_MINUS;
-        if (a & (1u << 0)) button_state |= FLIP_BTN_PLUS;
-        if (a & (1u << 1)) button_state |= FLIP_BTN_LEFT;
-        if (a & (1u << 3)) button_state |= FLIP_BTN_RIGHT;
-
-        static uint32_t last_pc = 0;
-        uint32_t pc = FM1_PR(FM1_PC, FM1_IN) & 3u;
-        if (pc != last_pc) {
-            static const int8_t lut[16] = {0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0};
-            encoder_delta += lut[(last_pc << 2) | pc];
-            last_pc = pc;
+        /* Fallback panel sampler (the TIMER1 scan ISR is the
+         * real 1 ms cadence): irq_save keeps it atomic against
+         * the scan ISR's panel_sample. */
+        {
+            uint32_t f = irq_save();
+            panel_sample();
+            irq_restore(f);
         }
 
         /* USB device service (poll-driven, main-loop context):
@@ -978,13 +1072,22 @@ uint32_t flip_hal_read_volume_pct(void)
 
 uint32_t flip_hal_read_buttons(void)
 {
-    return button_state;
+    /* Held state plus any press edges latched since the last
+     * read (a tap between renders registers once, then the
+     * next read shows the release). */
+    uint32_t f = irq_save();
+    uint32_t v = button_state | button_edges;
+    button_edges = 0;
+    irq_restore(f);
+    return v;
 }
 
 int32_t flip_hal_read_encoder_delta(void)
 {
+    uint32_t f = irq_save();
     int32_t d = encoder_delta;
     encoder_delta = 0;
+    irq_restore(f);
     return d;
 }
 

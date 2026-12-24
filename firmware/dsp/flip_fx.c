@@ -23,8 +23,9 @@
  * ripple drops 0.28 -> 0.04 dB and the transition sharpens;
  * 96 taps gains <0.1 dB more for double the MACs of 48, so 64
  * (32 symmetric MAC/ch, +0.18 ms latency) is the sweet spot.
- * User IR stays <=128 taps: 256 would double the worst-case
- * 128 MAC/ch and add ~1.3 KiB BSS for 2.9 ms more window. */
+ * User IR is <=256 taps direct (512 MAC/frame stereo worst
+ * case, history int16 Q14 in the same POOL bytes the old
+ * int32[128] used); 85 ms needs partitioned FFT (gap map). */
 #define CAB_TAPS 64
 
 /* ------------------------------------------------------------------ */
@@ -281,6 +282,26 @@ static void design_filters(flip_fx_chain_t *fx)
 
         for (int i = 0; i < 9; i++) { all[i]->s1 = st[i][0]; all[i]->s2 = st[i][1]; }
     }
+    /* Parallel split path B filters (mono lite): bass/treble
+     * shelves from the split amp voicing (shared bass/treble
+     * knobs), cab HP + presence from the split cab voicing.
+     * State preserved across redesigns like the main path. */
+    {
+        const amp_voicing_t *av = &amp_voicing[p->split.amp_model];
+        const cab_voicing_t *cv = &cab_voicing[p->split.cab_model];
+        flip_biquad_t *all[4] = { &fx->split_tone[0], &fx->split_tone[1],
+                                  &fx->split_cab_hp, &fx->split_cab_pres };
+        int32_t st[4][2];
+        for (int i = 0; i < 4; i++) { st[i][0] = all[i]->s1; st[i][1] = all[i]->s2; }
+        biquad_design(&fx->split_tone[0], BQ_LOWSHELF, av->bass_hz, 0.7,
+                      knob_db(p->bass, 12.0) + av->bass_db);
+        biquad_design(&fx->split_tone[1], BQ_HIGHSHELF, av->treb_hz, 0.7,
+                      knob_db(p->treble, 12.0) + av->treb_db);
+        biquad_design(&fx->split_cab_hp, BQ_HIGHPASS, cv->hp_hz, 0.707, 0.0);
+        biquad_design(&fx->split_cab_pres, BQ_PEAKING, cv->pres_hz, 1.1,
+                      cv->pres_db);
+        for (int i = 0; i < 4; i++) { all[i]->s1 = st[i][0]; all[i]->s2 = st[i][1]; }
+    }
 }
 
 /* Cab FIR: Hamming-windowed sinc low-pass — the classic guitar
@@ -364,7 +385,7 @@ static void precompute_coefs(flip_fx_chain_t *fx)
     fx->coef_comp_thr = q21_of(pow(10.0, (-30.0 + 24.0 * amt) / 20.0));
     fx->coef_comp_makeup = q21_of(1.0 + amt * 0.5);
     double t = p->drive / 100.0;
-    double gain, bias, post_lp, level;
+    double gain, bias, post_lp, level, hp = 0.0;
     /* DRIVE pedal into AMP: one shared saturation stage whose
      * gain/bias/fizz follow both models (realtime budget: a
      * second soft_shape per sample is not free on chip). */
@@ -377,6 +398,22 @@ static void precompute_coefs(flip_fx_chain_t *fx)
         break;
     case FLIP_DRIVE_FUZZ:
         gain = 8.0 * pow(12.0, t); bias = 0.22; post_lp = 0.28; level = 0.48;
+        break;
+    case FLIP_DRIVE_TAPE_BOOST: /* warm saturated push: tape-like
+                                   soft compression, dark top */
+        gain = 1.1 * pow(4.5, t); bias = 0.14; post_lp = 0.42;
+        level = 0.92; hp = 0.25;
+        break;
+    case FLIP_DRIVE_TREBLE_BOOST: /* bass-cut bright push: the amp
+                                     does the clipping, lows stay
+                                     tight (original voicing) */
+        gain = 1.4 * pow(5.0, t); bias = 0.02; post_lp = 0.92;
+        level = 0.95; hp = 0.85;
+        break;
+    case FLIP_DRIVE_PREAMP: /* preamp-style drive: more gain and
+                               presence than OD, less fizz than DIST */
+        gain = 2.6 * pow(8.0, t); bias = 0.08; post_lp = 0.58;
+        level = 0.68; hp = 0.45;
         break;
     default: /* BOOST */
         gain = 0.8 * pow(3.75, t); bias = 0.0; post_lp = 0.8; level = 1.0;
@@ -392,6 +429,34 @@ static void precompute_coefs(flip_fx_chain_t *fx)
     fx->coef_drive_bias = q21_of(bias);
     fx->coef_drive_lp = q21_of(post_lp);
     fx->coef_drive_level = q21_of(level);
+    fx->coef_drive_hp = q21_of(hp);
+    /* Parallel split path B coefficients: same drive-model
+     * recipes as the main stage (1x saturation at runtime,
+     * no oversampling state), split amp voicing multipliers,
+     * one-pole cab rolloff at the split cab FIR cutoff. */
+    {
+        double st_ = p->split.drive / 100.0;
+        double sg, sb, slp, slev;
+        switch (p->split.drive_model) {
+        case FLIP_DRIVE_OD:    sg = 1.6 * pow(7.0, st_);  sb = 0.06; slp = 0.5;  slev = 0.62; break;
+        case FLIP_DRIVE_DIST:  sg = 4.0 * pow(10.0, st_); sb = 0.10; slp = 0.36; slev = 0.55; break;
+        case FLIP_DRIVE_FUZZ:  sg = 8.0 * pow(12.0, st_); sb = 0.22; slp = 0.28; slev = 0.48; break;
+        case FLIP_DRIVE_TAPE_BOOST:   sg = 1.1 * pow(4.5, st_); sb = 0.14; slp = 0.42; slev = 0.92; break;
+        case FLIP_DRIVE_TREBLE_BOOST: sg = 1.4 * pow(5.0, st_); sb = 0.02; slp = 0.92; slev = 0.95; break;
+        case FLIP_DRIVE_PREAMP:       sg = 2.6 * pow(8.0, st_); sb = 0.08; slp = 0.58; slev = 0.68; break;
+        default: /* BOOST */   sg = 0.8 * pow(3.75, st_); sb = 0.0;  slp = 0.8;  slev = 1.0;  break;
+        }
+        const amp_voicing_t *av = &amp_voicing[p->split.amp_model];
+        sg *= av->gain; sb += av->bias; slp *= av->post_lp; slev *= av->level;
+        if (slp > 0.9) slp = 0.9;
+        fx->coef_split_gain = q21_of(sg);
+        fx->coef_split_bias = q21_of(sb);
+        fx->coef_split_post_lp = q21_of(slp);
+        fx->coef_split_level = q21_of(slev);
+        fx->coef_split_mix = q21_of(p->split.mix / 100.0);
+        double fc = cab_voicing[p->split.cab_model].fir_hz;
+        fx->coef_split_cab_lp = q21_of(1.0 - pow(0.5, (2.0 * 3.141592653589793 * fc / FS) / 0.6931471805599453)); /* exp via pow: exp() alone pulls ~5 KiB of libm into the cross image */
+    }
     {
         double fb = 0.70 + 0.22 * (p->reverb_decay / 100.0);
         double damp = 0.35;
@@ -401,6 +466,7 @@ static void precompute_coefs(flip_fx_chain_t *fx)
         case FLIP_REVERB_SPRING: fb *= 0.88; damp = 0.55; break;
         case FLIP_REVERB_SWELL:  fb *= 1.02; damp = 0.30; break;
         case FLIP_REVERB_SHIMMER: fb *= 0.96; damp = 0.22; break;
+        case FLIP_REVERB_DRIP_SPRING: fb *= 0.90; damp = 0.48; break;
         case FLIP_REVERB_CLOUD:
             /* Longest tail: feedback above HALL but capped so
              * the loop stays stable at decay=100 (0.92*1.04). */
@@ -456,6 +522,14 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     p->mod_depth = clamp_u8(p->mod_depth, 0, 100);
     p->mod_mix = clamp_u8(p->mod_mix, 0, 100);
     p->cab_model = clamp_u8(p->cab_model, 0, FLIP_CAB_MODEL_COUNT - 1);
+    p->split.mode = clamp_u8(p->split.mode, 0, 3);
+    p->split.mix = clamp_u8(p->split.mix, 0, 100);
+    p->split.drive_model = clamp_u8(p->split.drive_model, 0, FLIP_DRIVE_MODEL_COUNT - 1);
+    p->split.drive = clamp_u8(p->split.drive, 0, 100);
+    p->split.amp_model = clamp_u8(p->split.amp_model, 0, FLIP_AMP_MODEL_COUNT - 1);
+    /* Split cab is voicing-only (no user IR on path B): the
+     * IR row index maps to the neutral guard voicing. */
+    p->split.cab_model = clamp_u8(p->split.cab_model, 0, FLIP_CAB_MODEL_COUNT - 1);
     {   /* Validate slot order is a permutation of 0..7, else default. */
         uint8_t seen = 0;
         bool ok = true;
@@ -478,12 +552,16 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     design_filters(fx);
     precompute_coefs(fx);
     design_cab(fx); /* cutoff follows cab_model */
+    /* Harmonizer: clamps its own config; mirror the clamped
+     * values back so params never claim an out-of-range mode. */
+    flip_pitch_set_params(&fx->pitch, &p->pitch);
+    p->pitch = fx->pitch.cfg;
 }
 
 int flip_fx_load_ir(flip_fx_chain_t *fx, const int16_t *taps, uint32_t len)
 {
     if (!fx || !taps || len == 0 || len > FLIP_IR_MAX_TAPS) return -1;
-    int32_t sum_abs = 0;   /* <= 128*32768, fits int32 */
+    int32_t sum_abs = 0;   /* <= 256*32768, fits int32 */
     for (uint32_t i = 0; i < len; i++)
         sum_abs += taps[i] < 0 ? -(int32_t)taps[i] : taps[i];
     if (sum_abs == 0) return -1; /* silent IR rejected, old kept */
@@ -525,15 +603,20 @@ void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params)
         static const flip_fx_params_t safe_default = {
             .enabled = FLIP_FX_ALL, .input_gain = 50, .bass = 50, .mid = 50,
             .treble = 50, .eq_low = 50, .eq_mid = 50, .eq_high = 50,
-            .delay_ms = 380, .master = 80
+            .delay_ms = 380, .master = 80,
+            .pitch = { 0, FLIP_PITCH_OCT_UP, 50, 0,
+                       FLIP_PITCH_SCALE_MAJOR, 0, -2 }
         };
         params = &safe_default;
     }
     fx->rng = 0x12345678u;
+    fx->obi_rng = 0x2A6F3659u;
+    fx->obi_f = fx->obi_f_target = 200000;
     for (int c = 0; c < 2; c++) {
         fx->ch[c].gate_gain = FLIP_Q21_ONE;
         fx->ch[c].comp_gain = FLIP_Q21_ONE;
     }
+    flip_pitch_init(&fx->pitch, &params->pitch);
     fx->geq.enabled = true; /* flat until app loads stored EQ */
     design_geq(fx);
     design_cab(fx);
@@ -602,23 +685,51 @@ void flip_fx_reset_tails(flip_fx_chain_t *fx)
     fx->rev_swell_gain = 0;
     fx->rev_shimmer_lp = 0;
     fx->rev_shimmer_dc = 0;
+    fx->drip_env = fx->drip_lp = fx->drip_bp = fx->drip_slow = 0;
+    fx->obi_f = fx->obi_f_target = 200000;
+    fx->obi_last_phase = 0;
     for (int c = 0; c < 2; c++) {
         fx->ch[c].drive_os_x1 = fx->ch[c].drive_os_x2 = 0;
         fx->ch[c].drive_os_sm = fx->ch[c].drive_os_sx = 0;
         fx->ch[c].drive_lp = 0;
+        fx->ch[c].drive_hp_lp = 0;
         memset(fx->ch[c].cab_hist, 0, sizeof(fx->ch[c].cab_hist));
         fx->ch[c].cab_pos = 0;
     }
     for (int c = 0; c < 2; c++)
         for (int b = 0; b < FLIP_GEQ_BANDS; b++)
             fx->geq_biquad[c][b].s1 = fx->geq_biquad[c][b].s2 = 0;
+    flip_pitch_reset(&fx->pitch);
     fx->spill_dly_left = 0;
     fx->spill_rev_left = 0;
+    fx->freeze_held = false;
+    fx->freeze_captured = false;
+    fx->freeze_gain = 0;
+    fx->freeze_pos = 0;
+    fx->freeze_lp[0] = fx->freeze_lp[1] = 0;
     fx->fade_pos = FLIP_FX_FADE_SAMPLES;
     fx->last_out[0] = fx->last_out[1] = 0;
     fx->smooth_master = fx->coef_master;
     fx->smooth_dly_mix = fx->coef_dly_mix;
     fx->smooth_rev_mix = fx->coef_rev_mix;
+}
+
+void flip_fx_set_pitch_note(flip_fx_chain_t *fx, uint8_t midi,
+                            bool valid)
+{
+    if (fx) flip_pitch_set_note(&fx->pitch, midi, valid);
+}
+int flip_fx_pitch_semitones(const flip_fx_chain_t *fx)
+{
+    return fx ? fx->pitch.semitones : 0;
+}
+int flip_fx_pitch_note(const flip_fx_chain_t *fx)
+{
+    return fx ? fx->pitch.note_midi : -1;
+}
+bool flip_fx_pitch_note_valid(const flip_fx_chain_t *fx)
+{
+    return fx && fx->pitch.note_valid;
 }
 
 uint16_t flip_fx_tap_tempo(flip_fx_chain_t *fx, uint32_t now_ms)
@@ -737,8 +848,34 @@ static inline int32_t soft_shape(int32_t x)
  * soft_shape above (no more __divdi3 in the audio path). */
 static inline int32_t drive_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
+    /* Pre-drive bass trim (tape/treble/preamp voicings): blend
+     * toward the one-pole high-passed signal. coef 0 for the
+     * legacy models = bit-identical legacy path. */
+    if (fx->coef_drive_hp) {
+        fx->ch[c].drive_hp_lp = add_wide(fx->ch[c].drive_hp_lp,
+            mul_wide(add_wide(x, -fx->ch[c].drive_hp_lp), 41943));
+        int32_t hp_sig = add_wide(x, -fx->ch[c].drive_hp_lp);
+        x = add_wide(x, mul_wide(add_wide(hp_sig, -x),
+                                 fx->coef_drive_hp));
+    }
     int32_t u = add_wide(mul_wide(x, fx->coef_drive_gain),
                          fx->coef_drive_bias);
+    if (fx->relieve) {
+        /* Relieve: 1x saturation, one soft_shape instead of
+         * two + interpolation/decimation. Same gain/bias/
+         * level voicing; aliasing returns (the documented
+         * trade), no effect is disabled. Keep the oversample
+         * state tracking so un-relieving does not click. */
+        fx->ch[c].drive_os_x2 = fx->ch[c].drive_os_x1;
+        fx->ch[c].drive_os_x1 = u;
+        int32_t y1 = soft_shape(u);
+        fx->ch[c].drive_os_sm = fx->ch[c].drive_os_sx = y1;
+        y1 = add_wide(y1, -mul_wide(fx->coef_drive_bias, Q21_0_6));
+        fx->ch[c].drive_lp = add_wide(fx->ch[c].drive_lp,
+            mul_wide(add_wide(y1, -fx->ch[c].drive_lp),
+                     fx->coef_drive_lp));
+        return mul_wide(fx->ch[c].drive_lp, fx->coef_drive_level);
+    }
     int32_t mid = add_wide(
         add_wide(-(fx->ch[c].drive_os_x2 >> 3),
                  fx->ch[c].drive_os_x1 -
@@ -815,6 +952,48 @@ static inline int32_t mod_process(flip_fx_chain_t *fx, int c,
         return add_wide(mul_nc(x, FLIP_Q21_ONE - mul_nc(mix, Q21_0_5)),
                         mul_nc(wet, mul_nc(mix, Q21_0_5)));
     }
+    if (p->mod_model == FLIP_MOD_OBI_WAH) {
+        /* Sample-and-hold wah: on each LFO phase wrap (RATE =
+         * jumps/second; ~2 Hz tracks 120 BPM quarter notes) the
+         * band-pass centre jumps to a random step from a fixed
+         * musical ladder, gliding fast enough to chirp. Both
+         * channels share the step (mono jump, stereo signal);
+         * channel 0 advances the state. DEPTH = resonance/
+         * sweep width, MIX = wet blend. Deterministic LCG:
+         * same seed at init, renders are reproducible. */
+        if (c == 0) {
+            uint32_t ph = fx->mod_phase + i * fx->coef_mod_inc;
+            if (ph < fx->obi_last_phase) {
+                static const int32_t ladder[8] = {
+                    90000, 140000, 200000, 280000,
+                    380000, 500000, 640000, 800000
+                }; /* f = 2*pi*fc/fs, fc ~300 Hz..2.7 kHz */
+                fx->obi_rng = fx->obi_rng * 1664525u + 1013904223u;
+                fx->obi_f_target =
+                    ladder[(fx->obi_rng >> 24) & 7u];
+            }
+            fx->obi_last_phase = ph;
+            fx->obi_f += (fx->obi_f_target - fx->obi_f) >> 6;
+            if (fx->obi_f == 0) fx->obi_f = fx->obi_f_target;
+        }
+        int32_t f = fx->obi_f ? fx->obi_f : 200000;
+        /* Depth scales how far the step travels from centre. */
+        f = 200000 + mul_wide(add_wide(f, -200000),
+                              Q21_0_25 + mul_wide(depth, 1572864));
+        int32_t damp = FLIP_Q21_ONE -
+            mul_wide(depth, 1782579); /* 1.0..0.15: depth=resonance */
+        int32_t lp = fx->mod_ap_x[c][0];
+        int32_t bp = fx->mod_ap_x[c][1];
+        int32_t hpv = add_wide(add_wide(x, -lp),
+                               -mul_wide(bp, damp));
+        bp = add_wide(bp, mul_wide(f, hpv));
+        lp = add_wide(lp, mul_wide(f, bp));
+        fx->mod_ap_x[c][0] = lp;
+        fx->mod_ap_x[c][1] = bp;
+        wet = mul_wide(bp, Q21_0_85);
+        return add_wide(mul_wide(x, FLIP_Q21_ONE - mix),
+                        mul_wide(wet, mix));
+    }
     if (p->mod_model == FLIP_MOD_AUTO_WAH) {
         /* Envelope-followed state-variable band-pass. State
          * reuses the phaser allpass slots (lp/bp/env), which
@@ -851,8 +1030,14 @@ static inline int32_t mod_process(flip_fx_chain_t *fx, int c,
     bool flanger = p->mod_model == FLIP_MOD_FLANGER;
     bool vibrato = p->mod_model == FLIP_MOD_VIBRATO;
     bool rotary = p->mod_model == FLIP_MOD_ROTARY;
-    int32_t centre = flanger ? 110 : vibrato ? 300 : rotary ? 160 : 530;
-    int32_t swing_max = flanger ? 90 : vibrato ? 180 : rotary ? 70 : 220;
+    bool doubler = p->mod_model == FLIP_MOD_DOUBLER;
+    /* Doubler: ~17 ms centre, +-6 ms slow detune, channels in
+     * quadrature (phase offset above) so the copy widens
+     * instead of combing mono; dry stays dominant. */
+    int32_t centre = flanger ? 110 : vibrato ? 300 : rotary ? 160
+                     : doubler ? 750 : 530;
+    int32_t swing_max = flanger ? 90 : vibrato ? 180 : rotary ? 70
+                        : doubler ? 260 : 220;
     int32_t swing = mul_wide(depth, swing_max << 21);
     int32_t delay_q21 = (centre << 21) + mul_wide(lfo, swing);
     if (delay_q21 < (8 << 21)) delay_q21 = 8 << 21;
@@ -874,6 +1059,8 @@ static inline int32_t mod_process(flip_fx_chain_t *fx, int c,
     if (vibrato)
         return add_wide(mul_nc(x, FLIP_Q21_ONE - mix),
                         mul_nc(wet, mix));
+    if (doubler)
+        return add_wide(x, mul_nc(wet, mul_nc(mix, Q21_0_7)));
     int32_t out = add_wide(
         mul_nc(x, FLIP_Q21_ONE - mul_nc(mix, Q21_0_5)),
         mul_nc(wet, mul_nc(mix, Q21_0_5)));
@@ -896,11 +1083,18 @@ static inline int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
     x = biquad_wide(&fx->ch[c].cab_hp, x);
     if (fx->cab_body_active)
         x = biquad_wide(&fx->ch[c].cab_body, x);
+    /* History stored Q14 int16 (sat +-2.0): same POOL bytes
+     * as the old int32[128], room for 256 IR taps. */
+    int32_t xq = x >> 7;
+    if (xq > 32767) xq = 32767;
+    if (xq < -32768) xq = -32768;
     if (fx->params.cab_model == FLIP_CAB_IR && fx->ir_len > 0) {
-        /* User short IR: direct convolution, Q21 x Q15 >> 15.
-         * <=128 taps; realtime-check gates the worst case. */
+        /* User IR: direct convolution, taps Q15 x hist Q14,
+         * acc >> 14 back to Q21. <=256 taps stereo. */
         uint32_t len = fx->ir_len;
-        fx->ch[c].cab_hist[fx->ch[c].cab_pos] = x;
+        if (fx->ch[c].cab_pos >= FLIP_IR_MAX_TAPS)
+            fx->ch[c].cab_pos = 0;
+        fx->ch[c].cab_hist[fx->ch[c].cab_pos] = (int16_t)xq;
         int64_t acc = 0;
         for (uint32_t i = 0; i < len; i++) {
             uint32_t a = fx->ch[c].cab_pos + FLIP_IR_MAX_TAPS - i;
@@ -910,10 +1104,10 @@ static inline int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
         fx->ch[c].cab_pos = fx->ch[c].cab_pos + 1 == FLIP_IR_MAX_TAPS
                                 ? 0 : fx->ch[c].cab_pos + 1;
         return biquad_wide(&fx->ch[c].cab_pres,
-                           clamp_wide(acc >> 15));
+                           clamp_wide(acc >> 14));
     }
     if (fx->ch[c].cab_pos >= CAB_TAPS) fx->ch[c].cab_pos = 0;
-    fx->ch[c].cab_hist[fx->ch[c].cab_pos] = x;
+    fx->ch[c].cab_hist[fx->ch[c].cab_pos] = (int16_t)xq;
     /* Taps are symmetric (windowed sinc): pair history samples so
      * 24 multiplies replace 48, and accumulate unshifted (one
      * final >>21). Rounding differs from per-tap shifts by <1 LSB
@@ -927,7 +1121,7 @@ static inline int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
         a = a == 0 ? CAB_TAPS - 1 : a - 1;
         b = b + 1 == CAB_TAPS ? 0 : b + 1;
     }
-    acc >>= 21;
+    acc >>= 14; /* taps Q21 x hist Q14 -> Q21 */
     fx->ch[c].cab_pos = fx->ch[c].cab_pos + 1 == CAB_TAPS ? 0 : fx->ch[c].cab_pos + 1;
     return biquad_wide(&fx->ch[c].cab_pres, clamp_wide(acc));
 }
@@ -1007,6 +1201,84 @@ static inline int32_t delay_read(const flip_fx_chain_t *fx,
     return flip_q15_to_q21(fx->delay_buf[r]);
 }
 
+void flip_fx_freeze_set(flip_fx_chain_t *fx, bool held)
+{
+    if (!fx) return;
+    if (held && !fx->freeze_held) {
+        fx->freeze_pos = 0;      /* re-capture on each press */
+        fx->freeze_captured = false;
+        fx->freeze_lp[0] = fx->freeze_lp[1] = 0;
+    }
+    fx->freeze_held = held;
+}
+bool flip_fx_freeze_active(const flip_fx_chain_t *fx)
+{
+    return fx && (fx->freeze_held || fx->freeze_gain > 0);
+}
+void flip_fx_set_relieve(flip_fx_chain_t *fx, bool relieve)
+{
+    if (fx) fx->relieve = relieve;
+}
+void flip_fx_set_nam_insert(flip_fx_chain_t *fx, bool on)
+{
+    if (fx) fx->nam_insert = on;
+}
+bool flip_fx_relieve(const flip_fx_chain_t *fx)
+{
+    return fx && fx->relieve;
+}
+
+/* Freeze pad step, on the post-reverb/pre-master wet pair.
+ * Capture: store FLIP_FX_FREEZE_FRAMES while held, live
+ * signal passes untouched. Sustain: loop the capture with a
+ * 512-frame crossfade at the wrap (mono capture, POOL),
+ * one-pole smoothed, gain ramped to 0.7; live signal still
+ * passes on top. Release: gain ramps to zero (~12 ms) and
+ * the pad stops; no click, no stuck drone. */
+static inline void freeze_process(flip_fx_chain_t *fx, int32_t wet[2])
+{
+    if (fx->freeze_held && !fx->freeze_captured) {
+        int32_t mono = clamp_wide(((int64_t)wet[0] + wet[1]) >> 1);
+        fx->freeze_buf[fx->freeze_pos] = tail_store(
+            flip_soft_ceiling(mono, Q21_0_9, FLIP_Q21_ONE - 1));
+        if (++fx->freeze_pos >= FLIP_FX_FREEZE_FRAMES) {
+            fx->freeze_pos = 0;
+            fx->freeze_captured = true;
+        }
+        return;
+    }
+    int32_t target = (fx->freeze_held && fx->freeze_captured)
+                         ? 1468006 /* 0.7 Q21 */ : 0;
+    if (fx->freeze_gain < target) {
+        fx->freeze_gain += (target - fx->freeze_gain) >> 8;
+        if (fx->freeze_gain < target &&
+            target - fx->freeze_gain < 4096)
+            fx->freeze_gain = target;
+    } else if (fx->freeze_gain > target) {
+        fx->freeze_gain -= (fx->freeze_gain - target) >> 7;
+        if (fx->freeze_gain < 4096) fx->freeze_gain = 0;
+    }
+    if (!fx->freeze_captured || fx->freeze_gain == 0) return;
+    uint32_t pos = fx->freeze_pos;
+    int32_t s0 = flip_q15_to_q21(fx->freeze_buf[pos]);
+    if (pos < 512u) {
+        /* Crossfade with the loop tail at the wrap. */
+        int32_t tail = flip_q15_to_q21(
+            fx->freeze_buf[pos + FLIP_FX_FREEZE_FRAMES - 512u]);
+        int32_t t = (int32_t)(pos << 12); /* 0..1 Q21 /512 */
+        s0 = add_wide(mul_wide(tail, FLIP_Q21_ONE - t),
+                      mul_wide(s0, t));
+    }
+    for (int c = 0; c < 2; c++) {
+        fx->freeze_lp[c] = add_wide(fx->freeze_lp[c],
+            mul_wide(add_wide(s0, -fx->freeze_lp[c]), Q21_0_25));
+        wet[c] = add_wide(wet[c],
+                          mul_wide(fx->freeze_lp[c],
+                                   fx->freeze_gain));
+    }
+    fx->freeze_pos = pos + 1 >= FLIP_FX_FREEZE_FRAMES ? 0 : pos + 1;
+}
+
 void flip_fx_process(flip_fx_chain_t *fx,
                      const int16_t *in_l, const int16_t *in_r,
                      int16_t *out_l, int16_t *out_r,
@@ -1033,6 +1305,24 @@ void flip_fx_process(flip_fx_chain_t *fx,
         FLIP_SMOOTH(dly_mix, fx->coef_dly_mix);
         FLIP_SMOOTH(rev_mix, fx->coef_rev_mix);
 #undef FLIP_SMOOTH
+        /* Harmonizer wet (mono, pre-chain): fed from the raw
+         * mono input at input gain, added to both channels
+         * after their DC blockers so gate/drive/amp process
+         * dry+harmony together. Exactly 0 while off/faded, so
+         * pitch-off renders stay bit-identical. */
+        int32_t pitch_mono = 0;
+        if (in_l && in_r)
+            pitch_mono = ((int32_t)in_l[i] + in_r[i]) / 2;
+        else if (in_l) pitch_mono = in_l[i];
+        else if (in_r) pitch_mono = in_r[i];
+        int32_t pitch_wet = 0;
+        if (flip_pitch_idle(&fx->pitch))
+            flip_pitch_feed(&fx->pitch, (int16_t)pitch_mono);
+        else
+            pitch_wet = flip_pitch_process(
+                &fx->pitch,
+                mul_wide(flip_q15_to_q21((int16_t)pitch_mono),
+                         in_gain));
         int32_t wet[2];
         for (int c = 0; c < 2; c++) {
             const int16_t *in = (c == 0) ? in_l : in_r;
@@ -1041,6 +1331,10 @@ void flip_fx_process(flip_fx_chain_t *fx,
 
             x = mul_wide(x, in_gain);
             x = dc_block(&fx->ch[c].dc_in_x, &fx->ch[c].dc_in_y, x);
+            if (flip_pitch_replaces_dry(p->pitch.mode) &&
+                !flip_pitch_idle(&fx->pitch))
+                x = mul_wide(x, flip_pitch_dry_gain_q21(&fx->pitch));
+            if (pitch_wet) x = add_wide(x, pitch_wet);
             /* Slot graph: pre-tails modules run in preset order.
              * DELAY/REVERB live on the tails bus after the slots so
              * scene/preset changes never cut ambience. MOD slot is
@@ -1053,10 +1347,12 @@ void flip_fx_process(flip_fx_chain_t *fx,
                 case 1: if (p->enabled & FLIP_FX_COMP)
                                 x = comp_process(fx, c, x);
                             break;
-                case 2: if (p->enabled & FLIP_FX_DRIVE)
+                case 2: if (!fx->nam_insert &&
+                            (p->enabled & FLIP_FX_DRIVE))
                                 x = drive_process(fx, c, x);
                             break;
-                case 3: if (p->enabled & FLIP_FX_AMP) {
+                case 3: if (!fx->nam_insert &&
+                            (p->enabled & FLIP_FX_AMP)) {
                             /* AMP block: tone stack + 3-band EQ. */
                             x = biquad_wide(&fx->ch[c].tone[0], x);
                             x = biquad_wide(&fx->ch[c].tone[1], x);
@@ -1078,6 +1374,50 @@ void flip_fx_process(flip_fx_chain_t *fx,
         }
         if (p->enabled & FLIP_FX_MOD)
             fx->mod_pos = (fx->mod_pos + 1) & (MOD_RING - 1);
+
+        /* Parallel split A/B lite: path B (mono drive -> tone
+         * -> cab voicing) fed from the raw mono input at input
+         * gain, mixed against the main chain before the tails
+         * bus so delay/reverb hear the blend. Mode 0 skips
+         * entirely (bit-identical legacy render). MIX blends
+         * into both sides, LR crossfades the right side to
+         * path B, WIDE adds path B in phase left / inverted
+         * right for stereo width. 1x saturation (relieve-grade
+         * aliasing on path B only) keeps the added cost at
+         * ~1 soft_shape + 4 biquads + 2 one-poles per frame. */
+        if (p->split.mode && !fx->nam_insert) {
+            int32_t sx = mul_wide(flip_q15_to_q21((int16_t)pitch_mono),
+                                  in_gain);
+            sx = dc_block(&fx->split_dc_x, &fx->split_dc_y, sx);
+            int32_t u = add_wide(mul_wide(sx, fx->coef_split_gain),
+                                 fx->coef_split_bias);
+            int32_t y = soft_shape(u);
+            y = add_wide(y, -mul_wide(fx->coef_split_bias, Q21_0_6));
+            fx->split_lp = add_wide(fx->split_lp,
+                mul_wide(add_wide(y, -fx->split_lp),
+                         fx->coef_split_post_lp));
+            y = mul_wide(fx->split_lp, fx->coef_split_level);
+            y = biquad_wide(&fx->split_tone[0], y);
+            y = biquad_wide(&fx->split_tone[1], y);
+            y = biquad_wide(&fx->split_cab_hp, y);
+            y = biquad_wide(&fx->split_cab_pres, y);
+            fx->split_cab_lp = add_wide(fx->split_cab_lp,
+                mul_wide(add_wide(y, -fx->split_cab_lp),
+                         fx->coef_split_cab_lp));
+            int32_t sb = mul_wide(fx->split_cab_lp, fx->coef_split_mix);
+            if (p->split.mode == 1) { /* MIX */
+                wet[0] = add_wide(wet[0], sb);
+                wet[1] = add_wide(wet[1], sb);
+            } else if (p->split.mode == 2) { /* LR */
+                wet[1] = add_wide(
+                    mul_wide(wet[1],
+                             add_wide(FLIP_Q21_ONE, -fx->coef_split_mix)),
+                    sb);
+            } else { /* WIDE */
+                wet[0] = add_wide(wet[0], sb);
+                wet[1] = add_wide(wet[1], -sb);
+            }
+        }
 
         /* Stereo delay from a mono line (ping-pong taps). */
         if (p->enabled & FLIP_FX_DELAY) {
@@ -1263,6 +1603,32 @@ void flip_fx_process(flip_fx_chain_t *fx,
                     -fx->rev_shimmer_dc), Q21_0_7);
                 rl = add_wide(rl, sheen);
                 rr = add_wide(rr, sheen);
+            } else if (p->reverb_model == FLIP_REVERB_DRIP_SPRING) {
+                /* Drip: a pick attack (fast envelope well above
+                 * the slow envelope) excites a resonant band-
+                 * pass ping; its centre glides down as the
+                 * excitation decays, the classic spring "drip"
+                 * chirp, summed over the spring-voiced tail. */
+                int32_t a = abs32(mono);
+                fx->drip_env += (a > fx->drip_env)
+                    ? ((a - fx->drip_env) >> 3)
+                    : ((a - fx->drip_env) >> 11);
+                fx->drip_slow += (a - fx->drip_slow) >> 12;
+                int32_t excite = fx->drip_env - fx->drip_slow;
+                if (excite < 0) excite = 0;
+                if (excite > FLIP_Q21_ONE) excite = FLIP_Q21_ONE;
+                /* f: ~1.9 kHz fresh attack -> ~700 Hz decayed */
+                int32_t f = 210000 + mul_wide(excite, 360000);
+                int32_t hpv = add_wide(add_wide(mono, -fx->drip_lp),
+                                       -mul_wide(fx->drip_bp, 209715));
+                fx->drip_bp = add_wide(fx->drip_bp,
+                                       mul_wide(f, hpv));
+                fx->drip_lp = add_wide(fx->drip_lp,
+                                       mul_wide(f, fx->drip_bp));
+                int32_t drip = mul_wide(mul_wide(fx->drip_bp,
+                                                 excite), Q21_0_85);
+                rl = add_wide(rl, drip);
+                rr = add_wide(rr, mul_wide(drip, Q21_0_85));
             } else if (p->reverb_model == FLIP_REVERB_CLOUD) {
                 /* Extra-dark wet: one-pole over the summed
                  * tail blended back, on top of the longest
@@ -1305,6 +1671,9 @@ void flip_fx_process(flip_fx_chain_t *fx,
             for (int c = 0; c < 2; c++)
                 for (int b = 0; b < FLIP_GEQ_BANDS; b++)
                     wet[c] = biquad_wide(&fx->geq_biquad[c][b], wet[c]);
+
+        if (fx->freeze_held || fx->freeze_gain > 0)
+            freeze_process(fx, wet);
 
         for (int c = 0; c < 2; c++) {
             int32_t x = mul_wide(wet[c], master);

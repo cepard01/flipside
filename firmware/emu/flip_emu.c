@@ -1814,6 +1814,7 @@ static int emu_dump_screens(const char *dir)
         { "metro",    { FLIP_BTN_HOME, 0, 0 } },
         { "looper",   { FLIP_BTN_HOME, 0, 0 } },
         { "scene",    { FLIP_BTN_HOME, 0, 0 } },
+        { "morph",    { FLIP_BTN_HOME, 0, 0 } },
         { "settings", { FLIP_BTN_HOME, 0, 0 } },
         { "stage",    { FLIP_BTN_HOME, 0, 0 } },
         { "presets",  { FLIP_BTN_HOME, 0, 0 } },
@@ -1821,6 +1822,7 @@ static int emu_dump_screens(const char *dir)
         { "setlist",  { FLIP_BTN_HOME, 0, 0 } },
         { "connect",  { FLIP_BTN_HOME, 0, 0 } },
         { "system",   { FLIP_BTN_HOME, 0, 0 } },
+        { "nam",      { FLIP_BTN_HOME, 0, 0 } },
     };
     /* Extra gate frames after the walk: unsaved dialog, rename
      * (long PUSH), DLY model list (HOME enc=block, PUSH=model). */
@@ -1875,8 +1877,8 @@ static int emu_dump_screens(const char *dir)
         (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* back CHAIN */
         (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* TUNER */
         /* Walk HOME cycle back to HOME for the dialog frames
-         * (TUNER..SYSTEM = 11 taps). */
-        for (int k = 0; k < 11; k++)
+         * (TUNER..NAM = 13 taps). */
+        for (int k = 0; k < 13; k++)
             (void)flip_emu_gesture_tap(FLIP_BTN_HOME);
         (void)flip_emu_gesture_tap(FLIP_BTN_PLUS); /* dirty */
         (void)flip_emu_gesture_tap(FLIP_BTN_RIGHT); /* dialog */

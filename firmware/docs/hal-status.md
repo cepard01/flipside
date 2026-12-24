@@ -12,8 +12,20 @@ register protocols marked PA-MOD are adapted from pendel-bsp
 ## Implemented in `hal/hal_jieli.c`
 
 - GPIO buttons/encoder: stock pin map PH6=PUSH (knob), PH8=HOME,
-  PH9=VOL-, PA0=VOL+, PA1=LEFT, PA3=RIGHT (active-low);
-  `FLIP_BTN_PARA` is emulator-only, never reported on chip.
+  PH9=VOL-, PA0=VOL+, PA1=LEFT, PA3=RIGHT (active-low), encoder
+  PC0/PC1 quadrature; `FLIP_BTN_PARA` is emulator-only, never
+  reported on chip. The panel is scanned by a TIMER1 interrupt
+  at 1 ms (IRQ 5, priority 6, above the audio ISR's 3; stock
+  scans its panel from this timer at 2 ms): one encoder step
+  per full detent, buttons debounced over 3 samples with
+  latched press edges. Polling between renders lost detents
+  and taps (render blocks ~100–300 ms), and audio-ISR sampling
+  still aliased (entry gaps 5–9 ms measured in the chip
+  emulator while a DSP half overran); `emulator/tools/
+  morph-check.py` pins the SCENE encoder sweep end to end.
+  TIMER1 register setup (CON 0x10500 low nibble 9 = crystal,
+  PRD 24000) is from the emulator's stock-derived timer model,
+  UNVERIFIED on hardware.
   (Port map corrected to 0x40-stride blocks
   PA 0x50000/PB 0x50040/PC 0x50080/PH 0x501C0, OUT/IN/DIR/DIE/PU/PD
   at +0/+4/+8/+0xC/+0x10/+0x14 per pendel-bsp fm1_gpio.h; the

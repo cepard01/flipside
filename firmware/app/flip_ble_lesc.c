@@ -1,8 +1,8 @@
 /*
  * flip_ble_lesc.c — original P-256 ECDH, AES-CMAC and SMP
  * f4/f5/f6. See flip_ble_lesc.h for provenance, byte-order
- * contract and honest scope (SC opt-in, not constant-time,
- * f4/f5/f6 not yet interop-verified against a real peer).
+ * contract and honest scope (not constant-time; f4/f5/f6
+ * pinned to Part H Appendix D, no real peer paired yet).
  * License: GPL-3.0-only (see LICENSE)
  */
 #include "flip_ble_lesc.h"
@@ -455,6 +455,15 @@ static void reverse_into(uint8_t *dst, const uint8_t *src,
         dst[i] = src[len - 1u - i];
 }
 
+/* 7-octet address (type || wire address) into the spec's
+ * MSO-first form: type octet is most significant, then the
+ * address most-to-least significant (Part H 2.2.7/2.2.8). */
+static void addr7_into(uint8_t dst[7], const uint8_t src[7])
+{
+    dst[0] = src[0];
+    reverse_into(dst + 1, src + 1, 6);
+}
+
 bool flip_ble_f4(const uint8_t u[32], const uint8_t v[32],
                  const uint8_t x[16], uint8_t z, uint8_t out[16])
 {
@@ -481,7 +490,7 @@ bool flip_ble_f5(const uint8_t w[32], const uint8_t n1[16],
         return false;
     static const uint8_t salt[16] = {
         0x6c,0x88,0x83,0x91,0xaa,0xf5,0xa5,0x38,
-        0x60,0x37,0x0b,0xdb,0x5a,0x60,0x72,0x83
+        0x60,0x37,0x0b,0xdb,0x5a,0x60,0x83,0xbe
     };
     uint8_t w_mso[32], t[16];
     reverse_into(w_mso, w, 32);
@@ -493,14 +502,14 @@ bool flip_ble_f5(const uint8_t w[32], const uint8_t n1[16],
     msg[1] = 0x62; msg[2] = 0x74; msg[3] = 0x6c; msg[4] = 0x65;
     reverse_into(msg + 5, n1, 16);
     reverse_into(msg + 21, n2, 16);
-    memcpy(msg + 37, a1, 7);
-    memcpy(msg + 44, a2, 7);
+    addr7_into(msg + 37, a1);
+    addr7_into(msg + 44, a2);
     msg[51] = 0x01; msg[52] = 0x00; /* length 256 */
     uint8_t mac[16];
-    msg[0] = 0x01;
+    msg[0] = 0x00; /* MacKey is counter 0, LTK counter 1 */
     flip_aes_cmac(t, msg, sizeof(msg), mac);
     reverse_into(mackey, mac, 16);
-    msg[0] = 0x02;
+    msg[0] = 0x01;
     flip_aes_cmac(t, msg, sizeof(msg), mac);
     reverse_into(ltk, mac, 16);
     memset(w_mso, 0, sizeof(w_mso));
@@ -523,8 +532,8 @@ bool flip_ble_f6(const uint8_t mackey[16], const uint8_t n1[16],
     reverse_into(msg + 16, n2, 16);
     reverse_into(msg + 32, r, 16);
     memcpy(msg + 48, iocap, 3);
-    memcpy(msg + 51, a1, 7);
-    memcpy(msg + 58, a2, 7);
+    addr7_into(msg + 51, a1);
+    addr7_into(msg + 58, a2);
     flip_aes_cmac(key, msg, sizeof(msg), mac);
     reverse_into(out, mac, 16);
     memset(key, 0, sizeof(key));

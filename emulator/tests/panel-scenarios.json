@@ -1,5 +1,5 @@
 {
-  "comment": "Scripted Pocket AMP panel scenarios. Firmware binaries are never committed: point the env var at a local file. Hashes are sha256 of the whole BMP snapshot (work/lcd_<ms>.bmp); null = not recorded yet (run tools/panel-scenarios.py --record). Panel pins: PA0 VOL+, PA1 LEFT, PA3 RIGHT, PH6 PUSH, PH8 HOME, PH9 VOL-. Status 2026-12-23: stock/onyx/pendel/flipside PASS with recorded hashes. Pendel built from source (161044 B) after ALNK pend bit7 fix (PocketAmp no longer pends channel 3; Pendel acks only ch0/1 and IRQ 11 stormed). Onyx chain-right re-recorded: PA3 now lands as preset P01->P02 (frame reviewed), other Onyx hashes unchanged. Clock: scenarios run at the Pocket AMP stock clock, 360 MHz (Board::cpu_mhz; --clock-mhz pins another). At 360 the stock hashes are unchanged (121 frames vs 129 at 240, BLE ready 1222 ms vs 1243); FLIPSIDE home/preset-next/param were re-recorded after visual review (same screens, redraw phase: 1215 frames vs 810, WAV byte-identical). Pendel splash-or-home/home re-recorded at 360 MHz (2026-12-23 continuation): same HOME screen reviewed visually, waveform redraw phase only; --clock-mhz 240 reproduces the old hashes exactly, 360 is deterministic x2 (112 frames vs 113, WAV clock-dependent). LCD DMA timed by default on the Pocket AMP board (2026-12-23 continuation): SPI1 transfers take their wire time (60 MHz/(BAUD+1)) as on the SMK-37, FM1_LCD_INSTANT forces the old instant model, FM-1 default unchanged. Frames: stock 121->114 (BLE ready 1222->1242 ms), Onyx 72, Pendel 112->114, FLIPSIDE 1215->93 (its redraw is DMA-bound on hardware). 10 of 20 hashes re-recorded after visual review of every frame (same screens/navigation, redraw/meter phase only).",
+  "comment": "Scripted Pocket AMP panel scenarios. Firmware binaries are never committed: point the env var at a local file. Hashes are sha256 of the whole BMP snapshot (work/lcd_<ms>.bmp); null = not recorded yet (run tools/panel-scenarios.py --record). Panel pins: PA0 VOL+, PA1 LEFT, PA3 RIGHT, PH6 PUSH, PH8 HOME, PH9 VOL-. Status 2026-12-23: stock/onyx/pendel/flipside PASS with recorded hashes. Pendel built from source (161044 B) after ALNK pend bit7 fix (PocketAmp no longer pends channel 3; Pendel acks only ch0/1 and IRQ 11 stormed). Onyx chain-right re-recorded: PA3 now lands as preset P01->P02 (frame reviewed), other Onyx hashes unchanged. Clock: scenarios run at the Pocket AMP stock clock, 360 MHz (Board::cpu_mhz; --clock-mhz pins another). At 360 the stock hashes are unchanged (121 frames vs 129 at 240, BLE ready 1222 ms vs 1243); FLIPSIDE home/preset-next/param were re-recorded after visual review (same screens, redraw phase: 1215 frames vs 810, WAV byte-identical). Pendel splash-or-home/home re-recorded at 360 MHz (2026-12-23 continuation): same HOME screen reviewed visually, waveform redraw phase only; --clock-mhz 240 reproduces the old hashes exactly, 360 is deterministic x2 (112 frames vs 113, WAV clock-dependent). LCD DMA timed by default on the Pocket AMP board (2026-12-23 continuation): SPI1 transfers take their wire time (60 MHz/(BAUD+1)) as on the SMK-37, FM1_LCD_INSTANT forces the old instant model, FM-1 default unchanged. Frames: stock 121->114 (BLE ready 1222->1242 ms), Onyx 72, Pendel 112->114, FLIPSIDE 1215->93 (its redraw is DMA-bound on hardware). 10 of 20 hashes re-recorded after visual review of every frame (same screens/navigation, redraw/meter phase only). FLIPSIDE hashes re-recorded 2026-12-24 (chip matrix run): all 6 frames reviewed visually -- HOME P01 CLEAN / preset-next P02 CRUNCH with SCENE A + hint bar, CHAIN, chain-nav AMP, PARAM BASS 58, param-next MID 62; stale since the scenes/morph UI landed after the 2026-12-23 recording, navigation/distinctness unchanged, verify run PASS 34 frames.",
   "scenarios": [
     {
       "distinct": [
@@ -149,32 +149,32 @@
         {
           "ms": 800,
           "label": "home",
-          "sha256": "a84b544c67cf262ddb682e2d01cbd6ad05b144aa5f0814800b88d6aa95319f0d"
+          "sha256": "6e1b506977f4703cc611d33b82cd6960c44b0fb7f5324bbe3728c0e8e1eda01e"
         },
         {
           "ms": 1400,
           "label": "preset-next",
-          "sha256": "604a16244a05fd700849e11eaf00d80ebddf81a3f7479664d360d866feb6205b"
+          "sha256": "5599c250855128afa4f06d6cbfab6fe62cfdb2c72cd10e52732d68c6e760b7de"
         },
         {
           "ms": 1900,
           "label": "chain",
-          "sha256": "953b108c2f7207d7713705ca2009eb5515f91e08585dec7e399951beeecd3d98"
+          "sha256": "2fe63d05490b9c2ee53726b9bbe6c090d77c94049aac78f9aca0d43d63f8f655"
         },
         {
           "ms": 2400,
           "label": "chain-nav",
-          "sha256": "f5df7fdcca270f1de20b7d1b4cbb5562c12d48fecda25445eb3d8280751f03be"
+          "sha256": "65a6d5465ccdbf9f9ade24a0b8ef9772703ba5192bc0a9b876b0c1db28d64f65"
         },
         {
           "ms": 2900,
           "label": "param",
-          "sha256": "64eff509f6ffecae520f6b0ef65b0e898847a47e8268e8ec3f2309067c41cbd7"
+          "sha256": "3f596e0c1cbdd790a8cdd4605cc45ae7c1afb56fd7c61ad1c13d2157b15398c1"
         },
         {
           "ms": 3300,
           "label": "param-next",
-          "sha256": "7c8e02d64d2ef7a67e45f26190ace482cd478f4606b5ef40a288cd990bc4f305"
+          "sha256": "9979abef6cd0c0e80d683cbea6aed84a07645172d1c0647c303c2f3382aad2a5"
         }
       ]
     }

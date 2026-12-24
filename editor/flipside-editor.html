@@ -55,7 +55,7 @@
   section>p.note{margin:0 0 10px;color:var(--muted);font-size:12.5px;
                  max-width:72ch}
   .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-  button,select,input[type=text],input[type=number]{
+  button,select,input[type=text],input[type=number],input[type=search]{
     background:var(--panel2);color:var(--text);border:1px solid var(--line);
     border-radius:7px;padding:7px 11px;font:inherit;font-size:13px}
   button{cursor:pointer}
@@ -106,6 +106,26 @@
   input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%;
     background:var(--cyan);cursor:pointer;border:2px solid var(--bg)}
   input[type=range]:disabled{opacity:.4}
+  /* morph */
+  .morph-row{display:grid;grid-template-columns:24px 1fr 24px;gap:10px;
+             align-items:center}
+  .morph-row .side{font-family:var(--mono);font-size:16px;text-align:center}
+  .morph-row .side.a{color:var(--cyan)} .morph-row .side.b{color:var(--teal)}
+  .morph-wrap{position:relative;padding:6px 0}
+  .morph-wrap .tick{position:absolute;left:50%;top:0;bottom:0;width:1px;
+                    background:var(--amber);opacity:.65;pointer-events:none}
+  #morph-meta{font-family:var(--mono);font-size:12.5px;margin:4px 0 10px}
+  #morph-meta b{color:var(--cyan)}
+  #morph-blocks,#morph-scenes{display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(300px,1fr));
+    gap:6px 28px}
+  .morph-cfg{display:grid;grid-template-columns:118px 1fr 58px;
+    gap:10px;align-items:center;padding:3px 0}
+  .morph-cfg label{font-family:var(--mono);font-size:11.5px;
+    letter-spacing:.06em}
+  .morph-cfg output{font-family:var(--mono);font-size:12px;
+    text-align:right}
+  button.holding{border-color:var(--teal);color:var(--teal)}
   /* eq / lists */
   #eq-bands{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
             gap:6px 22px}
@@ -121,6 +141,17 @@
   #ir-canvas{width:100%;height:90px;background:var(--panel2);
              border:1px solid var(--line);border-radius:8px}
   progress{width:220px;height:10px;accent-color:var(--teal)}
+  /* library */
+  #library-list{display:grid;gap:6px;margin-top:10px}
+  .lib-entry{display:flex;flex-wrap:wrap;gap:8px;align-items:center;
+             border:1px solid var(--line);border-radius:8px;
+             padding:7px 10px;background:var(--panel2)}
+  .lib-entry .kind{font-family:var(--mono);font-size:11px;color:var(--cyan);
+                   letter-spacing:.1em}
+  .lib-entry .name{font-weight:600}
+  .lib-entry .tags{color:var(--muted);font-size:12px}
+  .lib-entry .spacer{flex:1}
+  .lib-entry button{padding:3px 9px;font-size:12px}
   #log{background:#08101e;border:1px solid var(--line);border-radius:8px;
        padding:10px 12px;height:170px;overflow:auto;font-family:var(--mono);
        font-size:11.5px;white-space:pre-wrap;word-break:break-all}
@@ -159,6 +190,10 @@
       <button id="btn-usb">WebUSB…</button>
       <button id="btn-disconnect" disabled>Disconnect</button>
       <button id="btn-refresh" disabled>Refresh from device</button>
+      <button id="btn-undo" disabled>Undo edit</button>
+      <button id="btn-redo" disabled>Redo</button>
+      <button id="btn-diagnostics">Copy diagnostics</button>
+      <span class="mono muted" id="battery">battery —</span>
     </div>
     <p class="note mono" id="transport-note"></p>
   </section>
@@ -213,6 +248,92 @@
     <div id="params"></div>
   </section>
 
+  <section id="pitch-sec">
+    <h2>Pitch / harmonizer</h2>
+    <p class="note">Monophonic harmony voice (dual-tap pitch shifter,
+      ~16&nbsp;ms wet latency, dry undelayed) added pre-chain so it
+      runs through gate/drive/amp like a second guitar. Intervals:
+      octave, fifth, or diatonic third in the selected key/scale
+      (the pedal tracks the played note with its tuner detector;
+      chromatic thirds are major thirds). Preset state via
+      <span class="mono">SET_PARAM</span> PIDs 26–30, persisted in
+      the preset record's <span class="mono">PH</span> extension;
+      CC25 = mix, CC26 = on/off, footswitch actions
+      <b>PITCH</b> / <b>PITCH MODE</b> also drive it. Chords are
+      shifted as one waveform — single notes track best.</p>
+    <div id="pitch-params"></div>
+  </section>
+
+  <section id="auto-sec">
+    <h2>Automation (LFO + envelope)</h2>
+    <p class="note">Assignable modulation, per preset: an LFO
+      (sine/tri/square/saw/random, free 0.05–12&nbsp;Hz or
+      tempo-synced divisions, bipolar depth) and an input
+      envelope follower (attack/release/sens, signed depth —
+      negative ducks) each drive any continuous parameter.
+      Preset state via <span class="mono">SET_PARAM</span>
+      PIDs 31–42, persisted in the preset record's
+      <span class="mono">AU</span> extension; AUTO screen on
+      the pedal, footswitch actions <b>AUTO LFO</b> /
+      <b>AUTO ENV</b> toggle the sources. The stored base
+      parameter is never overwritten — automation offsets it
+      live.</p>
+    <div id="auto-params"></div>
+  </section>
+
+  <section id="morph-sec">
+    <h2>Morph A↔B</h2>
+    <p class="note">Every preset carries two timbres: side <b>A</b> is the
+      active scene's live parameters above, side <b>B</b> is the preset's
+      captured second set. The slider sweeps between them
+      (<span class="mono">GET/SET_MORPH</span>); morphable parameters
+      interpolate, discrete ones (models, block enables) flip at the
+      amber midpoint tick. Editing parameters while morphed edits side A.
+      Workflow: dial a sound, <b>Capture B</b>, dial the new A, then sweep.
+      Capture marks the preset dirty — save on the pedal to persist B
+      (an editor record write above still clones A into B, since the
+      protocol cannot read B back; the per-block config below is
+      carried into the written record). Selecting a preset resets
+      morph to A unless scene A has a morph target (below).
+      A dedicated MIDI CC (default CC24), expression assigned to MORPH,
+      and Chocolate Plus morph actions also drive it; the newest control
+      wins and cancels ramp/hold/auto.</p>
+    <div class="morph-row">
+      <span class="side a">A</span>
+      <div class="morph-wrap"><span class="tick" title="midpoint: discrete fields flip to B"></span>
+        <input type="range" id="morph-slider" min="0" max="1000" step="1"
+               value="0" disabled aria-label="Morph position A to B">
+      </div>
+      <span class="side b">B</span>
+    </div>
+    <div id="morph-meta">MORPH — connect to read position</div>
+    <div class="row">
+      <button id="btn-morph-a" disabled>Go A</button>
+      <button id="btn-morph-b" disabled>Go B</button>
+      <button id="btn-morph-capture" disabled>Capture B (A → B)</button>
+      <button id="btn-morph-ramp" disabled>Ramp ⇄</button>
+      <button id="btn-morph-auto" disabled aria-pressed="false">Auto</button>
+      <button id="btn-morph-hold" disabled
+        title="Press and hold: ramp toward the other side; release freezes">Hold to ramp</button>
+      <button id="btn-morph-reset" disabled
+        title="All blocks on at 100%, scene targets off">Reset blocks</button>
+    </div>
+    <h3>Per-block morph</h3>
+    <p class="note">Each block sweeps at its own amount: 100% is the
+      full A→B sweep, 50% reaches halfway at full sweep, 200%
+      reaches B at half sweep. An unchecked block stays on side A
+      at every position. EQ follows AMP; input gain, output profile
+      and dither follow MASTER. Edits are live and mark the preset
+      dirty; save on the pedal to persist.</p>
+    <div id="morph-blocks"></div>
+    <h3>Scene morph targets</h3>
+    <p class="note">Selecting a scene with an enabled target ramps
+      morph to that percent (over the ramp time) instead of
+      resetting to A; re-selecting the active scene re-ramps.
+      Preset load applies scene A's target.</p>
+    <div id="morph-scenes"></div>
+  </section>
+
   <div class="cols">
     <section id="eq-sec">
       <h2>Global EQ</h2>
@@ -238,15 +359,245 @@
 
     <section id="foot-sec">
       <h2>Chocolate Plus</h2>
-      <p class="note">Footswitch A–D actions (CC20–23) and expression
-        assignment (<span class="mono">GET/SET_FOOTSWITCH</span>, saves at
-        once). Expression CC may not be 20–23.</p>
+      <p class="note">Footswitch A–D tap/hold/double-tap actions
+        (switch CCs are MIDI-learnable on the pedal CONNECT
+        screen; default CC20–23), expression
+        assignment and morph settings
+        (<span class="mono">GET/SET_FOOTSWITCH</span> 19&nbsp;B, saves at
+        once). Expression may drive a parameter or <b>MORPH A↔B</b>.
+        Expression and morph CCs may not be 20–23 (the switches
+        themselves). MORPH HOLD only sees press+release in the tap slot
+        with no hold action; in the hold slot it degrades to ramp
+        toggle. Expression calibration read from the device is preserved
+        untouched by Apply.</p>
       <div id="foot-rows"></div>
       <div class="row" style="margin-top:8px">
         <label>Expression CC <input type="number" id="expr-cc" min="0"
           max="127" style="width:64px"></label>
         <label>drives <select id="expr-pid"></select></label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label>Morph CC <input type="number" id="morph-cc" min="0"
+          max="127" style="width:64px"></label>
+        <label>Ramp <input type="number" id="morph-ramp-ms" min="100"
+          max="10000" step="100" style="width:84px"> ms</label>
+        <label>Auto <input type="number" id="morph-auto-bars" min="1"
+          max="8" style="width:56px"> bar(s)/cycle</label>
         <button id="btn-foot-apply" disabled>Apply</button>
+      </div>
+    </section>
+
+    <section id="nam-sec">
+      <h2>NAM A2-Lite (dedicated mode)</h2>
+      <p class="note">Load a <span class="mono">.nam</span> capture.
+        Only the <b>A2-Lite</b> subset fits this device: a plain
+        1,871-weight WaveNet, or the usual A2 container file (its
+        Lite leaf is used, Full is ignored). A2-Full, standard NAM,
+        LSTM and Sequential files are rejected with the reason.
+        Upload quantizes to the compact FNM1 binary
+        (<span class="mono">NAM_CHUNK</span> +
+        <span class="mono">NAM_COMMIT</span>, persisted on the
+        pedal) and can switch <b>dedicated mode</b> on: NAM then
+        replaces the whole chain, morph and looper (its history
+        overlays the looper buffer — any loop is lost). The model
+        is 48&nbsp;kHz and the pedal runs 44,118&nbsp;Hz with no
+        resampler, so time constants shift ~8%. NAM is not part of
+        the backup below; it has its own upload path.</p>
+      <p class="note mono" id="nam-info">no .nam file loaded</p>
+      <p class="note mono" id="nam-status">device NAM status unknown</p>
+      <div class="row">
+        <input type="file" id="nam-file" accept=".nam,application/json">
+        <button id="btn-nam-upload" disabled>Upload + dedicated ON</button>
+        <button id="btn-nam-toggle" disabled>Dedicated on/off</button>
+        <button id="btn-nam-synthetic" disabled>Synthetic test</button>
+        <button id="btn-nam-clear" disabled>Clear model</button>
+      </div>
+      <div class="row">
+        <label>Input <input type="number" id="nam-in-gain" min="10"
+          max="400" step="5" value="100" style="width:64px">%</label>
+        <label>Output <input type="number" id="nam-out-gain" min="10"
+          max="400" step="5" value="100" style="width:64px">%</label>
+        <button id="btn-nam-gains" disabled>Apply trims</button>
+      </div>
+    </section>
+
+    <section id="loop-sec">
+      <h2>Looper</h2>
+      <p class="note">Mono mu-law loop in the pedal arena:
+        <b>HI</b> 3&nbsp;s full rate, <b>LONG</b> 6&nbsp;s
+        (~11&nbsp;kHz bandwidth), <b>XL</b> 12&nbsp;s lo-fi
+        (~5.5&nbsp;kHz). Quantize arms record/play/close to the
+        metronome beat/bar; undo/redo covers the last overdub
+        layer while the loop fits half the arena (HI 1.5&nbsp;s /
+        LONG 3&nbsp;s / XL 6&nbsp;s). Config + loop metadata
+        persist on the pedal; the audio itself does not fit the
+        flash journal, so it saves here as a
+        <span class="mono">.flloop</span> file
+        (<span class="mono">GET/SET_LOOP</span> +
+        <span class="mono">LOOP_CHUNK</span>). NAM dedicated mode
+        claims the same arena and clears any loop.</p>
+      <p class="note mono" id="loop-status">device looper status unknown</p>
+      <div class="row">
+        <button id="btn-loop-transport" disabled>Rec / Play / Overdub</button>
+        <button id="btn-loop-stop" disabled>Stop / Clear</button>
+        <button id="btn-loop-undo" disabled>Undo layer</button>
+        <button id="btn-loop-redo" disabled>Redo layer</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label>Mode <select id="loop-mode">
+          <option value="0">HI 3S</option>
+          <option value="1">LONG 6S</option>
+          <option value="2">XL 12S</option>
+        </select></label>
+        <label>Quantize <select id="loop-quant">
+          <option value="0">OFF</option>
+          <option value="1">BEAT</option>
+          <option value="2">BAR</option>
+        </select></label>
+        <label>Speed <input type="number" id="loop-speed" min="50"
+          max="150" step="1" value="100" style="width:64px">%</label>
+        <label><input type="checkbox" id="loop-reverse"> Reverse</label>
+        <label>BPM <input type="number" id="loop-bpm" min="40"
+          max="240" step="1" value="120" style="width:64px"></label>
+        <label>Sig <input type="number" id="loop-sig" min="1"
+          max="12" step="1" value="4" style="width:52px">/4</label>
+        <button id="btn-loop-apply" disabled>Apply</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="btn-loop-download" disabled>Download .flloop</button>
+        <input type="file" id="loop-file" accept=".flloop">
+        <button id="btn-loop-upload" disabled>Upload .flloop</button>
+        <progress id="loop-progress" value="0" max="100" hidden></progress>
+      </div>
+    </section>
+
+    <section id="drum-sec">
+      <h2>Drums (backing machine)</h2>
+      <p class="note">Synthesized kick/snare/hat patterns on the
+        pedal, locked to the metronome grid (tap tempo and MIDI
+        clock move the drums too; with looper quantize on, start
+        arms to the next bar so loop and drums begin together).
+        Config persists on the pedal; playing state does not
+        survive a reboot. On the pedal: METRO screen, L/R picks
+        the row, encoder edits, PUSH starts/stops
+        (<span class="mono">GET/SET_DRUM</span>).</p>
+      <p class="note mono" id="drum-status">device drum status unknown</p>
+      <div class="row">
+        <button id="btn-drum-toggle" disabled>Start / Stop</button>
+        <label>Pattern <select id="drum-pattern">
+          <option value="0">ROCK</option>
+          <option value="1">POP</option>
+          <option value="2">FUNK</option>
+          <option value="3">METAL</option>
+          <option value="4">BALLAD</option>
+          <option value="5">REGGAE</option>
+          <option value="6">BOSSA</option>
+          <option value="7">SHUFFLE</option>
+        </select></label>
+        <label>Level <input type="number" id="drum-level" min="0"
+          max="100" step="1" value="70" style="width:64px">%</label>
+        <label>Swing <input type="number" id="drum-swing" min="0"
+          max="50" step="1" value="0" style="width:64px">%</label>
+        <label><input type="checkbox" id="drum-fill" checked>
+          4th-bar fill</label>
+        <label>BPM <input type="number" id="drum-bpm" min="40"
+          max="240" step="1" value="120" style="width:64px"></label>
+        <label>Sig <input type="number" id="drum-sig" min="1"
+          max="12" step="1" value="4" style="width:52px">/4</label>
+        <button id="btn-drum-apply" disabled>Apply</button>
+      </div>
+    </section>
+
+
+    <section id="keys-sec">
+      <h2>KEYS (FM synth + arpeggiator)</h2>
+      <p class="note">Polyphonic FM synth for BLE/USB MIDI notes:
+        14 timbres (incl. GRAND/UPRIGHT piano), SINGLE / SPLIT (below the split note = timbre B)
+        / LAYER (A + B at balance) routing, and a tempo-synced
+        arpeggiator over held notes (UP / DOWN / UP-DN / RAND /
+        PLAYED, 1/4–1/32, gate, 1–3 octaves) running at the
+        metronome / MIDI-clock tempo. Config persists on the
+        pedal (global, not per preset). On the pedal: KEYS
+        screen, L/R picks the row, encoder edits, PUSH toggles
+        the arp, PARA cycles timbre A; CC27 = arp, CC28 = next
+        timbre (<span class="mono">GET/SET_KEYS</span>).
+        Dedicated mode: synth only, guitar chain bypassed;
+        auto-enters when a MIDI keyboard is detected
+        (note-on over BLE/USB) unless Auto-enter is off.</p>
+      <p class="note mono" id="keys-status">device keys status unknown</p>
+      <div class="row">
+        <button id="btn-keys-arp" disabled>Arp On/Off</button>
+        <button id="btn-keys-dedicated" disabled>Dedicated On/Off</button>
+        <label>Timbre A <select id="keys-timbre-a">
+          <option value="0">EP TINE</option>
+          <option value="1">EP SOFT</option>
+          <option value="2">DX BELL</option>
+          <option value="3">ORGAN</option>
+          <option value="4">PAD</option>
+          <option value="5">STRINGS</option>
+          <option value="6">BASS</option>
+          <option value="7">PLUCK</option>
+          <option value="8">LEAD</option>
+          <option value="9">GRAND</option>
+          <option value="10">UPRIGHT</option>
+          <option value="11">MARIMBA</option>
+          <option value="12">FLUTE</option>
+          <option value="13">CHOIR</option>
+        </select></label>
+        <label>Timbre B <select id="keys-timbre-b">
+          <option value="0">EP TINE</option>
+          <option value="1">EP SOFT</option>
+          <option value="2">DX BELL</option>
+          <option value="3">ORGAN</option>
+          <option value="4">PAD</option>
+          <option value="5">STRINGS</option>
+          <option value="6">BASS</option>
+          <option value="7">PLUCK</option>
+          <option value="8">LEAD</option>
+          <option value="9">GRAND</option>
+          <option value="10">UPRIGHT</option>
+          <option value="11">MARIMBA</option>
+          <option value="12">FLUTE</option>
+          <option value="13">CHOIR</option>
+        </select></label>
+        <label>Mode <select id="keys-mode">
+          <option value="0">SINGLE</option>
+          <option value="1">SPLIT</option>
+          <option value="2">LAYER</option>
+        </select></label>
+        <label>Split <input type="number" id="keys-split" min="0"
+          max="127" step="1" value="60" style="width:56px"></label>
+        <label>Balance <input type="number" id="keys-balance" min="0"
+          max="100" step="1" value="80" style="width:56px">%</label>
+        <label>Level <input type="number" id="keys-level" min="0"
+          max="100" step="1" value="100" style="width:56px">%</label>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="keys-arp-on"> Arp</label>
+        <label>Arp mode <select id="keys-arp-mode">
+          <option value="0">UP</option>
+          <option value="1">DOWN</option>
+          <option value="2">UP-DN</option>
+          <option value="3">RAND</option>
+          <option value="4">PLAYED</option>
+        </select></label>
+        <label>Div <select id="keys-arp-div">
+          <option value="0">1/4</option>
+          <option value="1">1/8</option>
+          <option value="2">1/8T</option>
+          <option value="3">1/16</option>
+          <option value="4">1/16T</option>
+          <option value="5">1/32</option>
+        </select></label>
+        <label>Gate <input type="number" id="keys-arp-gate" min="5"
+          max="100" step="1" value="70" style="width:56px">%</label>
+        <label>Oct <input type="number" id="keys-arp-oct" min="1"
+          max="3" step="1" value="1" style="width:44px"></label>
+        <label>BPM <input type="number" id="keys-bpm" min="40"
+          max="240" step="1" value="120" style="width:60px"></label>
+        <label><input type="checkbox" id="keys-auto-enter" checked>
+          Auto-enter</label>
+        <button id="btn-keys-apply" disabled>Apply</button>
       </div>
     </section>
 
@@ -269,6 +620,48 @@
       </div>
     </section>
   </div>
+
+  <section id="library-sec">
+    <h2>Preset / IR library</h2>
+    <p class="note">A local collection that lives in this browser
+      (localStorage) and travels as one
+      <span class="mono">.flipside-library.json</span> file: whole
+      768&nbsp;B preset records and user IRs (int16 taps, max 256),
+      with tags and favorites. Import accepts a library file or a
+      full backup (every present preset + the user IR are extracted;
+      absent/corrupt records are reported as skipped). Applying an
+      entry writes through the normal protocol — a preset goes to
+      the slot chosen in the Preset section above, an IR replaces
+      the device user IR. Nothing here flashes firmware.</p>
+    <div class="row">
+      <input type="search" id="library-search"
+             placeholder="search name, tag, source, fav"
+             aria-label="Search library">
+      <select id="library-kind" aria-label="Library kind">
+        <option value="all">All</option>
+        <option value="preset">Presets</option>
+        <option value="ir">IRs</option>
+      </select>
+      <input type="text" id="library-tags" placeholder="tags, comma separated"
+             aria-label="Tags for saved entry">
+    </div>
+    <div class="row">
+      <button id="btn-library-save-preset" disabled>Save current preset</button>
+      <button id="btn-library-save-ir" disabled>Save loaded/device IR</button>
+      <input type="file" id="library-file"
+             accept=".json,.flipside-library.json,.flipside-backup.json,application/json">
+      <button id="btn-library-import" disabled>Import</button>
+      <button id="btn-library-export">Export library</button>
+      <button id="btn-library-share">Share library</button>
+      <button id="btn-bundle-export" disabled>Export share bundle…</button>
+      <input type="file" id="bundle-file" multiple
+             accept=".json,.flipside-bundle.json,.nam,.wav,application/json">
+      <button id="btn-bundle-import" disabled>Import bundle / files</button>
+      <button id="btn-library-clear">Clear library</button>
+      <span class="mono muted" id="library-status"></span>
+    </div>
+    <div id="library-list"></div>
+  </section>
 
   <section id="backup-sec">
     <h2>Backup / restore</h2>
@@ -301,8 +694,9 @@
 <footer>
   FLIPSIDE is original GPL-3.0-only firmware for the M-VAVE / Donner Pocket
   AMP. This editor never flashes firmware and never writes flash directly;
-  every write goes through the editor protocol. Morph A↔B is parked in the
-  firmware and intentionally absent here.
+  every write goes through the editor protocol. Morph A↔B
+  (docs/morph.md) is exposed above via GET/SET_MORPH; position and mode
+  are runtime state and are never saved in a preset.
 </footer>
 <script id="flip-core">
 /* =====================================================================
@@ -323,15 +717,52 @@ const CMD = {
   PING: 0x01, GET_PARAM: 0x10, SET_PARAM: 0x11,
   GET_PRESET: 0x20, SET_PRESET: 0x21, SELECT_PRESET: 0x22,
   BACKUP: 0x30, RESTORE: 0x31, IR_CHUNK: 0x40, IR_COMMIT: 0x41,
+  NAM_CHUNK: 0x42, NAM_COMMIT: 0x43, GET_NAM: 0x44, SET_NAM: 0x45,
   GET_GLOBAL_EQ: 0x50, SET_GLOBAL_EQ: 0x51,
   GET_SETLIST: 0x52, SET_SETLIST: 0x53, SETLIST_STEP: 0x54,
   GET_FOOTSWITCH: 0x55, SET_FOOTSWITCH: 0x56,
+  GET_MORPH: 0x57, SET_MORPH: 0x58,
+  GET_LOOP: 0x59, SET_LOOP: 0x5A, LOOP_CHUNK: 0x5B,
+  GET_DRUM: 0x5C, SET_DRUM: 0x5D,
+  GET_KEYS: 0x5E, SET_KEYS: 0x5F,
+  GET_DEVICE_STATUS: 0x68,
   RESPONSE: 0x7E, ERROR: 0x7F,
 };
+/* Morph A<->B (firmware/include/flip_morph.h, docs/morph.md).
+ * GET_MORPH -> [permille u16, target u16, mode, morph_cc,
+ * ramp_ms u16, auto_bars, bpm u16]; SET_MORPH [subop, value u16],
+ * reply is the GET payload. Permille 0 = pure A, 1000 = pure B. */
+const MORPH_MODE_NAMES = ['MAN', 'RAMP', 'HOLD', 'AUTO'];
+const MORPH_SUBOP = { SET: 0, CAPTURE_B: 1, RAMP: 2, AUTO: 3, HOLD: 4,
+  BLOCK_AMOUNT: 5, BLOCK_ENABLED: 6, SCENE_TARGET: 7, RESET: 8 };
+/* Per-block morph (block 3): 9 blocks, mask + amount 0..200%,
+ * scene A-D targets. GET_MORPH appends [block_mask u16,
+ * amount[9], scene_target_pct[4], scene_target_enabled,
+ * active_scene] after the original 11 B (28 B total). */
+const MORPH_BLOCKS = ['GATE','COMP','DRIVE','AMP','MOD','CAB',
+                      'DLY','REV','MASTER'];
+function defaultMorphConfig(){
+  return {blockMask:0x1FF, amounts:Array(9).fill(100),
+          sceneTargets:[0,0,0,0], sceneTargetEnabled:0};
+}
+function sanitizeMorphConfig(cfg){
+  const d=defaultMorphConfig();
+  if (!cfg) return d;
+  return {blockMask:(cfg.blockMask===undefined?d.blockMask:
+                      cfg.blockMask)&0x1FF,
+    amounts:MORPH_BLOCKS.map((_,i)=>Math.max(0,Math.min(200,
+      (cfg.amounts&&cfg.amounts[i]!==undefined)?cfg.amounts[i]:100))),
+    sceneTargets:[0,1,2,3].map(i=>Math.max(0,Math.min(100,
+      (cfg.sceneTargets&&cfg.sceneTargets[i]!==undefined)
+        ?cfg.sceneTargets[i]:0))),
+    sceneTargetEnabled:(cfg.sceneTargetEnabled||0)&0x0F};
+}
+const MORPH_DEFAULTS = { morphCc: 24, rampMs: 1500, autoBars: 1 };
+const EXPR_TARGET_MORPH = 0xFFFF; /* sentinel, not a PID (flip_app.h) */
 const PRESET_COUNT = 80;
 const BACKUP_RECORDS = 84;          /* 80 presets + EQ/setlist/foot/IR */
 const BACKUP_CHUNK = 128, BACKUP_CHUNKS = 6, RECORD_SIZE = 768;
-const IR_MAX_TAPS = 128;
+const IR_MAX_TAPS = 256;
 const SAMPLE_RATE = 44118;          /* FLIP_SAMPLE_RATE */
 const USB_VID = 0x1209, USB_PID = 0x4653;  /* provisional, flip_usb.h */
 const USB_IF_MIDI = 3, USB_EP_MIDI_OUT = 1, USB_EP_MIDI_IN = 1;
@@ -341,7 +772,7 @@ const USB_IF_MIDI = 3, USB_EP_MIDI_OUT = 1, USB_EP_MIDI_IN = 1;
 const PARAMS = [
   [0,'input_gain','INPUT GAIN',0,100,50],[1,'gate','GATE',0,100,20],
   [2,'comp','COMP',0,100,20],[3,'drive','DRIVE',0,100,40],
-  [4,'drive_model','DRIVE MODEL',0,3,0],[5,'bass','BASS',0,100,50],
+  [4,'drive_model','DRIVE MODEL',0,6,0],[5,'bass','BASS',0,100,50],
   [6,'mid','MID',0,100,50],[7,'treble','TREBLE',0,100,50],
   [8,'eq_low','EQ LOW',0,100,50],[9,'eq_mid','EQ MID',0,100,50],
   [10,'eq_high','EQ HIGH',0,100,50],[11,'delay_ms','DELAY MS',30,900,380],
@@ -350,28 +781,76 @@ const PARAMS = [
   [15,'reverb_decay','REVERB DECAY',0,100,50],
   [16,'master','MASTER',0,100,80],[17,'output_profile','OUTPUT',0,2,0],
   [18,'delay_model','DELAY MODEL',0,8,0],
-  [19,'reverb_model','REVERB MODEL',0,6,0],
-  [20,'amp_model','AMP MODEL',0,19,0],[21,'mod_model','MOD MODEL',0,6,0],
+  [19,'reverb_model','REVERB MODEL',0,7,0],
+  [20,'amp_model','AMP MODEL',0,19,0],[21,'mod_model','MOD MODEL',0,8,0],
   [22,'mod_rate','MOD RATE',0,100,35],[23,'mod_depth','MOD DEPTH',0,100,50],
   [24,'mod_mix','MOD MIX',0,100,40],[25,'cab_model','CAB MODEL',0,20,0],
+  [26,'pitch_on','PITCH ON',0,1,0],[27,'pitch_mode','PITCH INTERVAL',0,7,1],
+  [28,'pitch_mix','PITCH MIX',0,100,50],[29,'pitch_key','PITCH KEY',0,11,0],
+  [30,'pitch_scale','PITCH SCALE',0,2,0],
+  [31,'auto_lfo_on','LFO ON',0,1,0],[32,'auto_lfo_shape','LFO SHAPE',0,4,0],
+  [33,'auto_lfo_rate','LFO RATE',0,100,35],
+  [34,'auto_lfo_sync','LFO SYNC',0,6,0],
+  [35,'auto_lfo_depth','LFO DEPTH',0,100,50],
+  [36,'auto_lfo_target','LFO TARGET',0,50,13],
+  [37,'auto_env_on','ENV ON',0,1,0],
+  [38,'auto_env_depth','ENV DEPTH',-100,100,50],
+  [39,'auto_env_target','ENV TARGET',0,50,3],
+  [40,'auto_env_attack','ENV ATTACK',0,100,20],
+  [41,'auto_env_release','ENV RELEASE',0,100,40],
+  [42,'auto_env_sens','ENV SENS',0,100,60],
+  [43,'pitch_bend','WHAMMY BEND',0,100,0],
+  [44,'pitch_retune','RETUNE ST',-12,12,-2],
+  [45,'split_mode','SPLIT MODE',0,3,0],
+  [46,'split_mix','SPLIT MIX',0,100,50],
+  [47,'split_drive_model','SPLIT DRIVE MODEL',0,6,1],
+  [48,'split_drive','SPLIT DRIVE',0,100,40],
+  [49,'split_amp_model','SPLIT AMP MODEL',0,19,2],
+  [50,'split_cab_model','SPLIT CAB MODEL',0,19,2],
 ].map(([pid,name,label,min,max,def]) => ({pid,name,label,min,max,def}));
-const PID_COUNT = PARAMS.length; /* 26 */
+const PID_COUNT = PARAMS.length; /* 51 */
+/* Schema-v3 compact param sets are frozen at PIDs 0..25; pitch
+ * PIDs 26..30 persist in the record "PH" extension instead. */
+const COMPACT_PID_COUNT = 26;
+const PITCH_PARAMS = [26,27,28,29,30];
+/* Automation PIDs 31..42 persist in the record "AU" extension.
+ * Targets hold a PID number; only morphable (continuous) PIDs
+ * are assignable (firmware flip_auto_target_valid). */
+const AUTO_PARAMS = [31,32,33,34,35,36,37,38,39,40,41,42];
+const AUTO_TARGETS = [0,1,2,3,5,6,7,8,9,10,11,12,13,14,15,16,
+                      22,23,24,28];
+function autoTargetModels(){
+  const arr = [];
+  for (const pid of AUTO_TARGETS)
+    arr[pid] = PARAMS[pid].label;
+  return arr;
+}
 
 /* Model names: firmware/app/flip_app.c *_model_name tables. */
 const MODELS = {
-  4:  ['BOOST','OD','DIST','FUZZ'],
+  4:  ['BOOST','OD','DIST','FUZZ','TAPE BST','TREBLE','PREAMP'],
   20: ['CLEAN','CRUNCH','LEAD','BRIT','TWEED','RECTO','CHIME','WARM',
        'JAZZ','SURF','EDGE','BLUES','STACK','GRIT','SLUDGE','THRASH',
        'TIGHT','DOOM','SOLO','ACOUSTIC'],
-  21: ['CHORUS','PHASER','TREMOLO','FLANGER','VIBRATO','ROTARY','AUTO-WAH'],
+  21: ['CHORUS','PHASER','TREMOLO','FLANGER','VIBRATO','ROTARY','AUTO-WAH','DOUBLER','OBI WAH'],
   25: ['2X12','1X12','4X12','IR CUSTOM','1X10','2X10','4X10','1X15','2X15',
        'OPEN 1X12','OPEN 2X12','CLOSED 2X12','VINTAGE 4X12','MODERN 4X12',
        'BRIGHT 1X12','DARK 2X12','SCOOP 4X12','MID 2X12','SMALL 1X8',
        'SUB 2X12','AIR 2X12'],
   18: ['DIGITAL','ANALOG','TAPE','PING-PONG','DUCKING','DOTTED','DUAL',
        'REVERSE','MODULATED'],
-  19: ['HALL','ROOM','PLATE','SPRING','SWELL','SHIMMER','CLOUD'],
+  19: ['HALL','ROOM','PLATE','SPRING','SWELL','SHIMMER','CLOUD','DRIP'],
   17: ['PHONES','AMP','MIXER'],
+  26: ['OFF','ON'],
+  27: ['OCT DOWN','OCT UP','FIFTH UP','FIFTH DOWN','THIRD UP','THIRD DOWN','WHAMMY','RETUNE'],
+  29: ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'],
+  30: ['MAJOR','MINOR','CHROMATIC'],
+  31: ['OFF','ON'],
+  32: ['SINE','TRI','SQUARE','SAW','RANDOM'],
+  34: ['FREE','2BAR','1BAR','1/2','1/4','1/8','1/16'],
+  36: autoTargetModels(),
+  37: ['OFF','ON'],
+  39: autoTargetModels(),
 };
 /* Chain blocks: enable bit (flip_fx.h), label, model PID or fixed text,
  * parameter PIDs shown under Parameters in chain order. */
@@ -389,7 +868,11 @@ const MASTER_PARAMS = [0,16,17];
 const GEQ_FREQS = [80,250,800,2500,8000];
 const FOOT_ACTIONS = ['NONE','PRESET -','PRESET +','SCENE A','SCENE B',
   'TUNER','LOOPER','BYPASS','MUTE','SETLIST -','SETLIST +','SCENE C',
-  'SCENE D'];
+  'SCENE D','TAP TEMPO','MORPH RAMP','MORPH HOLD','MORPH AUTO',
+  'MORPH CAP B','LOOP UNDO','LOOP REDO','LOOP STOP',
+  'DRUMS','DRUM PAT','PITCH','PITCH MODE','KEYS ARP',
+  'KEYS TIMBRE','AUTO LFO','AUTO ENV','FREEZE',
+  'MOMENT MOD','MOMENT DRV','RELIEVE','WHAMMY','KEYS MODE'];
 /* Factory preset names P01..P80: factory_preset_name/factory_table
  * in firmware/app/flip_app.c. Display only; saved presets may differ. */
 const FACTORY_NAMES = [
@@ -584,7 +1067,7 @@ function writeParamSet(out, pos, enabled, dither, order, values){
   out[pos++] = enabled & 0xFF;
   out[pos++] = dither ? 1 : 0;
   for (let i=0;i<8;i++) out[pos++] = order[i] & 0xFF;
-  for (let pid=0;pid<PID_COUNT;pid++){
+  for (let pid=0;pid<COMPACT_PID_COUNT;pid++){
     const v = clampParam(pid, values[pid]);
     if (pid === 11){ putU16(out,pos,v); pos += 2; }
     else out[pos++] = v;
@@ -602,7 +1085,9 @@ function readParamSet(bytes, pos, pidCount){
   }
   return {enabled,dither,order,values,next:pos};
 }
-function buildPresetRecord({name, enabled, dither, order, values}){
+function buildPresetRecord({name, enabled, dither, order, values,
+                            valuesB, enabledB, morphConfig,
+                            pitchScenes, autoScenes}){
   const out = new Uint8Array(RECORD_SIZE);
   out.set([0x46,0x4C,0x50,0x52],0); /* FLPR */
   putU16(out,4,3); putU16(out,6,8);
@@ -611,11 +1096,74 @@ function buildPresetRecord({name, enabled, dither, order, values}){
   for (let i=0;i<clean.length;i++) out[8+i]=clean.charCodeAt(i);
   const ord = order && order.length===8 ? order : [0,1,2,3,4,5,6,7];
   let pos = 24;
-  pos = writeParamSet(out,pos,enabled,dither,ord,values);   /* fx */
-  pos = writeParamSet(out,pos,enabled,dither,ord,values);   /* fx_b clone */
+  pos = writeParamSet(out,pos,enabled,dither,ord,values);   /* fx (A) */
+  /* fx_b (morph side B): explicit valuesB when the caller has them,
+   * otherwise a clone of A, so morph is a no-op until Capture B. */
+  pos = writeParamSet(out,pos,
+    enabledB===undefined?enabled:enabledB,dither,ord,
+    valuesB||values);
   for (let s=0;s<4;s++){                                    /* scenes */
     out[pos++] = s===0 ? 1 : 0;                             /* A on, B-D off */
     pos = writeParamSet(out,pos,enabled,dither,ord,values);
+  }
+  /* Morph config extension in the padding (offset 256, "MB" v1),
+   * inside the CRC span; older firmware ignores it. */
+  const mc = sanitizeMorphConfig(morphConfig);
+  out[256]=0x4D; out[257]=0x42; out[258]=1;
+  putU16(out,259,mc.blockMask);
+  out.set(mc.amounts,261); out.set(mc.sceneTargets,270);
+  out[274]=mc.sceneTargetEnabled;
+  /* Pitch extension in the padding (offset 288, "PH" v1):
+   * 6 param sets x [on, mode, mix, key, scale], fx/fx_b/scenes.
+   * Scenes clone the live pitch unless pitchScenes gives each
+   * scene's values array. Older firmware ignores it. */
+  out[288]=0x50; out[289]=0x48; out[290]=1;
+  {
+    const sets=[values, valuesB||values,
+      ...(pitchScenes||[values,values,values,values])];
+    let e=291;
+    for (let i=0;i<6;i++)
+      for (const pid of PITCH_PARAMS)
+        out[e++]=clampParam(pid, sets[i][pid]);
+  }
+  /* Automation extension in the padding (offset 324, "AU" v1):
+   * 6 param sets x 12 bytes in PID order, env_depth byte =
+   * signed value + 100. Scenes clone the live automation
+   * unless autoScenes gives each scene's values array.
+   * Older firmware ignores it. */
+  out[324]=0x41; out[325]=0x55; out[326]=1;
+  {
+    const sets=[values, valuesB||values,
+      ...(autoScenes||[values,values,values,values])];
+    let e=327;
+    for (let i=0;i<6;i++)
+      for (const pid of AUTO_PARAMS){
+        const v=clampParam(pid, sets[i][pid]);
+        out[e++]=pid===38 ? v+100 : v;
+      }
+  }
+  /* Whammy/retune extension (offset 400, "PW" v1): 6 sets x
+   * [bend, retune+12]. Older firmware ignores it. */
+  out[400]=0x50; out[401]=0x57; out[402]=1;
+  {
+    const sets=[values, valuesB||values,
+      ...(pitchScenes||[values,values,values,values])];
+    let e=403;
+    for (let i=0;i<6;i++){
+      out[e++]=clampParam(43, sets[i][43]);
+      out[e++]=clampParam(44, sets[i][44])+12;
+    }
+  }
+  /* Parallel-split extension (offset 416, "SP" v1): 6 sets x
+   * [mode, mix, drive_model, drive, amp_model, cab_model].
+   * Scenes clone live split. Older firmware ignores it. */
+  out[416]=0x53; out[417]=0x50; out[418]=1;
+  {
+    const sets=[values, valuesB||values, values, values, values, values];
+    let e=419;
+    for (let i=0;i<6;i++)
+      for (let pid=45;pid<=50;pid++)
+        out[e++]=clampParam(pid, sets[i][pid]);
   }
   putU32(out, RECORD_SIZE-4, crc32(out.subarray(0,RECORD_SIZE-4)));
   return out;
@@ -631,9 +1179,59 @@ function parsePresetRecord(bytes){
     throw new Error('preset record CRC32 mismatch');
   let name = '';
   for (let i=0;i<16 && bytes[8+i];i++) name += String.fromCharCode(bytes[8+i]);
-  const fx = readParamSet(bytes,24, version>=3 ? PID_COUNT : 25);
+  const fx = readParamSet(bytes,24, version>=3 ? COMPACT_PID_COUNT : 25);
+  const fxB = readParamSet(bytes,fx.next, version>=3 ? COMPACT_PID_COUNT : 25);
+  /* Pitch extension; absent (pre-pitch record) = defaults
+   * already in values[]. pitchScenes mirrors the 4 scene sets. */
+  const pitchScenes=[0,1,2,3].map(()=>PARAMS.map(p=>p.def));
+  if (bytes[288]===0x50&&bytes[289]===0x48&&bytes[290]===1){
+    const sets=[fx.values, fxB.values, ...pitchScenes];
+    let e=291;
+    for (let i=0;i<6;i++)
+      for (const pid of PITCH_PARAMS)
+        sets[i][pid]=clampParam(pid, bytes[e++]);
+  }
+  /* Automation extension; absent (pre-AU record) = defaults
+   * already in values[]. autoScenes mirrors the 4 scene sets. */
+  const autoScenes=[0,1,2,3].map(()=>PARAMS.map(p=>p.def));
+  if (bytes[324]===0x41&&bytes[325]===0x55&&bytes[326]===1){
+    const sets=[fx.values, fxB.values, ...autoScenes];
+    let e=327;
+    for (let i=0;i<6;i++)
+      for (const pid of AUTO_PARAMS){
+        const raw=bytes[e++];
+        sets[i][pid]=clampParam(pid, pid===38 ? raw-100 : raw);
+      }
+  }
+  if (bytes[400]===0x50&&bytes[401]===0x57&&bytes[402]===1){
+    const sets=[fx.values, fxB.values, ...pitchScenes];
+    let e=403;
+    for (let i=0;i<6;i++){
+      sets[i][43]=clampParam(43, bytes[e++]);
+      sets[i][44]=clampParam(44, bytes[e++]-12);
+    }
+  }
+  if (bytes[416]===0x53&&bytes[417]===0x50&&bytes[418]===1){
+    const sets=[fx.values, fxB.values, null, null, null, null];
+    let e=419;
+    for (let i=0;i<6;i++)
+      for (let pid=45;pid<=50;pid++){
+        const raw=bytes[e++];
+        if (sets[i]) sets[i][pid]=clampParam(pid, raw);
+      }
+  }
+  /* Morph extension; absent (pre-block-3 record) = default. */
+  const morphConfig = (bytes[256]===0x4D&&bytes[257]===0x42&&
+                       bytes[258]===1)
+    ? sanitizeMorphConfig({blockMask:getU16(bytes,259),
+        amounts:[...bytes.subarray(261,270)],
+        sceneTargets:[...bytes.subarray(270,274)],
+        sceneTargetEnabled:bytes[274]})
+    : defaultMorphConfig();
   return {name:name.trim(), version, enabled:fx.enabled, dither:fx.dither,
-          order:fx.order, values:fx.values};
+          order:fx.order, values:fx.values,
+          enabledB:fxB.enabled, valuesB:fxB.values, morphConfig,
+          pitchScenes, autoScenes};
 }
 function getU32(a,o){ return (a[o]|(a[o+1]<<8)|(a[o+2]<<16)|(a[o+3]<<24))>>>0; }
 
@@ -706,9 +1304,204 @@ function parseBackup(text){
   return {created:doc.created||null, records};
 }
 
+/* ---- preset / IR library (.flipside-library.json) ----
+ * A local, shareable collection, independent of any one pedal:
+ * preset entries carry the whole validated 768 B record, IR
+ * entries carry int16 taps (1..128, non-silent). The editor UI
+ * persists the same document in browser localStorage; exporting
+ * it is how a library moves between computers/people. Nothing
+ * here writes to a device by itself: applying an entry goes
+ * through SET_PRESET / IR_CHUNK+IR_COMMIT like every other write. */
+const LIBRARY_MAX_ENTRIES = 512;
+function libraryTags(tags){
+  const raw = Array.isArray(tags) ? tags :
+    String(tags||'').split(',');
+  const out=[];
+  for (const t of raw){
+    const clean=String(t).trim().toLowerCase().slice(0,32);
+    if (clean && !out.includes(clean)) out.push(clean);
+    if (out.length>=12) break;
+  }
+  return out;
+}
+function libraryId(kind,data){
+  return kind+'-'+crc32(data).toString(16).padStart(8,'0')+
+         '-'+data.length;
+}
+function tapsToBytes(taps){
+  const out=new Uint8Array(taps.length*2);
+  taps.forEach((x,i)=>putU16(out,2*i,x&0xFFFF));
+  return out;
+}
+function bytesToTaps(bytes){
+  if (!bytes.length || bytes.length%2 || bytes.length>2*IR_MAX_TAPS)
+    throw new Error('IR taps must be 1..'+IR_MAX_TAPS+' int16 values');
+  const taps=new Int16Array(bytes.length/2);
+  for (let i=0;i<taps.length;i++){
+    const x=bytes[2*i]|(bytes[2*i+1]<<8);
+    taps[i]=x&0x8000 ? x-0x10000 : x;
+  }
+  if (![...taps].some(x=>x!==0)) throw new Error('IR is silent');
+  return taps;
+}
+/* FLIR bank record (firmware ir_parse): "FLIR" ver1, len u16 at
+ * 6, taps at 16, crc32(first 528) at 528 (256 taps); legacy
+ * 128-tap records carry crc32(first 272) at 272. Len 0 = cleared. */
+function parseIrRecord(bytes){
+  if (bytes.length!==RECORD_SIZE) throw new Error('IR record not 768 B');
+  if (bytes[0]!==0x46||bytes[1]!==0x4C||bytes[2]!==0x49||bytes[3]!==0x52)
+    throw new Error('IR record magic not FLIR');
+  if (bytes[4]!==1) throw new Error('IR record version '+bytes[4]);
+  const len=getU16(bytes,6);
+  if (len>IR_MAX_TAPS) throw new Error('IR record len '+len);
+  if (getU32(bytes,528)!==crc32(bytes.subarray(0,528)) &&
+      !(len<=128 && getU32(bytes,272)===crc32(bytes.subarray(0,272))))
+    throw new Error('IR record CRC32 mismatch');
+  return len ? bytesToTaps(bytes.subarray(16,16+2*len))
+             : new Int16Array(0);
+}
+function buildIrRecord(taps){
+  const bytes=tapsToBytes(taps); /* validates 1..256, non-silent */
+  const out=new Uint8Array(RECORD_SIZE);
+  out.set([0x46,0x4C,0x49,0x52],0); /* FLIR */
+  out[4]=1; putU16(out,6,taps.length);
+  out.set(bytes,16);
+  putU32(out,528,crc32(out.subarray(0,528)));
+  return out;
+}
+function libraryEntry(kind,data,opts={}){
+  let name=String(opts.name||'').trim().slice(0,64), meta={};
+  if (kind==='preset'){
+    const parsed=parsePresetRecord(data); /* validates CRC/schema */
+    if (!name) name=parsed.name||'USER PRESET';
+    meta={schema:parsed.version};
+  } else if (kind==='ir'){
+    const taps=bytesToTaps(data);
+    if (!name) name='USER IR';
+    meta={taps:taps.length,sampleRate:SAMPLE_RATE};
+  } else throw new Error('library kind '+kind+' unsupported');
+  return {id:opts.id||libraryId(kind,data),kind,name,
+          tags:libraryTags(opts.tags),favorite:!!opts.favorite,
+          created:opts.created||new Date().toISOString(),
+          source:String(opts.source||'').slice(0,128),
+          crc32:crc32(data).toString(16).padStart(8,'0'),
+          data:bytesToB64(data),meta};
+}
+function libraryEntryFromPreset(record,opts){
+  return libraryEntry('preset',u8(record),opts);
+}
+function libraryEntryFromIr(taps,opts){
+  return libraryEntry('ir',tapsToBytes(taps),opts);
+}
+function libraryEntryData(entry){
+  const data=b64ToBytes(entry.data);
+  const crc=crc32(data).toString(16).padStart(8,'0');
+  if (entry.crc32 && entry.crc32.toLowerCase()!==crc)
+    throw new Error('library entry '+entry.name+' CRC32 mismatch');
+  /* Re-validate the payload shape, not just the CRC. */
+  if (entry.kind==='preset') parsePresetRecord(data);
+  else if (entry.kind==='ir') bytesToTaps(data);
+  else throw new Error('library kind '+entry.kind+' unsupported');
+  return data;
+}
+function serializeLibrary(entries,createdIso){
+  if (entries.length>LIBRARY_MAX_ENTRIES)
+    throw new Error('library holds at most '+LIBRARY_MAX_ENTRIES);
+  const seen=new Set();
+  for (const e of entries){
+    libraryEntryData(e);
+    if (seen.has(e.id)) throw new Error('duplicate library id '+e.id);
+    seen.add(e.id);
+  }
+  return JSON.stringify({format:'flipside-library',version:1,
+    created:createdIso||new Date().toISOString(),
+    note:'FLIPSIDE preset/IR library. Presets are whole 768 B '+
+         'records; IRs are int16 taps at 44118 Hz (max 256).',
+    entries},null,1);
+}
+function parseLibrary(text){
+  let doc;
+  try{ doc=JSON.parse(text); }
+  catch(e){ throw new Error('library file is not JSON'); }
+  if (!doc || doc.format!=='flipside-library')
+    throw new Error('not a flipside-library file');
+  if (doc.version!==1)
+    throw new Error('library version '+doc.version+' unsupported (want 1)');
+  if (!Array.isArray(doc.entries))
+    throw new Error('library has no entries array');
+  if (doc.entries.length>LIBRARY_MAX_ENTRIES)
+    throw new Error('library holds at most '+LIBRARY_MAX_ENTRIES);
+  const seen=new Set(), entries=[];
+  for (const raw of doc.entries){
+    if (!raw || !['preset','ir'].includes(raw.kind) || !raw.data)
+      throw new Error('bad library entry');
+    const data=b64ToBytes(raw.data);
+    const entry=libraryEntry(raw.kind,data,raw);
+    if (raw.crc32 && raw.crc32.toLowerCase()!==entry.crc32)
+      throw new Error('library entry '+entry.name+' CRC32 mismatch');
+    if (seen.has(entry.id))
+      throw new Error('duplicate library id '+entry.id);
+    seen.add(entry.id); entries.push(entry);
+  }
+  return {created:doc.created||null,entries};
+}
+/* Merge incoming into existing by id; existing wins (so local
+ * tags/favorites survive re-importing the same file). Returns
+ * {entries, added, skipped}. */
+function mergeLibrary(existing,incoming){
+  const byId=new Map(existing.map(e=>[e.id,e]));
+  let added=0,skipped=0;
+  for (const e of incoming){
+    if (byId.has(e.id)){ skipped++; continue; }
+    if (byId.size>=LIBRARY_MAX_ENTRIES)
+      throw new Error('library holds at most '+LIBRARY_MAX_ENTRIES);
+    byId.set(e.id,e); added++;
+  }
+  return {entries:[...byId.values()],added,skipped};
+}
+function searchLibrary(entries,query,kind){
+  const terms=String(query||'').toLowerCase().split(/\s+/)
+    .filter(Boolean);
+  return entries.filter(e=>{
+    if (kind && kind!=='all' && e.kind!==kind) return false;
+    const hay=(e.name+' '+e.kind+' '+e.tags.join(' ')+' '+
+               e.source).toLowerCase();
+    return terms.every(t=>t==='fav' ? e.favorite : hay.includes(t));
+  }).sort((a,b)=>(b.favorite-a.favorite)||
+                 a.name.localeCompare(b.name));
+}
+/* Every present, valid preset + the user IR from a parsed
+ * backup become library entries; corrupt (present=2) records
+ * and absent slots are reported, never silently imported. */
+function libraryFromBackup(parsed,source){
+  const entries=[], seen=new Set(); let skipped=0;
+  const push=(entry)=>{
+    if (seen.has(entry.id)){ skipped++; return; }
+    seen.add(entry.id); entries.push(entry);
+  };
+  for (const r of parsed.records){
+    if (r.present!==1 || !r.data){ if (r.kind<PRESET_COUNT||r.kind===83) skipped++; continue; }
+    try{
+      if (r.kind<PRESET_COUNT)
+        push(libraryEntryFromPreset(r.data,
+          {source:(source||'backup')+' '+BACKUP_KIND_LABEL(r.kind),
+           tags:['backup']}));
+      else if (r.kind===83){
+        const taps=parseIrRecord(r.data);
+        if (taps.length)
+          push(libraryEntryFromIr(taps,
+            {name:'BACKUP IR',source:source||'backup',
+             tags:['backup']}));
+        else skipped++;
+      }
+    }catch(e){ skipped++; }
+  }
+  return {entries,skipped};
+}
+
 /* ---- WAV -> user IR taps ---- */
 /* Parse RIFF/WAVE PCM16/24/32 or float32, downmix, linear-resample
- * to 44118 Hz, keep first 128 taps, peak-normalise to 0.89.
+ * to 44118 Hz, keep first 256 taps, peak-normalise to 0.89.
  * Throws on anything it cannot honestly convert. */
 function wavToIr(buffer){
   const v = new DataView(buffer);
@@ -783,6 +1576,584 @@ function irChunkPayloads(taps){
   return out;
 }
 
+
+/* ---- NAM A2-Lite dedicated mode (firmware/include/flip_nam.h,
+ * docs/nam-a2lite.md; mirror of tools/nam_convert.py) ----
+ * Accepted subset: a plain WaveNet leaf with exactly 1871
+ * weights matching the A2-Lite shape, or a SlimmableContainer
+ * (the usual A2 file) containing such a leaf. Everything else
+ * is rejected with the reason. Quantization is per-group
+ * exponents: value = q/2048 * 2^e, |q| <= 4095 (2047 for the
+ * k=15 conv groups); biases are Q11. */
+const NAM_WEIGHTS = 1871, NAM_GROUPS = 72, NAM_HEADER = 136;
+const NAM_BINARY_SIZE = NAM_HEADER + 2 * NAM_WEIGHTS;
+const NAM_KERNEL = [...Array(14).fill(6),15,15,...Array(7).fill(6)];
+const NAM_STACK_DIL = [[1,3,7,17,41,101,239],[1,3,7,17,41,101,239],
+                       [1,13],[1,3,7,17,41,101,239]];
+const NAM_STACK_KERN = [6,6,15,6];
+const NAM_W_HEAD = 1821;
+function namLayerOffset(layer){
+  let off = 3;
+  for (let i = 0; i < layer; i++) off += 9 * NAM_KERNEL[i] + 18;
+  return off;
+}
+function namCheckConfig(config){
+  if (!config || typeof config !== 'object') return;
+  const stacks = config.layers_configs || config.layers;
+  if (Array.isArray(stacks) && stacks.length){
+    if (stacks.length !== 4)
+      throw new Error('config has '+stacks.length+
+        ' layer stacks, A2-Lite has 4');
+    stacks.forEach((st,i)=>{
+      if (!st || typeof st !== 'object') return;
+      if (st.channels !== undefined && st.channels !== 3)
+        throw new Error('stack '+i+' channels='+st.channels+
+          ', A2-Lite is 3 (A2-Full or standard NAM)');
+      if (st.dilations !== undefined &&
+          JSON.stringify(st.dilations) !==
+            JSON.stringify(NAM_STACK_DIL[i]))
+        throw new Error('stack '+i+' dilations '+st.dilations+
+          ' != A2-Lite '+NAM_STACK_DIL[i]);
+      const kern = st.kernel_size !== undefined ? st.kernel_size
+        : st.kernel_sizes;
+      if (kern !== undefined){
+        const got = Array.isArray(kern) ? kern[0] : kern;
+        if (got !== NAM_STACK_KERN[i])
+          throw new Error('stack '+i+' kernel '+kern+
+            ' != A2-Lite '+NAM_STACK_KERN[i]);
+      }
+      if (st.activation !== undefined){
+        const name = typeof st.activation === 'object'
+          ? st.activation.type : st.activation;
+        if (typeof name === 'string' &&
+            !['leakyrelu','leaky_relu'].includes(name.toLowerCase()))
+          throw new Error('stack '+i+' activation '+name+
+            ' != LeakyReLU');
+      }
+      if (st.gated) throw new Error('stack '+i+' is gated; unsupported');
+      for (const key of ['film','condition_dsp','groups'])
+        if (st[key]) throw new Error('stack '+i+' uses '+key+
+          '; unsupported');
+    });
+  }
+  if (config.head && typeof config.head === 'object'){
+    const ks = config.head.kernel_sizes || config.head.kernel_size;
+    if (ks !== undefined){
+      const got = Array.isArray(ks) ? ks[0] : ks;
+      if (got !== 16) throw new Error('head kernel '+ks+' != 16');
+    }
+  }
+}
+function namFindLeaf(model){
+  if (!model || typeof model !== 'object')
+    throw new Error('top level is not a JSON object');
+  const arch = model.architecture;
+  const children = model.config && model.config.models;
+  if (arch === 'SlimmableContainer' ||
+      (arch !== 'WaveNet' && Array.isArray(children))){
+    if (!Array.isArray(children) || !children.length)
+      throw new Error('container without config.models');
+    const errors = [];
+    for (const child of children){
+      try{ return namFindLeaf(child); }
+      catch(e){ errors.push(e.message); }
+    }
+    throw new Error('no A2-Lite (1871-weight WaveNet) leaf in '+
+      'container: '+errors.join('; '));
+  }
+  if (arch === 'Sequential')
+    throw new Error('Sequential models are not supported '+
+      '(single A2-Lite WaveNet only)');
+  if (arch !== 'WaveNet')
+    throw new Error('architecture '+arch+' is not WaveNet; '+
+      'only the A2-Lite WaveNet subset is supported');
+  const w = model.weights;
+  if (!Array.isArray(w)) throw new Error('weights is not a list');
+  if (w.length !== NAM_WEIGHTS)
+    throw new Error(w.length+' weights, A2-Lite has '+
+      NAM_WEIGHTS+' (A2-Full/standard NAM do not fit)');
+  for (const v of w)
+    if (typeof v !== 'number' || !Number.isFinite(v))
+      throw new Error('weights contain a non-finite value');
+  namCheckConfig(model.config);
+  return model;
+}
+/* Parse .nam JSON text -> {weights, sampleRate, name, loudness}. */
+function parseNamFile(text){
+  let model;
+  try{ model = JSON.parse(text); }
+  catch(e){ throw new Error('not valid JSON: '+e.message); }
+  const leaf = namFindLeaf(model);
+  const meta = Object.assign({}, leaf.metadata || {},
+                             model.metadata || {});
+  const sr = leaf.sample_rate !== undefined ? leaf.sample_rate
+    : (model.sample_rate !== undefined ? model.sample_rate : 48000);
+  return {weights: leaf.weights.map(Number),
+          sampleRate: Math.round(Number(sr)),
+          name: String(meta.name || 'NAM MODEL'),
+          loudness: meta.loudness};
+}
+function namGroups(){
+  const groups = [{start:0,count:3,qmax:4095}];
+  for (let layer = 0; layer < 23; layer++){
+    const base = namLayerOffset(layer), k = NAM_KERNEL[layer];
+    groups.push({start:base,count:9*k,qmax:k===15?2047:4095});
+    groups.push({start:base+9*k+3,count:3,qmax:4095});
+    groups.push({start:base+9*k+6,count:9,qmax:4095});
+  }
+  groups.push({start:NAM_W_HEAD,count:48,qmax:4095});
+  groups.push({start:NAM_W_HEAD+49,count:1,qmax:4095});
+  return groups;
+}
+/* Parsed model -> {binary FNM1 Uint8Array, clipped, outputGain}. */
+function namToBinary(parsed, opts){
+  opts = opts || {};
+  const w = parsed.weights;
+  const q = new Int16Array(NAM_WEIGHTS);
+  const exponents = new Int8Array(NAM_GROUPS);
+  const inGroup = new Array(NAM_WEIGHTS).fill(false);
+  let clipped = 0;
+  namGroups().forEach((g,gi)=>{
+    let peak = 0;
+    for (let i = 0; i < g.count; i++){
+      peak = Math.max(peak, Math.abs(w[g.start+i]));
+      inGroup[g.start+i] = true;
+    }
+    if (!peak) return;
+    let e = Math.ceil(Math.log2(peak * 2048 / g.qmax));
+    e = Math.max(-8, Math.min(8, e));
+    exponents[gi] = e;
+    const scale = 2048 / Math.pow(2, e);
+    for (let i = 0; i < g.count; i++){
+      let v = Math.round(w[g.start+i] * scale);
+      if (v > g.qmax || v < -g.qmax){
+        clipped++; v = Math.max(-g.qmax, Math.min(g.qmax, v));
+      }
+      q[g.start+i] = v;
+    }
+  });
+  for (let i = 0; i < NAM_WEIGHTS; i++){
+    if (inGroup[i]) continue;
+    let v = Math.round(w[i] * 2048); /* bias Q11 */
+    if (v > 32767 || v < -32768){
+      clipped++; v = Math.max(-32768, Math.min(32767, v));
+    }
+    q[i] = v;
+  }
+  let outputGain = opts.outputGain;
+  if (outputGain === undefined){
+    outputGain = 100;
+    if (typeof parsed.loudness === 'number' &&
+        Number.isFinite(parsed.loudness))
+      outputGain = Math.round(Math.max(25, Math.min(300,
+        100 * Math.pow(10, (-18 - parsed.loudness) / 20))));
+  }
+  const clampGain = (v)=>Math.max(10, Math.min(400, Math.round(v)));
+  const buf = new Uint8Array(NAM_BINARY_SIZE);
+  buf.set([0x46,0x4E,0x4D,0x31],0); /* FNM1 */
+  buf[4] = 1; buf[5] = opts.synthetic ? 1 : 0;
+  putU32(buf,6,parsed.sampleRate);
+  putU16(buf,10,NAM_WEIGHTS);
+  putU16(buf,12,clampGain(opts.inputGain===undefined?100:opts.inputGain));
+  putU16(buf,14,clampGain(outputGain));
+  const name = String(opts.name || parsed.name || 'NAM MODEL')
+    .replace(/[^\x20-\x7E]/g,'?').slice(0,24);
+  for (let i = 0; i < name.length; i++) buf[16+i] = name.charCodeAt(i);
+  for (let g = 0; g < NAM_GROUPS; g++) buf[40+g] = exponents[g] & 0xFF;
+  for (let i = 0; i < NAM_WEIGHTS; i++)
+    putU16(buf,NAM_HEADER+2*i,q[i]&0xFFFF);
+  const joined = new Uint8Array(132 + 2 * NAM_WEIGHTS);
+  joined.set(buf.subarray(0,132),0);
+  joined.set(buf.subarray(NAM_HEADER),132);
+  putU32(buf,132,crc32(joined));
+  return {binary:buf, clipped, outputGain:clampGain(outputGain),
+          name};
+}
+/* NAM_CHUNK payloads: [offset u16, count u8, bytes...]. */
+function namChunkPayloads(binary){
+  const out = [];
+  for (let off = 0; off < binary.length; off += 200){
+    const n = Math.min(200, binary.length - off);
+    const p = new Uint8Array(3 + n);
+    putU16(p,0,off); p[2] = n;
+    p.set(binary.subarray(off,off+n),3);
+    out.push(p);
+  }
+  return out;
+}
+/* GET_NAM status payload (41 B; byte 40 = inchain, appended). */
+function parseNamStatus(p){
+  if (!p || p.length < 40) throw new Error('short GET_NAM reply');
+  let name = '';
+  for (let i = 0; i < 24 && p[12+i]; i++)
+    name += String.fromCharCode(p[12+i]);
+  return {dedicated:p[0]!==0, inchain:p.length>40&&p[40]!==0,
+          loaded:p[1]!==0,
+          synthetic:p[2]!==0, persisted:p[3]!==0,
+          inputGain:getU16(p,4), outputGain:getU16(p,6),
+          sampleRate:getU32(p,8), name, samples:getU32(p,36)};
+}
+const NAM_SUBOP = {OFF:0, ON:1, SYNTHETIC:2, CLEAR:3,
+                   INPUT_GAIN:4, OUTPUT_GAIN:5,
+                   INCHAIN:6, SYNTHETIC_INCHAIN:7};
+
+/* ---- morph / footswitch payloads ---- */
+/* GET_MORPH reply (11 B): heard permille, commanded target, mode,
+ * then the persisted morph settings and the tempo auto uses. */
+function parseMorphPayload(p){
+  if (!p || p.length < 11) throw new Error('short GET_MORPH reply');
+  const m = {permille:getU16(p,0), target:getU16(p,2), mode:p[4],
+          modeName:MORPH_MODE_NAMES[p[4]] || ('MODE '+p[4]),
+          morphCc:p[5], rampMs:getU16(p,6), autoBars:p[8],
+          bpm:getU16(p,9),
+          /* Block-3 appends; short (older firmware) replies
+           * default like a migrated record. */
+          morphConfig:defaultMorphConfig(), activeScene:0};
+  if (p.length >= 28){
+    m.morphConfig = sanitizeMorphConfig({
+      blockMask:getU16(p,11), amounts:[...p.subarray(13,22)],
+      sceneTargets:[...p.subarray(22,26)],
+      sceneTargetEnabled:p[26]});
+    m.activeScene = p[27];
+  }
+  return m;
+}
+/* GET_FOOTSWITCH reply: 7 B legacy, 15 B +hold/calibration,
+ * 19 B +morph fields. Short replies default the appended fields,
+ * exactly like the firmware record loader. */
+function parseFootswitchPayload(p){
+  if (!p || p.length < 7) throw new Error('short GET_FOOTSWITCH reply');
+  const cfg = {actions:[...p.subarray(0,4)], exprCc:p[4],
+               exprPid:getU16(p,5), holdActions:[0,0,0,0],
+               exprMin:0, exprMax:127, exprCurve:0,
+               morphCc:MORPH_DEFAULTS.morphCc,
+               morphRampMs:MORPH_DEFAULTS.rampMs,
+               morphAutoBars:MORPH_DEFAULTS.autoBars,
+               doubleActions:[0,0,0,0], switchCc:[20,21,22,23],
+               learn:Array.from({length:8},
+                 ()=>({cc:0xFF,pid:0xFFFF}))};
+  if (p.length >= 15){
+    cfg.holdActions = [...p.subarray(7,11)];
+    cfg.exprMin = p[11]; cfg.exprMax = p[12]; cfg.exprCurve = p[13];
+  }
+  if (p.length >= 19){
+    cfg.morphCc = p[15]; cfg.morphRampMs = getU16(p,16);
+    cfg.morphAutoBars = p[18];
+  }
+  if (p.length >= 27){
+    cfg.doubleActions = [...p.subarray(19,23)];
+    cfg.switchCc = [...p.subarray(23,27)];
+  }
+  if (p.length >= 51)
+    cfg.learn = Array.from({length:8},(_,i)=>
+      ({cc:p[27+3*i], pid:getU16(p,28+3*i)}));
+  return cfg;
+}
+/* SET_FOOTSWITCH 19 B form. Callers changing only tap actions /
+ * expression should send the legacy 7 B form instead (the firmware
+ * then keeps hold/calibration/morph), which EditorClient does when
+ * no appended field is present in cfg. */
+function buildFootswitchPayload(cfg){
+  const p = new Uint8Array(51);
+  p.set(cfg.actions.slice(0,4),0); p[4] = cfg.exprCc;
+  putU16(p,5,cfg.exprPid);
+  p.set((cfg.holdActions||[0,0,0,0]).slice(0,4),7);
+  p[11] = cfg.exprMin===undefined?0:cfg.exprMin;
+  p[12] = cfg.exprMax===undefined?127:cfg.exprMax;
+  p[13] = cfg.exprCurve||0; p[14] = 0;
+  p[15] = cfg.morphCc===undefined?MORPH_DEFAULTS.morphCc:cfg.morphCc;
+  putU16(p,16,cfg.morphRampMs===undefined
+    ? MORPH_DEFAULTS.rampMs : cfg.morphRampMs);
+  p[18] = cfg.morphAutoBars===undefined
+    ? MORPH_DEFAULTS.autoBars : cfg.morphAutoBars;
+  p.set((cfg.doubleActions||[0,0,0,0]).slice(0,4),19);
+  p.set((cfg.switchCc||[20,21,22,23]).slice(0,4),23);
+  const learn=cfg.learn||[];
+  for (let i=0;i<8;i++){
+    const b=learn[i]||{cc:0xFF,pid:0xFFFF};
+    p[27+3*i]=b.cc===undefined?0xFF:b.cc;
+    putU16(p,28+3*i,b.pid===undefined?0xFFFF:b.pid);
+  }
+  return p;
+}
+
+/* ---- looper (firmware/include/flip_tools.h, docs/looper.md) ----
+ * GET_LOOP/SET_LOOP reply 32 B; SET_LOOP [subop, value u32];
+ * LOOP_CHUNK moves stored mu-law bytes (<=240 B/chunk). Loop
+ * audio persists as a .flloop file here, not in pedal flash:
+ * "FLLP" | ver=1 | mode | quant | speed | reverse | sig |
+ * bpm u16 | stored_samples u32 | crc32 u32 | bytes... */
+const LOOP_MODES = ['HI 3S','LONG 6S','XL 12S'];
+const LOOP_QUANTS = ['OFF','BEAT','BAR'];
+const LOOP_STATES = ['STOP','REC','PLAY','OVERDUB'];
+const LOOP_MAX_SAMPLES = 3 * 44118;
+const LOOP_CHUNK = 240;
+const LOOP_SUBOP = {TRANSPORT:0, STOP_CLEAR:1, UNDO:2, REDO:3,
+  CLEAR:4, MODE:5, QUANT:6, SPEED:7, REVERSE:8, BPM:9, SIG:10,
+  IMPORT_BEGIN:11, IMPORT_COMMIT:12};
+function parseLoopStatus(p){
+  if (!p || p.length < 32) throw new Error('short GET_LOOP reply');
+  return {state:p[0], stateName:LOOP_STATES[p[0]]||('STATE '+p[0]),
+          mode:p[1], modeName:LOOP_MODES[p[1]]||('MODE '+p[1]),
+          quant:p[2], quantName:LOOP_QUANTS[p[2]]||('Q '+p[2]),
+          pending:p[3], speed:p[4], reverse:p[5]!==0,
+          undo:p[6]!==0, redo:p[7]!==0, bpm:getU16(p,8), sig:p[10],
+          storedSamples:getU32(p,12), lengthMs:getU32(p,16),
+          maxMs:getU32(p,20), barsX100:getU16(p,24), posPct:p[26],
+          crc32:getU32(p,28)};
+}
+function buildLoopSetPayload(subop, value){
+  const p = new Uint8Array(5);
+  p[0] = subop; putU32(p,1,(value||0)>>>0);
+  return p;
+}
+function loopFileEncode(status, bytes){
+  const out = new Uint8Array(20 + bytes.length);
+  out.set([0x46,0x4C,0x4C,0x50],0); /* FLLP */
+  out[4]=1; out[5]=status.mode; out[6]=status.quant;
+  out[7]=status.speed; out[8]=status.reverse?1:0;
+  out[9]=status.sig; putU16(out,10,status.bpm);
+  putU32(out,12,bytes.length); putU32(out,16,crc32(bytes));
+  out.set(bytes,20);
+  return out;
+}
+function loopFileDecode(data){
+  const b = u8(data);
+  if (b.length < 20 || b[0]!==0x46 || b[1]!==0x4C ||
+      b[2]!==0x4C || b[3]!==0x50 || b[4]!==1)
+    throw new Error('not a .flloop file (bad magic/version)');
+  const meta = {mode:b[5], quant:b[6], speed:b[7],
+                reverse:b[8]!==0, sig:b[9], bpm:getU16(b,10),
+                storedSamples:getU32(b,12), crc32:getU32(b,16)};
+  if (meta.mode>=3 || meta.quant>=3 || meta.speed<50 ||
+      meta.speed>150 || meta.sig<1 || meta.sig>12 ||
+      meta.bpm<40 || meta.bpm>240 ||
+      meta.storedSamples>LOOP_MAX_SAMPLES ||
+      b.length < 20 + meta.storedSamples)
+    throw new Error('.flloop metadata out of range');
+  const bytes = b.subarray(20, 20 + meta.storedSamples);
+  if (crc32(bytes) !== meta.crc32)
+    throw new Error('.flloop CRC32 mismatch');
+  return {...meta, bytes:Uint8Array.from(bytes)};
+}
+
+/* ---- drums (firmware/include/flip_tools.h, docs/drums.md) ----
+ * GET_DRUM/SET_DRUM reply 16 B; SET_DRUM [subop, value u16]. */
+const DRUM_PATTERNS = ['ROCK','POP','FUNK','METAL',
+                       'BALLAD','REGGAE','BOSSA','SHUFFLE'];
+const DRUM_SUBOP = {TOGGLE:0, PLAYING:1, PATTERN:2, LEVEL:3,
+  SWING:4, FILL:5, BPM:6, SIG:7};
+function parseDrumStatus(p){
+  if (!p || p.length < 16) throw new Error('short GET_DRUM reply');
+  return {playing:p[0]!==0, armed:p[1]!==0,
+          pattern:p[2], patternName:DRUM_PATTERNS[p[2]]||('PAT '+p[2]),
+          level:p[3], swing:p[4], fill:p[5]!==0, step:p[6],
+          sig:p[7], bpm:getU16(p,8), bar:getU32(p,10),
+          patternCount:p[14]};
+}
+function buildDrumSetPayload(subop, value){
+  const p = new Uint8Array(3);
+  p[0] = subop; putU16(p,1,value||0);
+  return p;
+}
+
+/* ---- KEYS synth (firmware/include/flip_keys.h, docs/keys.md) ----
+ * GET_KEYS/SET_KEYS reply 22 B (first 18 legacy);
+ * SET_KEYS [subop, value u16]. */
+const KEYS_TIMBRES = ['EP TINE','EP SOFT','DX BELL','ORGAN','PAD',
+                      'STRINGS','BASS','PLUCK','LEAD','GRAND',
+                      'UPRIGHT','MARIMBA','FLUTE','CHOIR'];
+const KEYS_SOURCES = ['NONE','MANUAL','BLE','USB'];
+const KEYS_MODES = ['SINGLE','SPLIT','LAYER'];
+const KEYS_ARP_MODES = ['UP','DOWN','UP-DN','RAND','PLAYED'];
+const KEYS_DIVS = ['1/4','1/8','1/8T','1/16','1/16T','1/32'];
+const KEYS_SUBOP = {TIMBRE_A:0, TIMBRE_B:1, MODE:2, SPLIT:3,
+  BALANCE:4, LEVEL:5, ARP_ON:6, ARP_MODE:7, ARP_DIV:8,
+  ARP_GATE:9, ARP_OCT:10, BPM:11, ARP_TOGGLE:12, NEXT_TIMBRE:13,
+  DEDICATED:14, AUTO_ENTER:15};
+function parseKeysStatus(p){
+  if (!p || p.length < 18) throw new Error('short GET_KEYS reply');
+  return {timbreA:p[0], timbreAName:KEYS_TIMBRES[p[0]]||('T'+p[0]),
+          timbreB:p[1], timbreBName:KEYS_TIMBRES[p[1]]||('T'+p[1]),
+          mode:p[2], modeName:KEYS_MODES[p[2]]||('M'+p[2]),
+          split:p[3], balance:p[4], level:p[5],
+          arpOn:p[6]!==0, arpMode:p[7],
+          arpModeName:KEYS_ARP_MODES[p[7]]||('A'+p[7]),
+          arpDiv:p[8], arpDivName:KEYS_DIVS[p[8]]||('D'+p[8]),
+          arpGate:p[9], arpOct:p[10], active:p[11], held:p[12],
+          arpStep:p[13], bpm:getU16(p,14),
+          arpNote:p[16]===255?-1:p[16], arpSteps:p[17],
+          dedicated:p.length>18&&p[18]!==0,
+          autoEnter:p.length>19?p[19]!==0:true,
+          source:p.length>20?p[20]:0,
+          sourceName:KEYS_SOURCES[p[20]]||'NONE',
+          controllers:p.length>21?p[21]:0};
+}
+function buildKeysSetPayload(subop, value){
+  const p = new Uint8Array(3);
+  p[0] = subop; putU16(p,1,value||0);
+  return p;
+}
+
+
+/* ---- device status / battery (GET_DEVICE_STATUS, 20 B) ----
+ * percent is -1 until battery calibration is verified on the
+ * pedal; estPercent is the labelled stock-scale estimate.
+ * batteryLabel keeps the honesty label attached, like the
+ * pedal UI ("~70% EST", never a bare fake percent). */
+const BATTERY_ZONES=['UNKNOWN','RED','NORMAL','FULL'];
+const BATTERY_CONF=['NONE','LOW','VERIFIED'];
+const BATTERY_STATES=['UNKNOWN','CRITICAL','LOW','NORMAL','FULL'];
+function parseDeviceStatus(p){
+  if (!p || p.length < 20) throw new Error('short GET_DEVICE_STATUS reply');
+  const i16=(o)=>{const v=getU16(p,o);return v&0x8000?v-0x10000:v;};
+  const st={percent:i16(0), estPercent:i16(2), zone:p[4],
+    zoneName:BATTERY_ZONES[p[4]]||('ZONE '+p[4]),
+    confidence:p[5], confidenceName:BATTERY_CONF[p[5]]||('CONF '+p[5]),
+    state:p[6], stateName:BATTERY_STATES[p[6]]||('STATE '+p[6]),
+    safeMode:p[7]!==0, slot:p[8], bootFailStreak:p[9],
+    usbCaptureMode:p[10], cpuPermille:getU16(p,12),
+    cpuPeakPermille:getU16(p,14), batteryRaw:getU16(p,16),
+    fillPermille:i16(18)};
+  st.batteryLabel = st.percent>=0 ? st.percent+'%'
+    : st.estPercent>=0 ? '~'+st.estPercent+'% EST' : '--%';
+  return st;
+}
+
+/* ---- preset share bundle (.flipside-bundle.json) ----
+ * One shareable file carrying a whole preset record plus the
+ * NAM capture (FNM1 binary) and/or user IR it was dialled
+ * with, each CRC32-checked. Applying goes through the normal
+ * protocol writes (SET_PRESET / NAM upload / IR upload);
+ * nothing here flashes firmware. */
+function validateNamBinary(binary){
+  const b=u8(binary);
+  if (b.length!==NAM_BINARY_SIZE ||
+      b[0]!==0x46||b[1]!==0x4E||b[2]!==0x4D||b[3]!==0x31)
+    throw new Error('NAM binary is not FNM1 ('+b.length+' B)');
+  const joined=new Uint8Array(132+2*NAM_WEIGHTS);
+  joined.set(b.subarray(0,132),0);
+  joined.set(b.subarray(NAM_HEADER),132);
+  if (getU32(b,132)!==crc32(joined))
+    throw new Error('NAM binary CRC32 mismatch');
+  return b;
+}
+function serializeBundle({name,presetRecord,namBinary,irTaps,created}){
+  if (!presetRecord) throw new Error('bundle needs a preset record');
+  const rec=u8(presetRecord);
+  const parsed=parsePresetRecord(rec); /* validates */
+  const doc={format:'flipside-bundle',version:1,
+    created:created||new Date().toISOString(),
+    name:String(name||parsed.name||'USER PRESET').slice(0,64),
+    note:'FLIPSIDE preset share bundle: preset record + optional '+
+         'NAM A2-Lite capture (FNM1) + optional user IR taps.',
+    preset:{crc32:crc32(rec).toString(16).padStart(8,'0'),
+            data:bytesToB64(rec)},
+    nam:null, ir:null};
+  if (namBinary){
+    const b=validateNamBinary(namBinary);
+    doc.nam={crc32:crc32(b).toString(16).padStart(8,'0'),
+             data:bytesToB64(b)};
+  }
+  if (irTaps && irTaps.length){
+    const b=tapsToBytes(irTaps); bytesToTaps(b); /* validates */
+    doc.ir={taps:irTaps.length,
+            crc32:crc32(b).toString(16).padStart(8,'0'),
+            data:bytesToB64(b)};
+  }
+  return JSON.stringify(doc,null,1);
+}
+function parseBundle(text){
+  let doc;
+  try{ doc=JSON.parse(text); }
+  catch(e){ throw new Error('bundle file is not JSON'); }
+  if (!doc || doc.format!=='flipside-bundle')
+    throw new Error('not a flipside-bundle file');
+  if (doc.version!==1)
+    throw new Error('bundle version '+doc.version+' unsupported (want 1)');
+  if (!doc.preset || !doc.preset.data)
+    throw new Error('bundle has no preset');
+  const part=(obj,label)=>{
+    if (!obj) return null;
+    const data=b64ToBytes(obj.data);
+    const crc=crc32(data).toString(16).padStart(8,'0');
+    if (obj.crc32 && obj.crc32.toLowerCase()!==crc)
+      throw new Error('bundle '+label+' CRC32 mismatch');
+    return data;
+  };
+  const presetRecord=part(doc.preset,'preset');
+  const parsed=parsePresetRecord(presetRecord);
+  const namBinary=doc.nam?validateNamBinary(part(doc.nam,'nam')):null;
+  const irBytes=doc.ir?part(doc.ir,'ir'):null;
+  const irTaps=irBytes?bytesToTaps(irBytes):null;
+  return {name:String(doc.name||parsed.name||'USER PRESET'),
+          created:doc.created||null, presetRecord, parsed,
+          namBinary, irTaps};
+}
+
+/* ---- editor undo/redo (parameter edits) ----
+ * Bounded stack of {pid,before,after}; consecutive edits of
+ * the same PID coalesce (slider drag = one undo step). The
+ * UI applies undo/redo through SET_PARAM like any edit. */
+class UndoStack {
+  constructor(limit){ this.limit=limit||100; this.done=[]; this.undone=[]; }
+  push(pid,before,after){
+    if (before===after) return;
+    const top=this.done[this.done.length-1];
+    if (top && top.pid===pid) top.after=after;
+    else this.done.push({pid,before,after});
+    if (this.done.length>this.limit) this.done.shift();
+    this.undone.length=0;
+  }
+  undo(){ const e=this.done.pop(); if(e) this.undone.push(e);
+          return e?{pid:e.pid,value:e.before}:null; }
+  redo(){ const e=this.undone.pop(); if(e) this.done.push(e);
+          return e?{pid:e.pid,value:e.after}:null; }
+  get canUndo(){ return this.done.length>0; }
+  get canRedo(){ return this.undone.length>0; }
+  clear(){ this.done.length=0; this.undone.length=0; }
+}
+
+/* ---- copyable diagnostics ----
+ * Plain-text snapshot for bug reports: transport, preset,
+ * device status/battery, NAM, footswitch/learn map, values.
+ * No secrets exist in this protocol; nothing here is a
+ * credential. */
+function buildDiagnostics(info){
+  const lines=['FLIPSIDE editor diagnostics',
+    'created: '+(info.created||new Date().toISOString()),
+    'transport: '+(info.transport||'none')];
+  if (info.preset)
+    lines.push('preset: P'+String(info.preset.slot+1).padStart(2,'0')+
+      ' '+info.preset.name+(info.preset.dirty?' (dirty)':''));
+  const d=info.deviceStatus;
+  if (d) lines.push('battery: '+d.batteryLabel+' zone='+d.zoneName+
+    ' conf='+d.confidenceName+' raw='+d.batteryRaw,
+    'cpu: '+(d.cpuPermille/10)+'% peak '+(d.cpuPeakPermille/10)+'%'+
+    ' safeMode='+d.safeMode+' bootFailStreak='+d.bootFailStreak+
+    ' usbCapture='+d.usbCaptureMode);
+  if (info.namStatus) lines.push('nam: loaded='+info.namStatus.loaded+
+    ' dedicated='+info.namStatus.dedicated+' name='+
+    (info.namStatus.name||'-'));
+  if (info.foot){
+    const f=info.foot;
+    lines.push('footswitch: tap='+f.actions.map(a=>FOOT_ACTIONS[a]).join('/')+
+      ' hold='+f.holdActions.map(a=>FOOT_ACTIONS[a]).join('/')+
+      ' double='+(f.doubleActions||[]).map(a=>FOOT_ACTIONS[a]).join('/')+
+      ' switchCc='+(f.switchCc||[]).join(',')+
+      ' exprCc='+f.exprCc+' exprPid='+f.exprPid);
+    const learn=(f.learn||[]).filter(b=>b.cc!==0xFF);
+    if (learn.length) lines.push('midi learn: '+
+      learn.map(b=>'CC'+b.cc+'->'+(PARAMS[b.pid]?PARAMS[b.pid].name:b.pid))
+           .join(' '));
+  }
+  if (info.values) lines.push('values: '+
+    PARAMS.map(p=>p.name+'='+info.values[p.pid]).join(' '));
+  if (info.logTail && info.logTail.length)
+    lines.push('log tail:', ...info.logTail.slice(-20));
+  return lines.join('\n');
+}
+
 /* ---- Mock device: faithful in-page editor-protocol loopback ----
  * Mirrors flip_app_editor_handle semantics (clamping, error replies,
  * chunk sessions, per-record restore atomicity, absent-preset skip)
@@ -804,9 +2175,51 @@ class MockDevice {
     this.values[24]=35;
     this.eq = {enabled:false, gains:[0,0,0,0,0]}; /* half-dB */
     this.setlist = {count:4,pos:0,active:false,entries:[0,1,2,3]};
-    this.foot = {actions:[1,2,5,6], exprCc:11, exprPid:16};
+    this.foot = {actions:[1,2,5,6], exprCc:11, exprPid:16,
+                 holdActions:[0,0,0,0], exprMin:0, exprMax:127,
+                 exprCurve:0, morphCc:MORPH_DEFAULTS.morphCc,
+                 morphRampMs:MORPH_DEFAULTS.rampMs,
+                 morphAutoBars:MORPH_DEFAULTS.autoBars,
+                 doubleActions:[0,0,0,0], switchCc:[20,21,22,23],
+                 learn:Array.from({length:8},
+                   ()=>({cc:0xFF,pid:0xFFFF}))};
+    /* Morph runtime state (never persisted): heard permille chases
+     * the commanded target with the firmware's ~25 ms smoothing;
+     * ramp/hold/auto move the target. Side B starts as a clone of
+     * A in the mock (factory presets on the pedal ship a distinct
+     * derived B); Capture B replaces it. */
+    this.valuesB = [...this.values]; this.enabledB = this.enabled;
+    this.morphConfig = defaultMorphConfig();
+    this.morph = {permille:0, target:0, mode:0, holdActive:false,
+                  rampDir:1, rampEnd:1000, autoPhaseMs:0};
+    this.bpm = 120; /* metronome default, flip_app.c */
+    this.morphLastMs = Date.now();
     this.irTaps = new Int16Array(0);
     this.irStage = new Int16Array(IR_MAX_TAPS); this.irStageLen = 0;
+    /* NAM dedicated mode mock state (flip_nam_status_t). */
+    this.nam = {dedicated:false, loaded:false, synthetic:false,
+                persisted:false, inputGain:100, outputGain:100,
+                sampleRate:0, name:'', samples:0};
+    this.namStage = new Uint8Array(NAM_BINARY_SIZE);
+    this.namStageLen = 0;
+    /* Looper mock state: stored mu-law bytes + undo/redo
+     * snapshots. No grid timing (transport cycles at once,
+     * pending stays 0); quantize is stored config only. */
+    /* Drum mock state: config + transport, no grid timing
+     * (armed starts at once in the mock; step/bar stay 0). */
+    this.drum = {playing:false, pattern:0, level:70, swing:0,
+                 fill:true};
+    /* KEYS mock state: config only (no voices/arp timing). */
+    this.keys = {timbreA:0, timbreB:6, mode:0, split:60,
+                 balance:80, level:100, arpOn:false, arpMode:0,
+                 arpDiv:3, arpGate:70, arpOct:1,
+                 dedicated:false, autoEnter:true, source:0,
+                 controllers:0};
+    this.loop = {state:0, mode:0, quant:0, speed:100,
+                 reverse:false, sig:4,
+                 bytes:new Uint8Array(0),
+                 undoBytes:null, redoBytes:null,
+                 importMode:0, importStage:null};
     /* Bank records: a few saved presets + globals present, rest absent. */
     this.records = new Map();
     for (const slot of [0,1,4]){
@@ -847,22 +2260,141 @@ class MockDevice {
         const p=parsePresetRecord(rec);
         this.name=p.name||FACTORY_NAMES[this.slot];
         this.enabled=p.enabled; this.values=p.values;
-      }catch(e){ this.name=FACTORY_NAMES[this.slot]; }
+        this.enabledB=p.enabledB; this.valuesB=p.valuesB;
+        this.morphConfig=p.morphConfig;
+      }catch(e){ this.name=FACTORY_NAMES[this.slot];
+                 this.valuesB=[...this.values];
+                 this.enabledB=this.enabled;
+                 this.morphConfig=defaultMorphConfig(); }
     } else {
       this.name = FACTORY_NAMES[this.slot];
       this.values = PARAMS.map(p=>p.def);
       this.enabled = 0xFF;
+      this.valuesB = [...this.values]; this.enabledB = this.enabled;
+      this.morphConfig = defaultMorphConfig();
     }
     this.dirty=false; this.scene=0; this.sceneMask=1;
+    /* Preset load resets morph to A, then scene A's target
+     * (if enabled) ramps it, like the firmware. */
+    this.morph = {permille:0, target:0, mode:0, holdActive:false,
+                  rampDir:1, rampEnd:1000, autoPhaseMs:0};
+    if (this.morphConfig.sceneTargetEnabled & 1){
+      this.morph.rampEnd=this.morphConfig.sceneTargets[0]*10;
+      this.morph.rampDir=this.morph.rampEnd>=0?1:-1;
+      this.morph.mode=this.morph.rampEnd===0?0:1;
+    }
+    this.morphLastMs = Date.now();
+  }
+  /* Advance morph by elapsed ms, mirroring flip_morph_advance:
+   * ramp/hold move the target over morphRampMs, auto runs a
+   * raised-cosine A->B->A cycle per morphAutoBars bars at bpm,
+   * and the heard permille one-pole-chases the target (~25 ms).
+   * Called with real elapsed time from handle(); tests may call
+   * it directly with simulated time. */
+  advanceMorph(ms){
+    this.morphLastMs = Date.now();
+    if (!(ms > 0)) return;
+    const m = this.morph;
+    /* Substep so the heard position lags a moving target the way
+     * the firmware's per-block one-pole does, instead of jumping
+     * straight at the final target. */
+    const steps = Math.min(1000, Math.ceil(ms / 10));
+    const chunk = ms / steps;
+    for (let i = 0; i < steps; i++){
+      if (m.mode === 1 || (m.mode === 2 && m.holdActive)){
+        m.target = Math.max(0, Math.min(1000,
+          m.target + m.rampDir * 1000 * chunk /
+            this.foot.morphRampMs));
+        if (m.mode === 1 &&
+            ((m.rampDir > 0 && m.target >= m.rampEnd) ||
+             (m.rampDir < 0 && m.target <= m.rampEnd))){
+          m.target = m.rampEnd; m.mode = 0; /* arrived */
+        }
+      } else if (m.mode === 3){
+        const cycleMs = this.foot.morphAutoBars * 4 * 60000 / this.bpm;
+        m.autoPhaseMs = (m.autoPhaseMs + chunk) % cycleMs;
+        const half = cycleMs / 2, ph = m.autoPhaseMs;
+        const t = ph < half ? ph / half : (cycleMs - ph) / half;
+        m.target = 1000 * t * t * (3 - 2 * t); /* raised cosine */
+      }
+      const diff = m.target - m.permille;
+      m.permille = Math.abs(diff) < 0.5 ? m.target
+        : m.permille + diff * (1 - Math.exp(-chunk / 25));
+    }
+    if (Math.abs(m.target - m.permille) < 0.5)
+      m.permille = m.target; /* endpoints exact, like firmware */
+  }
+  morphPayload(){
+    const p = new Uint8Array(28);
+    putU16(p,0,Math.round(this.morph.permille));
+    putU16(p,2,Math.round(this.morph.target));
+    p[4] = this.morph.mode; p[5] = this.foot.morphCc;
+    putU16(p,6,this.foot.morphRampMs);
+    p[8] = this.foot.morphAutoBars;
+    putU16(p,9,this.bpm);
+    putU16(p,11,this.morphConfig.blockMask);
+    p.set(this.morphConfig.amounts,13);
+    p.set(this.morphConfig.sceneTargets,22);
+    p[26] = this.morphConfig.sceneTargetEnabled;
+    p[27] = this.scene;
+    return p;
+  }
+  loopPayload(){
+    const L=this.loop, p=new Uint8Array(32);
+    const decim=1<<L.mode;
+    p[0]=L.state; p[1]=L.mode; p[2]=L.quant; p[3]=0;
+    p[4]=L.speed; p[5]=L.reverse?1:0;
+    p[6]=L.undoBytes?1:0; p[7]=L.redoBytes?1:0;
+    putU16(p,8,this.bpm); p[10]=L.sig;
+    putU32(p,12,L.bytes.length);
+    putU32(p,16,Math.round(L.bytes.length*decim*1000/44118));
+    putU32(p,20,3000*decim);
+    const bar=44118*60/this.bpm*L.sig;
+    putU16(p,24,L.bytes.length
+      ? Math.round(L.bytes.length*decim*100/bar) : 0);
+    p[26]=0;
+    putU32(p,28,L.bytes.length?crc32(L.bytes):0);
+    return p;
+  }
+  drumPayload(){
+    const D=this.drum, p=new Uint8Array(16);
+    p[0]=D.playing?1:0; p[1]=0; p[2]=D.pattern; p[3]=D.level;
+    p[4]=D.swing; p[5]=D.fill?1:0; p[6]=0; p[7]=this.loop.sig;
+    putU16(p,8,this.bpm); putU32(p,10,0);
+    p[14]=DRUM_PATTERNS.length;
+    return p;
+  }
+  keysPayload(){
+    const K=this.keys, p=new Uint8Array(22);
+    p[0]=K.timbreA; p[1]=K.timbreB; p[2]=K.mode; p[3]=K.split;
+    p[4]=K.balance; p[5]=K.level; p[6]=K.arpOn?1:0;
+    p[7]=K.arpMode; p[8]=K.arpDiv; p[9]=K.arpGate; p[10]=K.arpOct;
+    putU16(p,14,this.bpm); p[16]=255;
+    p[18]=K.dedicated?1:0; p[19]=K.autoEnter?1:0;
+    p[20]=K.source; p[21]=K.controllers;
+    return p;
+  }
+  namPayload(){
+    const st = this.nam, p = new Uint8Array(41);
+    p[0]=st.dedicated?1:0; p[1]=st.loaded?1:0;
+    p[2]=st.synthetic?1:0; p[3]=st.persisted?1:0;
+    putU16(p,4,st.inputGain); putU16(p,6,st.outputGain);
+    putU32(p,8,st.sampleRate);
+    for (let i=0;i<Math.min(24,st.name.length);i++)
+      p[12+i]=st.name.charCodeAt(i)&0x7F;
+    putU32(p,36,st.samples);
+    p[40]=st.inchain?1:0;
+    return p;
   }
   /* Returns {cmd, payload} like flip_app_editor_handle. */
   handle(cmd, payload){
+    this.advanceMorph(Date.now() - this.morphLastMs);
     const err = ()=>({cmd:CMD.ERROR, payload:u8([cmd])});
     const ok = (p)=>({cmd:CMD.RESPONSE, payload:u8(p)});
     switch(cmd){
     case CMD.PING:
       return ok([PROTO_VERSION,this.slot,PID_COUNT&0xFF,PID_COUNT>>8,
-                 this.irTaps.length & 0xFF]);
+                 this.irTaps.length & 0xFF, this.irTaps.length>>8]);
     case CMD.GET_PARAM: {
       if (payload.length<2) return err();
       const pid=getU16(payload,0);
@@ -880,12 +2412,14 @@ class MockDevice {
       putU32(p,2,this.values[pid]>>>0); return ok(p);
     }
     case CMD.GET_PRESET: {
-      const p=new Uint8Array(22);
+      const p=new Uint8Array(25);
       p[0]=this.slot;
       const name=this.name.slice(0,15);
       for(let i=0;i<name.length;i++) p[1+i]=name.charCodeAt(i);
       p[17]=this.enabled; p[18]=this.values[25];
       p[19]=this.dirty?1:0; p[20]=this.scene; p[21]=this.sceneMask;
+      putU16(p,22,Math.round(this.morph.permille));
+      p[24]=this.morph.mode;
       return ok(p);
     }
     case CMD.SELECT_PRESET:
@@ -923,19 +2457,124 @@ class MockDevice {
       this.loadSlot(this.setlist.entries[this.setlist.pos]);
       return ok([this.setlist.pos,this.slot]);
     }
-    case CMD.GET_FOOTSWITCH: {
-      const p=new Uint8Array(7);
-      p.set(this.foot.actions,0); p[4]=this.foot.exprCc;
-      putU16(p,5,this.foot.exprPid); return ok(p);
-    }
+    case CMD.GET_FOOTSWITCH:
+      return ok(buildFootswitchPayload(this.foot));
     case CMD.SET_FOOTSWITCH: {
       if (payload.length<7) return err();
-      const actions=[...payload.subarray(0,4)], cc=payload[4];
-      const pid=getU16(payload,5);
-      if (actions.some(a=>a>=FOOT_ACTIONS.length)||cc>127||
-          (cc>=20&&cc<24)||pid>=PID_COUNT) return err();
-      this.foot={actions,exprCc:cc,exprPid:pid};
-      return this.handle(CMD.GET_FOOTSWITCH,new Uint8Array(0));
+      /* Legacy 7 B keeps hold/calibration/morph; 15 B sets hold/
+       * calibration; 19 B sets all (firmware length gating). */
+      const cfg={...this.foot,
+                 actions:[...payload.subarray(0,4)],
+                 exprCc:payload[4], exprPid:getU16(payload,5)};
+      if (payload.length>=15){
+        cfg.holdActions=[...payload.subarray(7,11)];
+        cfg.exprMin=payload[11]; cfg.exprMax=payload[12];
+        cfg.exprCurve=payload[13];
+      }
+      if (payload.length>=19){
+        cfg.morphCc=payload[15];
+        cfg.morphRampMs=getU16(payload,16);
+        cfg.morphAutoBars=payload[18];
+      }
+      if (payload.length>=27){
+        cfg.doubleActions=[...payload.subarray(19,23)];
+        cfg.switchCc=[...payload.subarray(23,27)];
+      }
+      if (payload.length>=51)
+        cfg.learn=Array.from({length:8},(_,i)=>
+          ({cc:payload[27+3*i],pid:getU16(payload,28+3*i)}));
+      const ccBad=(cc)=>cc>127||cfg.switchCc.includes(cc);
+      if (cfg.actions.some(a=>a>=FOOT_ACTIONS.length)||
+          cfg.holdActions.some(a=>a>=FOOT_ACTIONS.length)||
+          cfg.doubleActions.some(a=>a>=FOOT_ACTIONS.length)||
+          cfg.switchCc.some(cc=>cc>127)||
+          new Set(cfg.switchCc).size!==4||
+          ccBad(cfg.exprCc)||ccBad(cfg.morphCc)||
+          (cfg.exprPid>=PID_COUNT&&cfg.exprPid!==EXPR_TARGET_MORPH)||
+          cfg.exprMin>127||cfg.exprMax>127||
+          cfg.exprMax<cfg.exprMin+8||cfg.exprCurve>=3||
+          cfg.morphRampMs<100||cfg.morphRampMs>10000||
+          cfg.morphAutoBars<1||cfg.morphAutoBars>8) return err();
+      this.foot=cfg;
+      return ok(buildFootswitchPayload(this.foot));
+    }
+    case CMD.GET_DEVICE_STATUS: {
+      /* Mock battery: stock-scale estimate only (percent -1,
+       * like unverified calibration on the pedal). */
+      const p=new Uint8Array(20);
+      putU16(p,0,0xFFFF); putU16(p,2,70);
+      p[4]=2; p[5]=1; p[6]=0; p[7]=0; p[8]=this.slot;
+      p[9]=0; p[10]=0;
+      putU16(p,12,180); putU16(p,14,260);
+      putU16(p,16,2380); putU16(p,18,640);
+      return ok(p);
+    }
+    case CMD.GET_MORPH:
+      return ok(this.morphPayload());
+    case CMD.SET_MORPH: {
+      if (payload.length<1||payload[0]>8) return err();
+      const v=payload.length>=3?getU16(payload,1):0;
+      const m=this.morph;
+      switch(payload[0]){
+      case MORPH_SUBOP.SET: /* newest control wins */
+        m.mode=0; m.holdActive=false;
+        m.target=Math.min(1000,v);
+        break;
+      case MORPH_SUBOP.CAPTURE_B:
+        this.valuesB=[...this.values]; this.enabledB=this.enabled;
+        this.dirty=true;
+        break;
+      case MORPH_SUBOP.RAMP:
+        m.rampDir=m.target<500?1:-1;
+        m.rampEnd=m.rampDir>0?1000:0;
+        m.mode=1; m.holdActive=false;
+        break;
+      case MORPH_SUBOP.AUTO:
+        if (v){
+          const cycleMs=this.foot.morphAutoBars*4*60000/this.bpm;
+          m.autoPhaseMs=m.permille/1000*(cycleMs/2);
+          m.mode=3; m.holdActive=false;
+        } else if (m.mode===3){
+          m.mode=0; m.target=m.permille; /* freeze where heard */
+        }
+        break;
+      case MORPH_SUBOP.HOLD:
+        if (v&&!m.holdActive){
+          m.rampDir=m.target<500?1:-1;
+          m.rampEnd=m.rampDir>0?1000:0; m.mode=2;
+        } else if (!v&&m.mode===2){
+          m.mode=0; /* freeze commanded here */
+        }
+        m.holdActive=!!v;
+        break;
+      case MORPH_SUBOP.BLOCK_AMOUNT: {
+        const block=v&0xFF, amount=v>>8;
+        if (block>=9||amount>200) return err();
+        this.morphConfig.amounts[block]=amount; this.dirty=true;
+        break;
+      }
+      case MORPH_SUBOP.BLOCK_ENABLED: {
+        const block=v&0xFF;
+        if (block>=9) return err();
+        if (v>>8) this.morphConfig.blockMask|=(1<<block);
+        else this.morphConfig.blockMask&=~(1<<block);
+        this.dirty=true;
+        break;
+      }
+      case MORPH_SUBOP.SCENE_TARGET: {
+        const scene=v&0x0F, pct=(v>>4)&0x7F;
+        if (scene>=4||pct>100) return err();
+        this.morphConfig.sceneTargets[scene]=pct;
+        if (v&(1<<11)) this.morphConfig.sceneTargetEnabled|=(1<<scene);
+        else this.morphConfig.sceneTargetEnabled&=~(1<<scene);
+        this.dirty=true;
+        break;
+      }
+      case MORPH_SUBOP.RESET:
+        this.morphConfig=defaultMorphConfig(); this.dirty=true;
+        break;
+      }
+      return ok(this.morphPayload());
     }
     case CMD.IR_CHUNK: {
       if (payload.length<3) return err();
@@ -956,14 +2595,265 @@ class MockDevice {
         return err();
       this.irTaps=Int16Array.from(this.irStage.subarray(0,total));
       if (total>0){
-        const rec=new Uint8Array(RECORD_SIZE);
-        rec.set([0x46,0x4C,0x49,0x52],0); putU16(rec,4,total);
-        for(let i=0;i<total;i++) putU16(rec,16+2*i,this.irTaps[i]&0xFFFF);
-        this.records.set(83,rec);
+        /* Firmware FLIR record: ver@4, len@6, taps@16, crc@528. */
+        this.records.set(83,buildIrRecord(this.irTaps));
       } else this.records.delete(83);
       this.irStageLen=0;
       const p=new Uint8Array(3); putU16(p,0,this.irTaps.length); p[2]=1;
       return ok(p);
+    }
+    case CMD.NAM_CHUNK: {
+      if (payload.length<3) return err();
+      const off=getU16(payload,0), n=payload[2];
+      if (!n||off+n>NAM_BINARY_SIZE||payload.length<3+n)
+        return err();
+      if (off===0){ this.nam.dedicated=false; this.namStageLen=0; }
+      this.namStage.set(payload.subarray(3,3+n),off);
+      this.namStageLen=Math.max(this.namStageLen,off+n);
+      const p=new Uint8Array(2); putU16(p,0,this.namStageLen);
+      return ok(p);
+    }
+    case CMD.NAM_COMMIT: {
+      if (payload.length<6) return err();
+      const total=getU16(payload,0), want=getU32(payload,2);
+      const bin=this.namStage;
+      const joined=new Uint8Array(132+2*NAM_WEIGHTS);
+      joined.set(bin.subarray(0,132),0);
+      joined.set(bin.subarray(NAM_HEADER),132);
+      if (total!==NAM_BINARY_SIZE||this.namStageLen<total||
+          crc32(bin.subarray(0,total))!==want||
+          bin[0]!==0x46||bin[1]!==0x4E||bin[2]!==0x4D||
+          bin[3]!==0x31||bin[4]!==1||
+          getU16(bin,10)!==NAM_WEIGHTS||
+          crc32(joined)!==getU32(bin,132))
+        return err();
+      let name='';
+      for (let i=0;i<24&&bin[16+i];i++)
+        name+=String.fromCharCode(bin[16+i]);
+      this.nam={dedicated:false,loaded:true,
+                synthetic:(bin[5]&1)!==0,persisted:true,
+                inputGain:getU16(bin,12),
+                outputGain:getU16(bin,14),
+                sampleRate:getU32(bin,6),
+                name:name||'NAM MODEL',samples:0};
+      this.namStageLen=0;
+      return ok(this.namPayload());
+    }
+    case CMD.GET_NAM: return ok(this.namPayload());
+    case CMD.SET_NAM: {
+      if (payload.length<1) return err();
+      const v=payload.length>=3?getU16(payload,1):0;
+      const clamp=(x)=>Math.max(10,Math.min(400,x));
+      switch(payload[0]){
+      case NAM_SUBOP.OFF: this.nam.dedicated=false; this.nam.inchain=false; break;
+      case NAM_SUBOP.ON:
+        if (!this.nam.loaded) return err();
+        this.nam.dedicated=true; this.nam.inchain=false; break;
+      case NAM_SUBOP.INCHAIN:
+        if (!this.nam.loaded) return err();
+        this.nam.inchain=true; this.nam.dedicated=false; break;
+      case NAM_SUBOP.SYNTHETIC_INCHAIN:
+        this.nam={dedicated:false,inchain:true,loaded:true,
+                  synthetic:true,persisted:false,inputGain:100,
+                  outputGain:100,sampleRate:48000,
+                  name:'SYNTHETIC TEST',samples:0};
+        break;
+      case NAM_SUBOP.SYNTHETIC:
+        this.nam={dedicated:true,loaded:true,synthetic:true,
+                  persisted:false,inputGain:100,outputGain:100,
+                  sampleRate:48000,name:'SYNTHETIC TEST',
+                  samples:0};
+        break;
+      case NAM_SUBOP.CLEAR:
+        this.nam={dedicated:false,loaded:false,synthetic:false,
+                  persisted:false,inputGain:100,outputGain:100,
+                  sampleRate:0,name:'',samples:0};
+        break;
+      case NAM_SUBOP.INPUT_GAIN:
+        this.nam.inputGain=clamp(v); break;
+      case NAM_SUBOP.OUTPUT_GAIN:
+        this.nam.outputGain=clamp(v); break;
+      default: return err();
+      }
+      return ok(this.namPayload());
+    }
+    case CMD.GET_LOOP: return ok(this.loopPayload());
+    case CMD.SET_LOOP: {
+      if (payload.length<1) return err();
+      const L=this.loop;
+      const v=payload.length>=5?getU32(payload,1):0;
+      switch(payload[0]){
+      case LOOP_SUBOP.TRANSPORT:
+        if (L.state===0) L.state=L.bytes.length?2:1;
+        else if (L.state===1){
+          if (!L.bytes.length)
+            L.bytes=new Uint8Array(22059).fill(0x8F);
+          L.state=2; L.undoBytes=null; L.redoBytes=null;
+        } else if (L.state===2){
+          L.undoBytes=L.bytes.length<=LOOP_MAX_SAMPLES/2
+            ? Uint8Array.from(L.bytes) : null;
+          L.redoBytes=null; L.state=3;
+        } else {
+          /* Mock overdub audibly changes bytes so undo/redo
+           * and CRCs move like the pedal's. */
+          L.bytes=Uint8Array.from(L.bytes,(b,i)=>
+            i%97===0?(b^0x40):b);
+          L.state=2;
+        }
+        break;
+      case LOOP_SUBOP.STOP_CLEAR:
+        if (L.state===0){ L.bytes=new Uint8Array(0);
+          L.undoBytes=L.redoBytes=null; }
+        else L.state=0;
+        break;
+      case LOOP_SUBOP.UNDO:
+        if (!L.undoBytes) return err();
+        L.redoBytes=L.bytes; L.bytes=L.undoBytes;
+        L.undoBytes=null; if (L.state===3)L.state=2;
+        break;
+      case LOOP_SUBOP.REDO:
+        if (!L.redoBytes) return err();
+        L.undoBytes=L.bytes; L.bytes=L.redoBytes;
+        L.redoBytes=null; if (L.state===3)L.state=2;
+        break;
+      case LOOP_SUBOP.CLEAR:
+        L.state=0; L.bytes=new Uint8Array(0);
+        L.undoBytes=L.redoBytes=null; L.importStage=null;
+        break;
+      case LOOP_SUBOP.MODE:
+        if (v>=3||L.bytes.length||L.state!==0) return err();
+        L.mode=v; break;
+      case LOOP_SUBOP.QUANT:
+        if (v>=3) return err();
+        L.quant=v; break;
+      case LOOP_SUBOP.SPEED:
+        L.speed=Math.max(50,Math.min(150,v)); break;
+      case LOOP_SUBOP.REVERSE: L.reverse=v!==0; break;
+      case LOOP_SUBOP.BPM:
+        if (v<40||v>240) return err();
+        this.bpm=v; break;
+      case LOOP_SUBOP.SIG:
+        if (v<1||v>12) return err();
+        L.sig=v; break;
+      case LOOP_SUBOP.IMPORT_BEGIN:
+        if (v>=3) return err();
+        L.state=0; L.bytes=new Uint8Array(0);
+        L.undoBytes=L.redoBytes=null;
+        L.mode=v; L.importMode=v;
+        L.importStage=new Uint8Array(LOOP_MAX_SAMPLES);
+        break;
+      case LOOP_SUBOP.IMPORT_COMMIT: {
+        if (payload.length<9||!L.importStage) return err();
+        const len=v, want=getU32(payload,5);
+        const bytes=L.importStage.subarray(0,len);
+        L.importStage=null;
+        if (len>LOOP_MAX_SAMPLES||crc32(bytes)!==want){
+          L.bytes=new Uint8Array(0); return err();
+        }
+        L.bytes=Uint8Array.from(bytes); L.state=0;
+        break;
+      }
+      default: return err();
+      }
+      return ok(this.loopPayload());
+    }
+    case CMD.LOOP_CHUNK: {
+      if (payload.length<6) return err();
+      const L=this.loop, off=getU32(payload,1), n=payload[5];
+      if (payload[0]===0){
+        if (!n||L.state===1||L.state===3) return err();
+        const got=Math.max(0,Math.min(n,L.bytes.length-off));
+        const p=new Uint8Array(5+got);
+        putU32(p,0,off); p[4]=got;
+        p.set(L.bytes.subarray(off,off+got),5);
+        return ok(p);
+      } else if (payload[0]===1){
+        if (!n||!L.importStage||payload.length<6+n||
+            off+n>LOOP_MAX_SAMPLES) return err();
+        L.importStage.set(payload.subarray(6,6+n),off);
+        const p=new Uint8Array(5);
+        putU32(p,0,off); p[4]=n;
+        return ok(p);
+      }
+      return err();
+    }
+    case CMD.GET_DRUM: return ok(this.drumPayload());
+    case CMD.SET_DRUM: {
+      if (payload.length<1) return err();
+      const D=this.drum;
+      const v=payload.length>=3?getU16(payload,1):0;
+      switch(payload[0]){
+      case DRUM_SUBOP.TOGGLE: D.playing=!D.playing; break;
+      case DRUM_SUBOP.PLAYING: D.playing=v!==0; break;
+      case DRUM_SUBOP.PATTERN:
+        if (v>=DRUM_PATTERNS.length) return err();
+        D.pattern=v; break;
+      case DRUM_SUBOP.LEVEL:
+        if (v>100) return err();
+        D.level=v; break;
+      case DRUM_SUBOP.SWING:
+        if (v>50) return err();
+        D.swing=v; break;
+      case DRUM_SUBOP.FILL: D.fill=v!==0; break;
+      case DRUM_SUBOP.BPM:
+        if (v<40||v>240) return err();
+        this.bpm=v; break;
+      case DRUM_SUBOP.SIG:
+        if (v<1||v>12) return err();
+        this.loop.sig=v; break;
+      default: return err();
+      }
+      return ok(this.drumPayload());
+    }
+    case CMD.GET_KEYS: return ok(this.keysPayload());
+    case CMD.SET_KEYS: {
+      if (payload.length<1) return err();
+      const K=this.keys;
+      const v=payload.length>=3?getU16(payload,1):0;
+      switch(payload[0]){
+      case KEYS_SUBOP.TIMBRE_A:
+        if (v>=KEYS_TIMBRES.length) return err();
+        K.timbreA=v; break;
+      case KEYS_SUBOP.TIMBRE_B:
+        if (v>=KEYS_TIMBRES.length) return err();
+        K.timbreB=v; break;
+      case KEYS_SUBOP.MODE:
+        if (v>=KEYS_MODES.length) return err();
+        K.mode=v; break;
+      case KEYS_SUBOP.SPLIT:
+        if (v>127) return err();
+        K.split=v; break;
+      case KEYS_SUBOP.BALANCE:
+        if (v>100) return err();
+        K.balance=v; break;
+      case KEYS_SUBOP.LEVEL:
+        if (v>100) return err();
+        K.level=v; break;
+      case KEYS_SUBOP.ARP_ON: K.arpOn=v!==0; break;
+      case KEYS_SUBOP.ARP_MODE:
+        if (v>=KEYS_ARP_MODES.length) return err();
+        K.arpMode=v; break;
+      case KEYS_SUBOP.ARP_DIV:
+        if (v>=KEYS_DIVS.length) return err();
+        K.arpDiv=v; break;
+      case KEYS_SUBOP.ARP_GATE:
+        if (v<5||v>100) return err();
+        K.arpGate=v; break;
+      case KEYS_SUBOP.ARP_OCT:
+        if (v<1||v>3) return err();
+        K.arpOct=v; break;
+      case KEYS_SUBOP.BPM:
+        if (v<40||v>240) return err();
+        this.bpm=v; break;
+      case KEYS_SUBOP.ARP_TOGGLE: K.arpOn=!K.arpOn; break;
+      case KEYS_SUBOP.NEXT_TIMBRE:
+        K.timbreA=(K.timbreA+1)%KEYS_TIMBRES.length; break;
+      case KEYS_SUBOP.DEDICATED:
+        K.dedicated=v!==0; K.source=v?1:0; break;
+      case KEYS_SUBOP.AUTO_ENTER: K.autoEnter=v!==0; break;
+      default: return err();
+      }
+      return ok(this.keysPayload());
     }
     case CMD.BACKUP: return this.backup(payload,ok,err);
     case CMD.RESTORE: return this.restoreCmd(payload,ok,err);
@@ -1067,17 +2957,16 @@ class MockDevice {
       if (e.kind<PRESET_COUNT){
         try{ parsePresetRecord(this.stage); }catch(x){ return err(); }
       }
+      if (e.kind===83){
+        try{ parseIrRecord(this.stage); }catch(x){ return err(); }
+      }
       this.records.set(e.kind,Uint8Array.from(this.stage));
       e.done=true; this.restore.committed++;
       this.restore.stageKind=-1; this.restore.stageMask=0;
       if (e.kind===this.slot) this.loadSlot(this.slot);
       if (e.kind===83){ /* firmware ir_load() after restore commit */
-        const len=Math.min(IR_MAX_TAPS,getU16(this.stage,4));
-        this.irTaps=new Int16Array(len);
-        for(let i=0;i<len;i++){
-          let x=getU16(this.stage,16+2*i); if(x>32767)x-=65536;
-          this.irTaps[i]=x;
-        }
+        try{ this.irTaps=parseIrRecord(this.stage); }
+        catch(x){ this.irTaps=new Int16Array(0); }
       }
       return ok([2,payload[1],0]);
     }
@@ -1181,7 +3070,7 @@ class EditorClient {
   async ping(){
     const p=await this.request(CMD.PING,[]);
     if (p.length<5) throw new Error('short PING reply');
-    return {version:p[0],slot:p[1],pidCount:getU16(p,2),irLen:p[4]};
+    return {version:p[0],slot:p[1],pidCount:getU16(p,2),irLen:p.length>5?getU16(p,4):p[4]};
   }
   async getPreset(){
     const p=await this.request(CMD.GET_PRESET,[]);
@@ -1190,7 +3079,9 @@ class EditorClient {
     for(let i=0;i<16&&p[1+i];i++) name+=String.fromCharCode(p[1+i]);
     return {slot:p[0],name:name.trim(),enabled:p[17],cabModel:p[18],
             dirty:p[19]!==0,scene:p.length>20?p[20]:0,
-            sceneMask:p.length>21?p[21]:1};
+            sceneMask:p.length>21?p[21]:1,
+            morphPermille:p.length>=25?getU16(p,22):null,
+            morphMode:p.length>=25?p[24]:null};
   }
   async getParam(pid){
     const p=await this.request(CMD.GET_PARAM,[pid&0xFF,pid>>8]);
@@ -1267,19 +3158,66 @@ class EditorClient {
     return {pos:p[0],slot:p[1]};
   }
   async getFootswitch(){
-    const p=await this.request(CMD.GET_FOOTSWITCH,[]);
-    if (p.length<7) throw new Error('short GET_FOOTSWITCH reply');
-    return {actions:[...p.subarray(0,4)],exprCc:p[4],
-            exprPid:getU16(p,5)};
+    return parseFootswitchPayload(
+      await this.request(CMD.GET_FOOTSWITCH,[]));
   }
+  /* cfg with only actions/exprCc/exprPid sends the legacy 7 B form
+   * (device keeps hold/calibration/morph). Include any appended
+   * field (holdActions, exprMin/Max/Curve, morphCc, morphRampMs,
+   * morphAutoBars) to send the full 19 B form — pass a cfg read
+   * from getFootswitch() so fields you are not editing, notably
+   * expression calibration, are preserved. */
   async setFootswitch(cfg){
-    const payload=new Uint8Array(7);
-    payload.set(cfg.actions.slice(0,4),0); payload[4]=cfg.exprCc;
-    putU16(payload,5,cfg.exprPid);
-    const p=await this.request(CMD.SET_FOOTSWITCH,payload);
-    return {actions:[...p.subarray(0,4)],exprCc:p[4],
-            exprPid:getU16(p,5)};
+    const appended=['holdActions','exprMin','exprMax','exprCurve',
+                    'morphCc','morphRampMs','morphAutoBars',
+                    'doubleActions','switchCc','learn']
+      .some(k=>cfg[k]!==undefined);
+    let payload;
+    if (appended){
+      payload=buildFootswitchPayload(cfg);
+    } else {
+      payload=new Uint8Array(7);
+      payload.set(cfg.actions.slice(0,4),0); payload[4]=cfg.exprCc;
+      putU16(payload,5,cfg.exprPid);
+    }
+    return parseFootswitchPayload(
+      await this.request(CMD.SET_FOOTSWITCH,payload));
   }
+  async getDeviceStatus(){
+    return parseDeviceStatus(
+      await this.request(CMD.GET_DEVICE_STATUS,[]));
+  }
+  async getMorph(){
+    return parseMorphPayload(await this.request(CMD.GET_MORPH,[]));
+  }
+  async setMorph(subop,value){
+    const payload=new Uint8Array(3);
+    payload[0]=subop; putU16(payload,1,value||0);
+    return parseMorphPayload(
+      await this.request(CMD.SET_MORPH,payload));
+  }
+  setMorphPermille(permille){
+    return this.setMorph(MORPH_SUBOP.SET,
+      Math.max(0,Math.min(1000,Math.round(permille))));
+  }
+  captureMorphB(){ return this.setMorph(MORPH_SUBOP.CAPTURE_B,0); }
+  toggleMorphRamp(){ return this.setMorph(MORPH_SUBOP.RAMP,0); }
+  setMorphAuto(on){ return this.setMorph(MORPH_SUBOP.AUTO,on?1:0); }
+  setMorphHold(held){ return this.setMorph(MORPH_SUBOP.HOLD,held?1:0); }
+  setMorphBlockAmount(block,amount){
+    return this.setMorph(MORPH_SUBOP.BLOCK_AMOUNT,
+      (block&0xFF)|((Math.max(0,Math.min(200,amount))&0xFF)<<8));
+  }
+  setMorphBlockEnabled(block,enabled){
+    return this.setMorph(MORPH_SUBOP.BLOCK_ENABLED,
+      (block&0xFF)|((enabled?1:0)<<8));
+  }
+  setMorphSceneTarget(scene,pct,enabled){
+    return this.setMorph(MORPH_SUBOP.SCENE_TARGET,
+      (scene&0x0F)|((Math.max(0,Math.min(100,pct))&0x7F)<<4)|
+      ((enabled?1:0)<<11));
+  }
+  resetMorphConfig(){ return this.setMorph(MORPH_SUBOP.RESET,0); }
   async uploadIr(taps){
     for (const payload of irChunkPayloads(taps))
       await this.request(CMD.IR_CHUNK,payload);
@@ -1292,6 +3230,94 @@ class EditorClient {
     const p=await this.request(CMD.IR_COMMIT,[0,0]);
     return {len:getU16(p,0),persisted:p[2]!==0};
   }
+  async getNam(){
+    return parseNamStatus(await this.request(CMD.GET_NAM,[]));
+  }
+  async setNam(subop,value){
+    const p=new Uint8Array(3);
+    p[0]=subop; putU16(p,1,value||0);
+    return parseNamStatus(await this.request(CMD.SET_NAM,p));
+  }
+  /* Upload an FNM1 binary (namToBinary result) and optionally
+   * switch dedicated mode on. Upload interrupts NAM/looper on
+   * the device (arena staging); commit persists A/B sets. */
+  async uploadNam(binary, enable){
+    for (const payload of namChunkPayloads(binary))
+      await this.request(CMD.NAM_CHUNK,payload);
+    const commit=new Uint8Array(6);
+    putU16(commit,0,binary.length);
+    putU32(commit,2,crc32(binary));
+    let st=parseNamStatus(
+      await this.request(CMD.NAM_COMMIT,commit));
+    if (enable) st=await this.setNam(NAM_SUBOP.ON,0);
+    return st;
+  }
+  async getLoop(){
+    return parseLoopStatus(await this.request(CMD.GET_LOOP,[]));
+  }
+  async setLoop(subop,value){
+    return parseLoopStatus(await this.request(
+      CMD.SET_LOOP,buildLoopSetPayload(subop,value)));
+  }
+  async getDrum(){
+    return parseDrumStatus(await this.request(CMD.GET_DRUM,[]));
+  }
+  async setDrum(subop,value){
+    return parseDrumStatus(await this.request(
+      CMD.SET_DRUM,buildDrumSetPayload(subop,value)));
+  }
+  async getKeys(){
+    return parseKeysStatus(await this.request(CMD.GET_KEYS,[]));
+  }
+  async setKeys(subop,value){
+    return parseKeysStatus(await this.request(
+      CMD.SET_KEYS,buildKeysSetPayload(subop,value)));
+  }
+  /* Download the stored loop as a .flloop file image. */
+  async downloadLoop(onProgress){
+    const st=await this.getLoop();
+    if (!st.storedSamples) throw new Error('no loop on device');
+    const bytes=new Uint8Array(st.storedSamples);
+    for (let off=0;off<bytes.length;off+=LOOP_CHUNK){
+      const n=Math.min(LOOP_CHUNK,bytes.length-off);
+      const req=new Uint8Array(6);
+      req[0]=0; putU32(req,1,off); req[5]=n;
+      const p=await this.request(CMD.LOOP_CHUNK,req);
+      if (p.length<5||getU32(p,0)!==off||p[4]!==n)
+        throw new Error('bad LOOP_CHUNK download at '+off);
+      bytes.set(p.subarray(5,5+n),off);
+      if (onProgress) onProgress(off+n,bytes.length);
+    }
+    if (crc32(bytes)!==st.crc32)
+      throw new Error('loop download CRC32 mismatch');
+    return loopFileEncode(st,bytes);
+  }
+  /* Upload a .flloop file image; config applies after commit. */
+  async uploadLoop(fileBytes,onProgress){
+    const f=loopFileDecode(fileBytes);
+    await this.setLoop(LOOP_SUBOP.IMPORT_BEGIN,f.mode);
+    for (let off=0;off<f.bytes.length;off+=LOOP_CHUNK){
+      const n=Math.min(LOOP_CHUNK,f.bytes.length-off);
+      const req=new Uint8Array(6+n);
+      req[0]=1; putU32(req,1,off); req[5]=n;
+      req.set(f.bytes.subarray(off,off+n),6);
+      const p=await this.request(CMD.LOOP_CHUNK,req);
+      if (p.length<5||getU32(p,0)!==off||p[4]!==n)
+        throw new Error('bad LOOP_CHUNK upload at '+off);
+      if (onProgress) onProgress(off+n,f.bytes.length);
+    }
+    const commit=new Uint8Array(9);
+    commit[0]=LOOP_SUBOP.IMPORT_COMMIT;
+    putU32(commit,1,f.storedSamples); putU32(commit,5,f.crc32);
+    let st=parseLoopStatus(
+      await this.request(CMD.SET_LOOP,commit));
+    st=await this.setLoop(LOOP_SUBOP.QUANT,f.quant);
+    st=await this.setLoop(LOOP_SUBOP.SPEED,f.speed);
+    st=await this.setLoop(LOOP_SUBOP.REVERSE,f.reverse?1:0);
+    st=await this.setLoop(LOOP_SUBOP.BPM,f.bpm);
+    st=await this.setLoop(LOOP_SUBOP.SIG,f.sig);
+    return st;
+  }
   /* Full backup: manifest -> info+chunks per present record.
    * Absent records are kept as present:0 with no data. */
   async backupAll(onProgress){
@@ -1303,25 +3329,34 @@ class EditorClient {
                       ' records; editor expects v2/84');
     const records=[];
     for(let kind=0;kind<count;kind++){
-      const info=await this.request(CMD.BACKUP,[1,kind]);
-      const present=info[2];
-      let data=null;
-      if (present!==0){
-        data=new Uint8Array(RECORD_SIZE);
-        for(let idx=0;idx<BACKUP_CHUNKS;idx++){
-          const c=await this.request(CMD.BACKUP,[2,kind,idx]);
-          if (c.length<4+BACKUP_CHUNK||c[3]===0)
-            throw new Error('short backup chunk kind '+kind+' idx '+idx);
-          data.set(c.subarray(4,4+BACKUP_CHUNK),idx*BACKUP_CHUNK);
-        }
-        const want=getU32(info,3);
-        if (crc32(data)!==want)
-          throw new Error('backup kind '+kind+' CRC32 mismatch on wire');
-      }
-      records.push({kind,present,data});
+      records.push(await this.backupRecord(kind));
       if (onProgress) onProgress(kind+1,count);
     }
     return records;
+  }
+  /* One exact bank record via BACKUP info+chunks (library
+   * capture of a saved preset slot / the device IR). present:
+   * 0 absent (factory, no data), 1 valid, 2 stored but corrupt. */
+  async backupRecord(kind){
+    if (!Number.isInteger(kind)||kind<0||kind>=BACKUP_RECORDS)
+      throw new Error('backup kind '+kind+' out of range');
+    const info=await this.request(CMD.BACKUP,[1,kind]);
+    if (info.length<9||info[0]!==1||info[1]!==kind)
+      throw new Error('bad backup info kind '+kind);
+    const present=info[2];
+    let data=null;
+    if (present!==0){
+      data=new Uint8Array(RECORD_SIZE);
+      for(let idx=0;idx<BACKUP_CHUNKS;idx++){
+        const c=await this.request(CMD.BACKUP,[2,kind,idx]);
+        if (c.length<4+BACKUP_CHUNK||c[3]===0)
+          throw new Error('short backup chunk kind '+kind+' idx '+idx);
+        data.set(c.subarray(4,4+BACKUP_CHUNK),idx*BACKUP_CHUNK);
+      }
+      if (crc32(data)!==getU32(info,3))
+        throw new Error('backup kind '+kind+' CRC32 mismatch on wire');
+    }
+    return {kind,present,data};
   }
   /* Restore parsed backup records. Returns per-kind outcomes;
    * throws only on transport/session failure (device rejections
@@ -1382,15 +3417,35 @@ class MockTransport {
   close(){}
 }
 
-return {PROTO_VERSION,MAX_PAYLOAD,CMD,PRESET_COUNT,BACKUP_RECORDS,
+return {PROTO_VERSION,MAX_PAYLOAD,CMD,MORPH_MODE_NAMES,MORPH_SUBOP,
+  MORPH_BLOCKS,defaultMorphConfig,sanitizeMorphConfig,
+  MORPH_DEFAULTS,EXPR_TARGET_MORPH,PRESET_COUNT,BACKUP_RECORDS,
   BACKUP_CHUNK,BACKUP_CHUNKS,RECORD_SIZE,IR_MAX_TAPS,SAMPLE_RATE,
   USB_VID,USB_PID,USB_IF_MIDI,USB_EP_MIDI_OUT,USB_EP_MIDI_IN,
-  PARAMS,PID_COUNT,MODELS,BLOCKS,MASTER_PARAMS,GEQ_FREQS,FOOT_ACTIONS,
+  PARAMS,PID_COUNT,COMPACT_PID_COUNT,PITCH_PARAMS,AUTO_PARAMS,
+  AUTO_TARGETS,MODELS,BLOCKS,
+  MASTER_PARAMS,GEQ_FREQS,FOOT_ACTIONS,
   FACTORY_NAMES,clampParam,hex,crc16,crc32,pack7,unpack7,encodeFrame,
   decodeFrame,frameToSysex,sysexToFrame,requestSysex,
   sysexToUsbMidiPackets,UsbMidiSysexRx,buildPresetRecord,
   parsePresetRecord,serializeBackup,parseBackup,BACKUP_KIND_LABEL,
-  wavToIr,irChunkPayloads,MockDevice,MockTransport,EditorClient,
+  LIBRARY_MAX_ENTRIES,libraryTags,parseIrRecord,buildIrRecord,
+  libraryEntryFromPreset,
+  libraryEntryFromIr,libraryEntryData,serializeLibrary,parseLibrary,
+  mergeLibrary,searchLibrary,libraryFromBackup,bytesToTaps,tapsToBytes,
+  wavToIr,irChunkPayloads,parseNamFile,namToBinary,
+  namChunkPayloads,parseNamStatus,NAM_SUBOP,NAM_WEIGHTS,
+  NAM_BINARY_SIZE,parseMorphPayload,parseFootswitchPayload,
+  buildFootswitchPayload,LOOP_MODES,LOOP_QUANTS,LOOP_STATES,
+  LOOP_MAX_SAMPLES,LOOP_CHUNK,LOOP_SUBOP,parseLoopStatus,
+  buildLoopSetPayload,loopFileEncode,loopFileDecode,
+  DRUM_PATTERNS,DRUM_SUBOP,parseDrumStatus,buildDrumSetPayload,
+  KEYS_TIMBRES,KEYS_MODES,KEYS_ARP_MODES,KEYS_DIVS,KEYS_SUBOP,
+  KEYS_SOURCES,
+  parseKeysStatus,buildKeysSetPayload,
+  parseDeviceStatus,serializeBundle,parseBundle,validateNamBinary,
+  UndoStack,buildDiagnostics,
+  MockDevice,MockTransport,EditorClient,
   getU16,getU32,getI32,putU16,putU32};
 })();
 if (typeof module!=='undefined' && module.exports) module.exports=FlipCore;
@@ -1405,8 +3460,15 @@ const state = {
   preset:null, values:F.PARAMS.map(p=>p.def),
   eq:{enabled:false,gains:[0,0,0,0,0]},
   setlist:{count:0,pos:0,active:false,entries:[]},
-  foot:{actions:[1,2,5,6],exprCc:11,exprPid:16},
-  ir:null, busy:false, midiAccess:null,
+  foot:{actions:[1,2,5,6],exprCc:11,exprPid:16,holdActions:[0,0,0,0],
+        exprMin:0,exprMax:127,exprCurve:0,morphCc:24,morphRampMs:1500,
+        morphAutoBars:1,doubleActions:[0,0,0,0],
+        switchCc:[20,21,22,23],
+        learn:Array.from({length:8},()=>({cc:0xFF,pid:0xFFFF}))},
+  deviceStatus:null,
+  morph:null, /* null = not read yet / device has no morph */
+  ir:null, nam:null, namStatus:null, loop:null, drum:null, keys:null,
+  library:[], busy:false, midiAccess:null,
 };
 function log(msg, cls){
   const el=$('log');
@@ -1464,7 +3526,10 @@ const blockEls=F.BLOCKS.map(block=>{
 const paramEls={};
 {
   const wrap=$('params');
-  const order=[...F.BLOCKS.flatMap(b=>b.params),...F.MASTER_PARAMS];
+  const pitchWrap=$('pitch-params');
+  const autoWrap=$('auto-params');
+  const order=[...F.BLOCKS.flatMap(b=>b.params),...F.PITCH_PARAMS,
+               43,44,...F.AUTO_PARAMS,...F.MASTER_PARAMS];
   for (const pid of order){
     const meta=F.PARAMS[pid];
     const row=document.createElement('div'); row.className='param';
@@ -1491,9 +3556,11 @@ const paramEls={};
     input.id='param-'+pid; input.disabled=true;
     row.appendChild(input);
     const output=document.createElement('output');
-    output.textContent=meta.def+(pid===11?' ms':'');
+    output.textContent=F.MODELS[pid]?F.MODELS[pid][meta.def]
+      :meta.def+(pid===11?' ms':'');
     row.appendChild(output);
-    wrap.appendChild(row);
+    ((F.PITCH_PARAMS.includes(pid)||pid===43||pid===44)?pitchWrap:
+     F.AUTO_PARAMS.includes(pid)?autoWrap:wrap).appendChild(row);
     paramEls[pid]={input,output};
   }
 }
@@ -1520,16 +3587,25 @@ $('eq-enabled').addEventListener('change',()=>{
 const footSelects=['A','B','C','D'].map((name,i)=>{
   const row=document.createElement('div'); row.className='row';
   const label=document.createElement('label');
-  label.textContent='Switch '+name+' (CC'+(20+i)+')';
-  const select=document.createElement('select');
-  F.FOOT_ACTIONS.forEach((action,a)=>{
-    const o=document.createElement('option');
-    o.value=a;o.textContent=action;select.appendChild(o);
-  });
-  select.disabled=true;
-  row.append(label,select);
+  label.textContent='Switch '+name+' (CC'+(20+i)+') tap';
+  const mk=(what)=>{
+    const select=document.createElement('select');
+    select.setAttribute('aria-label','Switch '+name+' '+what+' action');
+    F.FOOT_ACTIONS.forEach((action,a)=>{
+      const o=document.createElement('option');
+      o.value=a;o.textContent=action;select.appendChild(o);
+    });
+    select.disabled=true;
+    return select;
+  };
+  const tap=mk('tap'), hold=mk('hold'), dbl=mk('double-tap');
+  const holdLabel=document.createElement('label');
+  holdLabel.textContent='hold';
+  const dblLabel=document.createElement('label');
+  dblLabel.textContent='double';
+  row.append(label,tap,holdLabel,hold,dblLabel,dbl);
   $('foot-rows').appendChild(row);
-  return select;
+  return {tap,hold,dbl,label};
 });
 {
   const sel=$('expr-pid');
@@ -1537,8 +3613,15 @@ const footSelects=['A','B','C','D'].map((name,i)=>{
     const o=document.createElement('option');
     o.value=p.pid;o.textContent=p.label;sel.appendChild(o);
   });
+  const morphOpt=document.createElement('option');
+  morphOpt.value=F.EXPR_TARGET_MORPH;
+  morphOpt.textContent='MORPH A↔B';
+  sel.appendChild(morphOpt);
   sel.value=16; sel.disabled=true;
   $('expr-cc').value=11; $('expr-cc').disabled=true;
+  $('morph-cc').value=24; $('morph-cc').disabled=true;
+  $('morph-ramp-ms').value=1500; $('morph-ramp-ms').disabled=true;
+  $('morph-auto-bars').value=1; $('morph-auto-bars').disabled=true;
 }
 
 /* ---------- render ---------- */
@@ -1600,27 +3683,273 @@ function renderSetlist(){
   });
 }
 function renderFoot(){
-  footSelects.forEach((s,i)=>s.value=state.foot.actions[i]);
+  footSelects.forEach((s,i)=>{
+    s.tap.value=state.foot.actions[i];
+    s.hold.value=state.foot.holdActions[i];
+    s.dbl.value=(state.foot.doubleActions||[0,0,0,0])[i];
+    s.label.textContent='Switch '+'ABCD'[i]+' (CC'+
+      ((state.foot.switchCc||[20,21,22,23])[i])+') tap';
+  });
   $('expr-cc').value=state.foot.exprCc;
   $('expr-pid').value=state.foot.exprPid;
+  $('morph-cc').value=state.foot.morphCc;
+  $('morph-ramp-ms').value=state.foot.morphRampMs;
+  $('morph-auto-bars').value=state.foot.morphAutoBars;
+}
+let morphDragging=false;
+const morphBlockRows=[], morphSceneRows=[];
+{
+  const blocks=$('morph-blocks'), scenes=$('morph-scenes');
+  F.MORPH_BLOCKS.forEach((name,i)=>{
+    const row=document.createElement('div'); row.className='morph-cfg';
+    const label=document.createElement('label');
+    const check=document.createElement('input');
+    check.type='checkbox'; check.checked=true; check.disabled=true;
+    check.id='morph-block-on-'+i;
+    check.setAttribute('aria-label',name+' morph enabled');
+    label.append(check,document.createTextNode(' '+name));
+    const slider=document.createElement('input');
+    slider.type='range'; slider.min='0'; slider.max='200';
+    slider.step='1'; slider.value='100'; slider.disabled=true;
+    slider.id='morph-block-amount-'+i;
+    slider.setAttribute('aria-label',name+' morph amount percent');
+    const out=document.createElement('output');
+    out.id='morph-block-out-'+i; out.textContent='100%';
+    check.addEventListener('change',()=>
+      morphCommand(c=>c.setMorphBlockEnabled(i,check.checked),
+                   name+' morph '+(check.checked?'on':'off')));
+    let timer=null;
+    slider.addEventListener('input',()=>{
+      out.textContent=slider.value+'%';
+      clearTimeout(timer);
+      timer=setTimeout(()=>morphCommand(
+        c=>c.setMorphBlockAmount(i,Number(slider.value)),null),60);
+    });
+    row.append(label,slider,out); blocks.appendChild(row);
+    morphBlockRows.push({check,slider,out});
+  });
+  for (let i=0;i<4;i++){
+    const row=document.createElement('div'); row.className='morph-cfg';
+    const label=document.createElement('label');
+    const check=document.createElement('input');
+    check.type='checkbox'; check.disabled=true;
+    check.id='morph-scene-on-'+i;
+    check.setAttribute('aria-label',
+      'Scene '+'ABCD'[i]+' morph target enabled');
+    label.append(check,
+      document.createTextNode(' SCENE '+'ABCD'[i]+' TGT'));
+    const slider=document.createElement('input');
+    slider.type='range'; slider.min='0'; slider.max='100';
+    slider.step='1'; slider.value='0'; slider.disabled=true;
+    slider.id='morph-scene-target-'+i;
+    slider.setAttribute('aria-label',
+      'Scene '+'ABCD'[i]+' morph target percent');
+    const out=document.createElement('output');
+    out.id='morph-scene-out-'+i; out.textContent='0%';
+    check.addEventListener('change',()=>
+      morphCommand(c=>c.setMorphSceneTarget(
+        i,Number(slider.value),check.checked),
+        'scene '+'ABCD'[i]+' target '+(check.checked?'on':'off')));
+    let timer=null;
+    slider.addEventListener('input',()=>{
+      out.textContent=slider.value+'%';
+      clearTimeout(timer);
+      timer=setTimeout(()=>morphCommand(
+        c=>c.setMorphSceneTarget(i,Number(slider.value),
+                                 check.checked),null),60);
+    });
+    row.append(label,slider,out); scenes.appendChild(row);
+    morphSceneRows.push({check,slider,out});
+  }
+}
+function renderMorphConfig(){
+  const cfg=state.morph?state.morph.morphConfig:null;
+  const on=!!state.client&&!!cfg;
+  morphBlockRows.forEach((r,i)=>{
+    r.check.disabled=!on; r.slider.disabled=!on;
+    if (!cfg) return;
+    r.check.checked=!!(cfg.blockMask&(1<<i));
+    if (document.activeElement!==r.slider){
+      r.slider.value=cfg.amounts[i];
+      r.out.textContent=cfg.amounts[i]+'%';
+    }
+  });
+  morphSceneRows.forEach((r,i)=>{
+    r.check.disabled=!on; r.slider.disabled=!on;
+    if (!cfg) return;
+    r.check.checked=!!(cfg.sceneTargetEnabled&(1<<i));
+    if (document.activeElement!==r.slider){
+      r.slider.value=cfg.sceneTargets[i];
+      r.out.textContent=cfg.sceneTargets[i]+'%';
+    }
+  });
+}
+function renderMorph(){
+  const m=state.morph;
+  const slider=$('morph-slider');
+  if (!m){
+    $('morph-meta').textContent=state.client
+      ? 'MORPH — device did not answer GET_MORPH (older firmware?)'
+      : 'MORPH — connect to read position';
+    $('btn-morph-auto').setAttribute('aria-pressed','false');
+    renderMorphConfig();
+    return;
+  }
+  if (!morphDragging) slider.value=m.target;
+  $('morph-meta').innerHTML=
+    'MORPH <b>'+(m.permille/10).toFixed(1)+'%</b> · '+
+    m.permille+'‰ heard · target '+m.target+'‰ · <b>'+m.modeName+
+    '</b> · CC'+m.morphCc+' · ramp '+m.rampMs+' ms · auto '+
+    m.autoBars+' bar'+(m.autoBars===1?'':'s')+' @ '+m.bpm+' BPM'+
+    (m.permille>=500?' · discrete fields: B':' · discrete fields: A');
+  $('btn-morph-auto').setAttribute('aria-pressed',
+    m.mode===3?'true':'false');
+  renderMorphConfig();
+}
+function renderNam(){
+  const st=state.namStatus;
+  $('nam-status').textContent = st
+    ? 'device: '+(st.dedicated?'DEDICATED ON':st.loaded?'ready':'no model')+
+      (st.loaded?' · '+st.name+' · '+st.sampleRate+' Hz'+
+        (st.synthetic?' · synthetic':'')+
+        (st.persisted?' · saved':' · RAM only')+
+        ' · in '+st.inputGain+'% out '+st.outputGain+'%':'')
+    : 'device NAM status unknown';
+  if (st){
+    $('nam-in-gain').value=st.inputGain;
+    $('nam-out-gain').value=st.outputGain;
+  }
+}
+function renderLoop(){
+  const st=state.loop;
+  $('loop-status').textContent = st
+    ? 'device: '+st.stateName+(st.pending?' (armed '+st.pending+')':'')+
+      ' · '+st.modeName+' · Q '+st.quantName+' · '+st.bpm+' BPM '+
+      st.sig+'/4 · '+(st.lengthMs/1000).toFixed(2)+'s / '+
+      (st.maxMs/1000).toFixed(1)+'s · '+(st.barsX100/100).toFixed(2)+
+      ' bars · '+st.speed+'% '+(st.reverse?'REV':'FWD')+
+      (st.undo?' · UNDO ready':'')+(st.redo?' · REDO ready':'')
+    : 'device looper status unknown';
+  if (st){
+    $('loop-mode').value=st.mode;
+    $('loop-quant').value=st.quant;
+    $('loop-speed').value=st.speed;
+    $('loop-reverse').checked=st.reverse;
+    $('loop-bpm').value=st.bpm;
+    $('loop-sig').value=st.sig;
+  }
+}
+function renderDrum(){
+  const st=state.drum;
+  $('drum-status').textContent = st
+    ? 'device: '+st.patternName+' '+
+      (st.armed?'ARMED':st.playing?'PLAY':'STOP')+
+      ' · '+st.bpm+' BPM '+st.sig+'/4 · level '+st.level+
+      '% · swing '+st.swing+'%'+(st.fill?' · fill':'')+
+      (st.playing?' · bar '+(st.bar+1)+' step '+(st.step+1):'')
+    : 'device drum status unknown';
+  if (st){
+    $('drum-pattern').value=st.pattern;
+    $('drum-level').value=st.level;
+    $('drum-swing').value=st.swing;
+    $('drum-fill').checked=st.fill;
+    $('drum-bpm').value=st.bpm;
+    $('drum-sig').value=st.sig;
+  }
+}
+function renderKeys(){
+  const st=state.keys;
+  $('keys-status').textContent = st
+    ? 'device: '+st.timbreAName+' / '+st.timbreBName+' '+
+      st.modeName+' split '+st.split+' bal '+st.balance+
+      '% lvl '+st.level+'% · arp '+
+      (st.arpOn?st.arpModeName+' '+st.arpDivName+' gate '+
+       st.arpGate+'% oct '+st.arpOct:'OFF')+
+      ' · '+st.bpm+' BPM · '+st.active+' voices '+st.held+' held'+
+      (st.dedicated?' · DEDICATED ('+st.sourceName+')':'')+
+      ' · auto-enter '+(st.autoEnter?'ON':'OFF')
+    : 'device keys status unknown';
+  if (st){
+    $('keys-timbre-a').value=st.timbreA;
+    $('keys-timbre-b').value=st.timbreB;
+    $('keys-mode').value=st.mode;
+    $('keys-split').value=st.split;
+    $('keys-balance').value=st.balance;
+    $('keys-level').value=st.level;
+    $('keys-arp-on').checked=st.arpOn;
+    $('keys-arp-mode').value=st.arpMode;
+    $('keys-arp-div').value=st.arpDiv;
+    $('keys-arp-gate').value=st.arpGate;
+    $('keys-arp-oct').value=st.arpOct;
+    $('keys-bpm').value=st.bpm;
+    $('keys-auto-enter').checked=st.autoEnter;
+  }
+}
+function renderBattery(){
+  const d=state.deviceStatus;
+  $('battery').textContent=d?
+    'battery '+d.batteryLabel+' · '+d.zoneName+' · CPU '+
+    (d.cpuPermille/10)+'%'+(d.safeMode?' · SAFE MODE':'')
+    :'battery —';
+  $('btn-undo').disabled=!state.client||!undoStack.canUndo;
+  $('btn-redo').disabled=!state.client||!undoStack.canRedo;
 }
 function renderAll(){ renderPreset();renderParams();renderEq();
-                      renderSetlist();renderFoot(); }
+                      renderSetlist();renderFoot();renderMorph();
+                      renderNam(); renderLoop(); renderDrum();
+                      renderKeys(); }
 function setConnectedUI(){
   const on=!!state.client&&!state.busy;
   for (const id of ['btn-disconnect','btn-refresh','btn-prev','btn-next',
                     'btn-save-record','btn-setlist-add','btn-setlist-prev',
                     'btn-setlist-next','btn-foot-apply','btn-backup',
-                    'btn-ir-clear'])
+                    'btn-ir-clear','btn-nam-toggle',
+                    'btn-nam-synthetic','btn-nam-clear',
+                    'btn-nam-gains','btn-loop-transport',
+                    'btn-loop-stop','btn-loop-apply',
+                    'btn-loop-download','btn-drum-toggle',
+                    'btn-drum-apply','btn-keys-arp','btn-keys-dedicated',
+                    'btn-keys-apply'])
     $(id).disabled=!on;
   $('btn-restore').disabled=!on||!$('restore-file').files.length;
   $('btn-ir-upload').disabled=!on||!state.ir;
-  document.querySelectorAll('#params input,#params select,#chain select,'+
+  $('btn-library-save-preset').disabled=!on;
+  $('btn-library-save-ir').disabled=!on&&!state.ir;
+  $('btn-library-import').disabled=!$('library-file').files.length;
+  $('btn-bundle-export').disabled=!on;
+  $('btn-bundle-import').disabled=!on||!$('bundle-file').files.length;
+  renderBattery();
+  renderLibrary();
+  $('btn-nam-upload').disabled=!on||!state.nam;
+  $('nam-in-gain').disabled=!on; $('nam-out-gain').disabled=!on;
+  $('btn-loop-undo').disabled=!on||!(state.loop&&state.loop.undo);
+  $('btn-loop-redo').disabled=!on||!(state.loop&&state.loop.redo);
+  $('btn-loop-upload').disabled=!on||!$('loop-file').files.length;
+  for (const id of ['loop-mode','loop-quant','loop-speed',
+                    'loop-reverse','loop-bpm','loop-sig',
+                    'drum-pattern','drum-level','drum-swing',
+                    'drum-fill','drum-bpm','drum-sig',
+                    'keys-timbre-a','keys-timbre-b','keys-mode',
+                    'keys-split','keys-balance','keys-level',
+                    'keys-arp-on','keys-arp-mode','keys-arp-div',
+                    'keys-arp-gate','keys-arp-oct','keys-bpm'])
+    $(id).disabled=!on;
+  document.querySelectorAll('#params input,#params select,'+
+    '#pitch-params input,#pitch-params select,#chain select,'+
+    '#auto-params input,#auto-params select,'+
     '#eq-bands input,#foot-rows select')
     .forEach(el=>el.disabled=!on);
   $('eq-enabled').disabled=!on;
   $('expr-cc').disabled=!on; $('expr-pid').disabled=!on;
-  renderPreset(); renderSetlist();
+  $('morph-cc').disabled=!on; $('morph-ramp-ms').disabled=!on;
+  $('morph-auto-bars').disabled=!on;
+  const morphOn=on&&!!state.morph;
+  for (const id of ['morph-slider','btn-morph-a','btn-morph-b',
+                    'btn-morph-capture','btn-morph-ramp','btn-morph-auto',
+                    'btn-morph-hold','btn-morph-reset'])
+    $(id).disabled=!morphOn;
+  renderPreset(); renderSetlist(); renderMorph(); renderNam();
+  renderLoop(); renderDrum(); renderKeys();
 }
 async function guard(fn){
   if (!state.client){ log('not connected','err'); return; }
@@ -1635,7 +3964,34 @@ async function refresh(){
   state.eq=await c.getGlobalEq();
   state.setlist=await c.getSetlist();
   state.foot=await c.getFootswitch();
+  try{ state.namStatus=await c.getNam(); }
+  catch(e){ state.namStatus=null;
+            log('GET_NAM: '+e.message+' — NAM controls may fail',
+                'err'); }
+  try{ state.loop=await c.getLoop(); }
+  catch(e){ state.loop=null;
+            log('GET_LOOP: '+e.message+' — looper controls may fail',
+                'err'); }
+  try{ state.drum=await c.getDrum(); }
+  catch(e){ state.drum=null;
+            log('GET_DRUM: '+e.message+' — drum controls may fail',
+                'err'); }
+  try{ state.keys=await c.getKeys(); }
+  catch(e){ state.keys=null;
+            log('GET_KEYS: '+e.message+' — keys controls may fail',
+                'err'); }
+  try{ state.deviceStatus=await c.getDeviceStatus(); }
+  catch(e){ state.deviceStatus=null;
+            log('GET_DEVICE_STATUS: '+e.message+
+                ' — battery display unavailable (older firmware?)',
+                'err'); }
+  renderBattery();
+  try{ state.morph=await c.getMorph(); }
+  catch(e){ state.morph=null;
+            log('GET_MORPH: '+e.message+' — morph controls disabled',
+                'err'); }
   renderAll();
+  scheduleMorphPoll();
   setStatus('<b>connected</b> · '+state.transportName+
     ' · proto v'+ping.version+' · '+ping.pidCount+' PIDs · IR '+
     ping.irLen+' taps');
@@ -1648,7 +4004,10 @@ async function refresh(){
 
 /* ---------- param sending (coalesced) ---------- */
 const pendingParams=new Map(); let paramTimer=null;
+const undoStack=new F.UndoStack(100);
+const undoBefore=new Map(); let applyingUndo=false;
 function queueParam(pid,value){
+  if (!undoBefore.has(pid)) undoBefore.set(pid,state.values[pid]);
   state.values[pid]=value;
   pendingParams.set(pid,value);
   if (!paramTimer) paramTimer=setTimeout(flushParams,40);
@@ -1662,8 +4021,13 @@ async function flushParams(){
 }
 async function sendParam(pid,value,quiet){
   if (!state.client) return;
+  const before=undoBefore.has(pid)?undoBefore.get(pid)
+                                  :state.values[pid];
+  undoBefore.delete(pid);
   try{
     const echoed=await state.client.setParam(pid,value);
+    if (!applyingUndo) undoStack.push(pid,before,echoed);
+    renderBattery();
     state.values[pid]=echoed;
     if (state.preset) state.preset.dirty=true;
     renderParams(); renderPreset();
@@ -1682,6 +4046,106 @@ function queueEq(){
   },120);
 }
 
+/* ---------- morph ---------- */
+/* Poll GET_MORPH only while the position is actually moving
+ * (ramp/hold/auto, or heard still chasing target): the protocol
+ * serialises requests, so idle polling would just add latency
+ * to parameter edits. */
+let morphPollTimer=null;
+function morphAnimating(){
+  const m=state.morph;
+  return !!m&&(m.mode!==0||Math.abs(m.permille-m.target)>1);
+}
+function scheduleMorphPoll(){
+  if (morphPollTimer||!state.client||!morphAnimating()) return;
+  morphPollTimer=setTimeout(async()=>{
+    morphPollTimer=null;
+    if (!state.client||state.busy) return;
+    try{
+      state.morph=await state.client.getMorph();
+      renderMorph();
+    }catch(e){ log('GET_MORPH poll: '+e.message,'err'); return; }
+    scheduleMorphPoll();
+  },150);
+}
+async function morphCommand(fn,label){
+  await guard(async()=>{
+    state.morph=await fn(state.client);
+    renderMorph(); setConnectedUI();
+    if (label) log(label+' — morph '+state.morph.permille+
+                   '‰ '+state.morph.modeName,'ok');
+    scheduleMorphPoll();
+  });
+}
+let morphSendTimer=null, morphPending=null;
+function queueMorphPermille(v){
+  morphPending=v;
+  if (state.morph){ state.morph.target=v; state.morph.mode=0;
+                    state.morph.modeName='MAN'; renderMorph(); }
+  if (!morphSendTimer) morphSendTimer=setTimeout(async()=>{
+    morphSendTimer=null;
+    const value=morphPending; morphPending=null;
+    await morphCommand(c=>c.setMorphPermille(value),null);
+  },40);
+}
+{
+  const slider=$('morph-slider');
+  slider.addEventListener('pointerdown',()=>{morphDragging=true;});
+  slider.addEventListener('pointerup',()=>{morphDragging=false;});
+  slider.addEventListener('input',()=>
+    queueMorphPermille(Number(slider.value)));
+  slider.addEventListener('change',()=>{morphDragging=false;});
+}
+$('btn-morph-a').addEventListener('click',()=>
+  morphCommand(c=>c.setMorphPermille(0),'morph to A'));
+$('btn-morph-b').addEventListener('click',()=>
+  morphCommand(c=>c.setMorphPermille(1000),'morph to B'));
+$('btn-morph-capture').addEventListener('click',async()=>{
+  if (!confirm('Capture side B from the current side A sound?\n\n'+
+      'The previous B of this preset is replaced and the preset is '+
+      'marked unsaved. Then dial the new A and sweep the slider. '+
+      'Save on the pedal to persist B.')) return;
+  await morphCommand(c=>c.captureMorphB(),'captured morph side B');
+  await guard(async()=>{
+    state.preset=await state.client.getPreset();
+    renderPreset();
+  });
+});
+$('btn-morph-ramp').addEventListener('click',()=>
+  morphCommand(c=>c.toggleMorphRamp(),'morph ramp toggled'));
+$('btn-morph-reset').addEventListener('click',()=>
+  morphCommand(c=>c.resetMorphConfig(),
+               'morph blocks reset (all on, 100%, targets off)'));
+$('btn-morph-auto').addEventListener('click',()=>
+  morphCommand(c=>c.setMorphAuto(
+    !(state.morph&&state.morph.mode===3)),'morph auto toggled'));
+{
+  const holdBtn=$('btn-morph-hold');
+  let holding=false;
+  const start=(e)=>{
+    if (holding||!state.client||!state.morph) return;
+    holding=true; holdBtn.classList.add('holding');
+    morphCommand(c=>c.setMorphHold(true),null);
+    e.preventDefault();
+  };
+  const stop=()=>{
+    if (!holding) return;
+    holding=false; holdBtn.classList.remove('holding');
+    morphCommand(c=>c.setMorphHold(false),
+                 'morph hold released (frozen)');
+  };
+  holdBtn.addEventListener('pointerdown',start);
+  holdBtn.addEventListener('pointerup',stop);
+  holdBtn.addEventListener('pointerleave',stop);
+  holdBtn.addEventListener('pointercancel',stop);
+  holdBtn.addEventListener('keydown',(e)=>{
+    if ((e.key===' '||e.key==='Enter')&&!e.repeat) start(e);
+  });
+  holdBtn.addEventListener('keyup',(e)=>{
+    if (e.key===' '||e.key==='Enter') stop();
+  });
+}
+
 /* ---------- preset actions ---------- */
 async function selectPreset(slot){
   if (!state.client||state.busy) return;
@@ -1692,7 +4156,9 @@ async function selectPreset(slot){
     await state.client.selectPreset(slot);
     state.preset=await state.client.getPreset();
     state.values=await state.client.getAllParams();
-    renderAll();
+    if (state.morph)
+      try{ state.morph=await state.client.getMorph(); }catch(e){}
+    renderAll(); setConnectedUI();
     log('selected '+slotLabel(state.preset.slot)+' '+
         state.preset.name,'ok');
   });
@@ -1717,7 +4183,8 @@ $('btn-save-record').addEventListener('click',async()=>{
   try{
     const record=F.buildPresetRecord({
       name, enabled:state.preset?state.preset.enabled:0xFF,
-      dither:true, order:[0,1,2,3,4,5,6,7], values:state.values});
+      dither:true, order:[0,1,2,3,4,5,6,7], values:state.values,
+      morphConfig:state.morph?state.morph.morphConfig:undefined});
     await state.client.writePresetRecord(slot,record);
     log('preset record written to '+slotLabel(slot)+' "'+name+'"','ok');
     if (state.preset&&slot===state.preset.slot) await refresh();
@@ -1744,13 +4211,33 @@ for (const [id,dir] of [['btn-setlist-prev',-1],['btn-setlist-next',1]])
     await refresh();
   }));
 $('btn-foot-apply').addEventListener('click',()=>guard(async()=>{
-  const cfg={actions:footSelects.map(s=>Number(s.value)),
+  /* Merge over the device-read cfg so expression calibration
+   * (not edited here) survives the 19 B write. */
+  const cfg={...state.foot,
+             actions:footSelects.map(s=>Number(s.tap.value)),
+             holdActions:footSelects.map(s=>Number(s.hold.value)),
+             doubleActions:footSelects.map(s=>Number(s.dbl.value)),
              exprCc:Number($('expr-cc').value),
-             exprPid:Number($('expr-pid').value)};
-  if (cfg.exprCc>=20&&cfg.exprCc<24)
-    throw new Error('expression CC 20–23 is unreachable (footswitches)');
+             exprPid:Number($('expr-pid').value),
+             morphCc:Number($('morph-cc').value),
+             morphRampMs:Number($('morph-ramp-ms').value),
+             morphAutoBars:Number($('morph-auto-bars').value)};
+  if ((cfg.switchCc||[]).includes(cfg.exprCc))
+    throw new Error('expression CC is a footswitch CC (unreachable)');
+  if ((cfg.switchCc||[]).includes(cfg.morphCc))
+    throw new Error('morph CC is a footswitch CC (unreachable)');
+  if (!(cfg.morphRampMs>=100&&cfg.morphRampMs<=10000))
+    throw new Error('morph ramp must be 100..10000 ms');
+  if (!(cfg.morphAutoBars>=1&&cfg.morphAutoBars<=8))
+    throw new Error('morph auto must be 1..8 bars');
   state.foot=await state.client.setFootswitch(cfg);
-  renderFoot(); log('footswitch assignment saved','ok');
+  renderFoot();
+  if (state.morph)
+    try{ state.morph=await state.client.getMorph(); renderMorph(); }
+    catch(e){}
+  log('footswitch + morph settings saved (morph CC'+state.foot.morphCc+
+      ', ramp '+state.foot.morphRampMs+' ms, auto '+
+      state.foot.morphAutoBars+' bar(s))','ok');
 }));
 
 /* ---------- IR ---------- */
@@ -1780,7 +4267,7 @@ $('ir-file').addEventListener('change',async()=>{
     state.ir=ir; drawIr(ir.taps);
     $('ir-info').textContent=file.name+': '+ir.sourceRate+' Hz, '+
       ir.channels+' ch, '+ir.sourceFrames+' frames -> '+ir.taps.length+
-      ' taps'+(ir.truncated?' (truncated to 128)':'')+
+      ' taps'+(ir.truncated?' (truncated to 256)':'')+
       ', peak was '+ir.peakBefore.toFixed(3);
     log('IR ready: '+ir.taps.length+' taps from '+file.name,'ok');
   }catch(e){
@@ -1802,6 +4289,529 @@ $('btn-ir-clear').addEventListener('click',()=>guard(async()=>{
   log('IR cleared, persisted='+(r.persisted?'yes':'no'),'ok');
   await refresh();
 }));
+
+/* ---------- NAM dedicated mode ---------- */
+$('nam-file').addEventListener('change',async()=>{
+  const file=$('nam-file').files[0];
+  state.nam=null; setConnectedUI();
+  if (!file) return;
+  try{
+    const parsed=F.parseNamFile(await file.text());
+    if (parsed.sampleRate!==48000)
+      throw new Error('sample_rate '+parsed.sampleRate+
+        ' != 48000 (no resampler on device)');
+    const built=F.namToBinary(parsed);
+    state.nam={parsed,binary:built.binary,clipped:built.clipped};
+    $('nam-info').textContent=file.name+': '+parsed.name+' · '+
+      F.NAM_WEIGHTS+' weights · '+parsed.sampleRate+' Hz · '+
+      'output trim '+built.outputGain+'%'+
+      (built.clipped?' · '+built.clipped+' clipped values':'');
+    log('NAM ready: '+parsed.name+' from '+file.name,'ok');
+  }catch(e){
+    $('nam-info').textContent='NAM load failed: '+e.message;
+    log('NAM load: '+e.message,'err');
+  }
+  setConnectedUI();
+});
+$('btn-nam-upload').addEventListener('click',()=>guard(async()=>{
+  if (!state.nam) return;
+  state.namStatus=await state.client.uploadNam(state.nam.binary,true);
+  log('NAM committed + dedicated ON: '+state.namStatus.name+
+      ', persisted='+(state.namStatus.persisted?'yes':
+      'NO (RAM only — bank unavailable)'),
+      state.namStatus.persisted?'ok':'err');
+  renderNam(); setConnectedUI();
+}));
+$('btn-nam-toggle').addEventListener('click',()=>guard(async()=>{
+  const on=state.namStatus&&state.namStatus.dedicated;
+  state.namStatus=await state.client.setNam(
+    on?F.NAM_SUBOP.OFF:F.NAM_SUBOP.ON,0);
+  log('NAM dedicated '+(state.namStatus.dedicated?'ON':'OFF'),'ok');
+  renderNam(); setConnectedUI();
+}));
+$('btn-nam-synthetic').addEventListener('click',()=>guard(async()=>{
+  state.namStatus=await state.client.setNam(F.NAM_SUBOP.SYNTHETIC,0);
+  log('NAM synthetic test model ON (RAM only)','ok');
+  renderNam(); setConnectedUI();
+}));
+$('btn-nam-clear').addEventListener('click',()=>guard(async()=>{
+  if (!confirm('Clear the NAM model on the device?')) return;
+  state.namStatus=await state.client.setNam(F.NAM_SUBOP.CLEAR,0);
+  log('NAM model cleared','ok');
+  renderNam(); setConnectedUI();
+}));
+$('btn-nam-gains').addEventListener('click',()=>guard(async()=>{
+  await state.client.setNam(F.NAM_SUBOP.INPUT_GAIN,
+    Number($('nam-in-gain').value));
+  state.namStatus=await state.client.setNam(F.NAM_SUBOP.OUTPUT_GAIN,
+    Number($('nam-out-gain').value));
+  log('NAM trims in '+state.namStatus.inputGain+'% out '+
+      state.namStatus.outputGain+'%','ok');
+  renderNam(); setConnectedUI();
+}));
+
+/* ---------- looper ---------- */
+async function loopCommand(subop,value,label){
+  await guard(async()=>{
+    state.loop=await state.client.setLoop(subop,value||0);
+    renderLoop(); setConnectedUI();
+    if (label) log(label+' — looper '+state.loop.stateName+' '+
+                   (state.loop.lengthMs/1000).toFixed(2)+'s','ok');
+  });
+}
+$('btn-loop-transport').addEventListener('click',
+  ()=>loopCommand(F.LOOP_SUBOP.TRANSPORT,0,'transport'));
+$('btn-loop-stop').addEventListener('click',
+  ()=>loopCommand(F.LOOP_SUBOP.STOP_CLEAR,0,'stop/clear'));
+$('btn-loop-undo').addEventListener('click',
+  ()=>loopCommand(F.LOOP_SUBOP.UNDO,0,'undo layer'));
+$('btn-loop-redo').addEventListener('click',
+  ()=>loopCommand(F.LOOP_SUBOP.REDO,0,'redo layer'));
+$('btn-loop-apply').addEventListener('click',()=>guard(async()=>{
+  const c=state.client, S=F.LOOP_SUBOP;
+  state.loop=await c.setLoop(S.MODE,Number($('loop-mode').value));
+  state.loop=await c.setLoop(S.QUANT,Number($('loop-quant').value));
+  state.loop=await c.setLoop(S.SPEED,Number($('loop-speed').value));
+  state.loop=await c.setLoop(S.REVERSE,
+    $('loop-reverse').checked?1:0);
+  state.loop=await c.setLoop(S.BPM,Number($('loop-bpm').value));
+  state.loop=await c.setLoop(S.SIG,Number($('loop-sig').value));
+  renderLoop(); setConnectedUI();
+  log('looper config applied + saved on pedal','ok');
+}));
+function loopProgress(done,total){
+  const bar=$('loop-progress');
+  bar.hidden=false; bar.value=total?done/total*100:0;
+  if (done>=total) setTimeout(()=>{bar.hidden=true;},600);
+}
+$('btn-loop-download').addEventListener('click',()=>guard(async()=>{
+  const file=await state.client.downloadLoop(loopProgress);
+  const blob=new Blob([file],{type:'application/octet-stream'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='flipside-loop-'+
+    new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')+
+    '.flloop';
+  a.click(); URL.revokeObjectURL(a.href);
+  log('loop downloaded ('+file.length+' B .flloop)','ok');
+}));
+$('loop-file').addEventListener('change',setConnectedUI);
+$('btn-loop-upload').addEventListener('click',()=>guard(async()=>{
+  const file=$('loop-file').files[0];
+  if (!file) return;
+  const bytes=new Uint8Array(await file.arrayBuffer());
+  state.loop=await state.client.uploadLoop(bytes,loopProgress);
+  renderLoop(); setConnectedUI();
+  log('loop uploaded: '+(state.loop.lengthMs/1000).toFixed(2)+
+      's '+state.loop.modeName+' (stopped, press transport)','ok');
+}));
+
+/* ---------- drums ---------- */
+async function drumCommand(subop,value,label){
+  await guard(async()=>{
+    state.drum=await state.client.setDrum(subop,value||0);
+    renderDrum(); setConnectedUI();
+    if (label) log(label+' — drums '+state.drum.patternName+' '+
+      (state.drum.playing?'PLAY':'STOP'),'ok');
+  });
+}
+$('btn-drum-toggle').addEventListener('click',
+  ()=>drumCommand(F.DRUM_SUBOP.TOGGLE,0,'toggle'));
+$('btn-drum-apply').addEventListener('click',()=>guard(async()=>{
+  const c=state.client, S=F.DRUM_SUBOP;
+  state.drum=await c.setDrum(S.PATTERN,Number($('drum-pattern').value));
+  state.drum=await c.setDrum(S.LEVEL,Number($('drum-level').value));
+  state.drum=await c.setDrum(S.SWING,Number($('drum-swing').value));
+  state.drum=await c.setDrum(S.FILL,$('drum-fill').checked?1:0);
+  state.drum=await c.setDrum(S.BPM,Number($('drum-bpm').value));
+  state.drum=await c.setDrum(S.SIG,Number($('drum-sig').value));
+  renderDrum(); setConnectedUI();
+  log('drum config applied + saved on pedal','ok');
+}));
+
+/* ---------- KEYS synth ---------- */
+async function keysCommand(subop,value,label){
+  await guard(async()=>{
+    state.keys=await state.client.setKeys(subop,value||0);
+    renderKeys(); setConnectedUI();
+    if (label) log(label+' — KEYS '+state.keys.timbreAName+
+      ' arp '+(state.keys.arpOn?'ON':'OFF'),'ok');
+  });
+}
+$('btn-keys-arp').addEventListener('click',
+  ()=>keysCommand(F.KEYS_SUBOP.ARP_TOGGLE,0,'arp toggle'));
+$('btn-keys-dedicated').addEventListener('click',
+  ()=>keysCommand(F.KEYS_SUBOP.DEDICATED,
+    state.keys&&state.keys.dedicated?0:1,'dedicated toggle'));
+$('btn-keys-apply').addEventListener('click',()=>guard(async()=>{
+  const c=state.client, S=F.KEYS_SUBOP;
+  state.keys=await c.setKeys(S.TIMBRE_A,Number($('keys-timbre-a').value));
+  state.keys=await c.setKeys(S.TIMBRE_B,Number($('keys-timbre-b').value));
+  state.keys=await c.setKeys(S.MODE,Number($('keys-mode').value));
+  state.keys=await c.setKeys(S.SPLIT,Number($('keys-split').value));
+  state.keys=await c.setKeys(S.BALANCE,Number($('keys-balance').value));
+  state.keys=await c.setKeys(S.LEVEL,Number($('keys-level').value));
+  state.keys=await c.setKeys(S.ARP_ON,$('keys-arp-on').checked?1:0);
+  state.keys=await c.setKeys(S.ARP_MODE,Number($('keys-arp-mode').value));
+  state.keys=await c.setKeys(S.ARP_DIV,Number($('keys-arp-div').value));
+  state.keys=await c.setKeys(S.ARP_GATE,Number($('keys-arp-gate').value));
+  state.keys=await c.setKeys(S.ARP_OCT,Number($('keys-arp-oct').value));
+  state.keys=await c.setKeys(S.BPM,Number($('keys-bpm').value));
+  state.keys=await c.setKeys(S.AUTO_ENTER,
+    $('keys-auto-enter').checked?1:0);
+  renderKeys(); setConnectedUI();
+  log('KEYS config applied + saved on pedal','ok');
+}));
+
+/* ---------- preset / IR library ---------- */
+const LIBRARY_KEY='flipside-library-v1';
+function libraryPersist(){
+  try{ localStorage.setItem(LIBRARY_KEY,
+         F.serializeLibrary(state.library)); }
+  catch(e){ log('library not persisted: '+e.message,'err'); }
+}
+function libraryLoad(){
+  try{
+    const text=localStorage.getItem(LIBRARY_KEY);
+    if (text) state.library=F.parseLibrary(text).entries;
+  }catch(e){
+    state.library=[];
+    log('stored library unreadable, starting empty: '+e.message,'err');
+  }
+}
+function libraryAdd(entries,label){
+  const merged=F.mergeLibrary(state.library,entries);
+  state.library=merged.entries; libraryPersist(); renderLibrary();
+  log(label+': +'+merged.added+' new, '+merged.skipped+
+      ' already in library ('+state.library.length+' total)',
+      merged.added?'ok':'err');
+  return merged;
+}
+function renderLibrary(){
+  const list=$('library-list'); if (!list) return;
+  const found=F.searchLibrary(state.library,
+    $('library-search').value,$('library-kind').value);
+  $('library-status').textContent=found.length+' of '+
+    state.library.length+' entries';
+  list.textContent='';
+  if (!found.length){
+    const p=document.createElement('p');
+    p.className='note'; p.textContent=state.library.length?
+      'No entries match the search.':
+      'Library is empty. Save the current preset, save a loaded '+
+      'IR, or import a library/backup file.';
+    list.appendChild(p); return;
+  }
+  for (const entry of found){
+    const row=document.createElement('div'); row.className='lib-entry';
+    const kind=document.createElement('span'); kind.className='kind';
+    kind.textContent=entry.kind.toUpperCase();
+    const name=document.createElement('span'); name.className='name';
+    name.textContent=entry.name;
+    const tags=document.createElement('span'); tags.className='tags';
+    tags.textContent=[...entry.tags,
+      entry.kind==='ir'?entry.meta.taps+' taps':'',
+      entry.source].filter(Boolean).join(' · ');
+    const spacer=document.createElement('span'); spacer.className='spacer';
+    row.append(kind,name,tags,spacer);
+    const mk=(label,title,fn,disabled)=>{
+      const b=document.createElement('button');
+      b.textContent=label; b.title=title; b.disabled=!!disabled;
+      b.addEventListener('click',fn); row.appendChild(b); return b;
+    };
+    const fav=mk(entry.favorite?'★':'☆','Toggle favorite',()=>{
+      entry.favorite=!entry.favorite;
+      libraryPersist(); renderLibrary();
+    });
+    fav.setAttribute('aria-pressed',entry.favorite?'true':'false');
+    mk('Tags','Edit tags',()=>{
+      const next=prompt('Tags for '+entry.name+
+        ' (comma separated)',entry.tags.join(', '));
+      if (next===null) return;
+      entry.tags=F.libraryTags(next);
+      libraryPersist(); renderLibrary();
+    });
+    mk(entry.kind==='preset'?'Write to slot':'Upload IR',
+       entry.kind==='preset'?
+         'Write this preset record to the slot chosen above':
+         'Replace the device user IR with this entry',
+       ()=>guard(async()=>{
+         if (entry.kind==='preset'){
+           const slot=Number(saveSlot.value);
+           if (!confirm('Write library preset "'+entry.name+'" to '+
+               slotLabel(slot)+'? The slot\'s stored scenes are '+
+               'replaced; firmware validates before writing.')) return;
+           await state.client.writePresetRecord(slot,
+             F.libraryEntryData(entry));
+           log('library preset "'+entry.name+'" written to '+
+               slotLabel(slot),'ok');
+           if (state.preset&&slot===state.preset.slot) await refresh();
+         } else {
+           if (!confirm('Replace the device user IR with "'+
+               entry.name+'"?')) return;
+           const r=await state.client.uploadIr(
+             F.bytesToTaps(F.libraryEntryData(entry)));
+           log('library IR "'+entry.name+'" committed: '+r.len+
+               ' taps, persisted='+(r.persisted?'yes':'NO'),
+               r.persisted?'ok':'err');
+           await refresh();
+         }
+       }),!state.client||state.busy);
+    mk('Download','Download this entry as a one-entry library',()=>{
+      downloadText(F.serializeLibrary([entry]),
+        'flipside-'+entry.kind+'-'+
+        entry.name.toLowerCase().replace(/[^a-z0-9]+/g,'-')+
+        '.flipside-library.json');
+    });
+    mk('Delete','Remove from library',()=>{
+      if (!confirm('Delete "'+entry.name+'" from the library?')) return;
+      state.library=state.library.filter(e=>e.id!==entry.id);
+      libraryPersist(); renderLibrary();
+    });
+    list.appendChild(row);
+  }
+}
+function downloadText(text,filename){
+  const blob=new Blob([text],{type:'application/json'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob); a.download=filename;
+  a.click(); URL.revokeObjectURL(a.href);
+}
+$('library-search').addEventListener('input',renderLibrary);
+$('library-kind').addEventListener('change',renderLibrary);
+$('library-file').addEventListener('change',setConnectedUI);
+$('btn-library-save-preset').addEventListener('click',()=>guard(async()=>{
+  if (!state.preset) return;
+  const tags=$('library-tags').value;
+  /* Exact capture first: a saved, unedited slot comes back as
+   * its raw 768 B record (scenes/side B/extensions intact). */
+  if (!state.preset.dirty){
+    const rec=await state.client.backupRecord(state.preset.slot);
+    if (rec.present===1){
+      libraryAdd([F.libraryEntryFromPreset(rec.data,
+        {tags,source:'device '+slotLabel(state.preset.slot)})],
+        'preset saved to library (exact device record)');
+      return;
+    }
+    if (rec.present===2)
+      throw new Error('stored record in '+
+        slotLabel(state.preset.slot)+' is corrupt; not saved');
+  }
+  /* Unsaved live sound / factory slot: rebuild from live values.
+   * Honest loss: scenes B-D and morph side B are not captured. */
+  const name=($('save-name').value.trim()||
+              state.preset.name||'USER').toUpperCase();
+  const record=F.buildPresetRecord({
+    name,enabled:state.preset.enabled,
+    dither:true,order:[0,1,2,3,4,5,6,7],values:state.values,
+    morphConfig:state.morph?state.morph.morphConfig:undefined});
+  libraryAdd([F.libraryEntryFromPreset(record,
+    {name,tags,source:'editor live '+slotLabel(state.preset.slot)})],
+    'preset saved to library (live rebuild: scenes B-D/side B '+
+    'not captured)');
+}));
+$('btn-library-save-ir').addEventListener('click',async()=>{
+  try{
+    if (state.ir){
+      const name=($('ir-info').textContent.split(':')[0]||'USER IR')
+        .replace(/\.wav$/i,'').toUpperCase().slice(0,64);
+      libraryAdd([F.libraryEntryFromIr(state.ir.taps,
+        {name,tags:$('library-tags').value,
+         source:'editor WAV import'})],
+        'IR saved to library');
+      return;
+    }
+    if (!state.client) return;
+    const rec=await state.client.backupRecord(83);
+    if (rec.present!==1) throw new Error('no user IR on device');
+    const taps=F.parseIrRecord(rec.data);
+    if (!taps.length) throw new Error('device IR is cleared');
+    libraryAdd([F.libraryEntryFromIr(taps,
+      {name:'DEVICE IR',tags:$('library-tags').value,
+       source:'device user IR'})],
+      'IR saved to library (exact device taps)');
+  }catch(e){ log('library save IR: '+e.message,'err'); }
+});
+$('btn-library-import').addEventListener('click',async()=>{
+  const file=$('library-file').files[0]; if (!file) return;
+  try{
+    const text=await file.text();
+    let doc=null; try{ doc=JSON.parse(text); }catch(e){}
+    if (doc&&doc.format==='flipside-backup'){
+      const {entries,skipped}=F.libraryFromBackup(
+        F.parseBackup(text),file.name);
+      libraryAdd(entries,'backup imported ('+skipped+
+        ' absent/corrupt/cleared skipped)');
+    } else {
+      libraryAdd(F.parseLibrary(text).entries,'library imported');
+    }
+  }catch(e){ log('library import: '+e.message,'err'); }
+});
+$('btn-library-export').addEventListener('click',()=>{
+  if (!state.library.length){ log('library is empty','err'); return; }
+  downloadText(F.serializeLibrary(state.library),
+    'flipside-library-'+
+    new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')+
+    '.flipside-library.json');
+  log('library exported: '+state.library.length+' entries','ok');
+});
+$('btn-library-share').addEventListener('click',async()=>{
+  if (!state.library.length){ log('library is empty','err'); return; }
+  const name='flipside-library.flipside-library.json';
+  const text=F.serializeLibrary(state.library);
+  const file=new File([text],name,{type:'application/json'});
+  if (navigator.canShare&&navigator.canShare({files:[file]})){
+    try{ await navigator.share({files:[file],
+      title:'FLIPSIDE preset/IR library'}); }
+    catch(e){ if (e.name!=='AbortError')
+      log('share: '+e.message,'err'); }
+  } else {
+    downloadText(text,name);
+    log('Web Share unavailable here; library downloaded instead','ok');
+  }
+});
+$('btn-library-clear').addEventListener('click',()=>{
+  if (!state.library.length) return;
+  if (!confirm('Clear the whole local library ('+
+      state.library.length+' entries)? Export first if unsure.'))
+    return;
+  state.library=[]; libraryPersist(); renderLibrary();
+  log('library cleared','ok');
+});
+
+/* ---------- undo / diagnostics / share bundle ---------- */
+async function applyUndo(entry,label){
+  if (!entry) return;
+  applyingUndo=true;
+  try{ await sendParam(entry.pid,entry.value); }
+  finally{ applyingUndo=false; }
+  renderBattery();
+  log(label+' '+F.PARAMS[entry.pid].name+' = '+entry.value,'ok');
+}
+$('btn-undo').addEventListener('click',()=>
+  applyUndo(undoStack.undo(),'undo'));
+$('btn-redo').addEventListener('click',()=>
+  applyUndo(undoStack.redo(),'redo'));
+document.addEventListener('keydown',(e)=>{
+  if (!(e.ctrlKey||e.metaKey)) return;
+  const tag=(e.target&&e.target.tagName)||'';
+  if (tag==='INPUT'&&e.target.type==='text') return;
+  if (e.key.toLowerCase()==='z'&&!e.shiftKey){
+    e.preventDefault(); applyUndo(undoStack.undo(),'undo');
+  } else if (e.key.toLowerCase()==='y'||
+             (e.key.toLowerCase()==='z'&&e.shiftKey)){
+    e.preventDefault(); applyUndo(undoStack.redo(),'redo');
+  }
+});
+$('btn-diagnostics').addEventListener('click',async()=>{
+  const text=F.buildDiagnostics({
+    transport:state.transportName||'none',
+    preset:state.preset, deviceStatus:state.deviceStatus,
+    namStatus:state.namStatus, foot:state.foot,
+    values:state.values,
+    logTail:[...$('log').children].map(el=>el.textContent)});
+  try{
+    await navigator.clipboard.writeText(text);
+    log('diagnostics copied to clipboard','ok');
+  }catch(e){
+    downloadText(text,'flipside-diagnostics.txt');
+    log('clipboard unavailable; diagnostics downloaded','ok');
+  }
+});
+$('bundle-file').addEventListener('change',setConnectedUI);
+$('btn-bundle-export').addEventListener('click',()=>guard(async()=>{
+  if (!state.preset) return;
+  let record=null, exact=false;
+  if (!state.preset.dirty){
+    const rec=await state.client.backupRecord(state.preset.slot);
+    if (rec.present===1){ record=rec.data; exact=true; }
+  }
+  if (!record){
+    const name=($('save-name').value.trim()||
+                state.preset.name||'USER').toUpperCase();
+    record=F.buildPresetRecord({
+      name,enabled:state.preset.enabled,dither:true,
+      order:[0,1,2,3,4,5,6,7],values:state.values,
+      morphConfig:state.morph?state.morph.morphConfig:undefined});
+  }
+  let irTaps=state.ir?state.ir.taps:null;
+  if (!irTaps){
+    try{
+      const rec=await state.client.backupRecord(83);
+      if (rec.present===1){
+        const taps=F.parseIrRecord(rec.data);
+        if (taps.length) irTaps=taps;
+      }
+    }catch(e){}
+  }
+  const namBinary=state.nam?state.nam.binary:null;
+  const text=F.serializeBundle({
+    name:state.preset.name,presetRecord:record,
+    namBinary,irTaps});
+  const fileName='flipside-'+
+    (state.preset.name||'preset').toLowerCase()
+      .replace(/[^a-z0-9]+/g,'-')+'.flipside-bundle.json';
+  const file=new File([text],fileName,{type:'application/json'});
+  if (navigator.canShare&&navigator.canShare({files:[file]})){
+    try{ await navigator.share({files:[file],
+      title:'FLIPSIDE preset bundle'}); }
+    catch(e){ if (e.name!=='AbortError') throw e; }
+  } else downloadText(text,fileName);
+  log('share bundle exported ('+(exact?'exact record':'live rebuild')+
+      (namBinary?', NAM capture included':
+        ', no NAM file loaded here — device capture cannot be read back')+
+      (irTaps?', IR included':', no IR')+')','ok');
+}));
+$('btn-bundle-import').addEventListener('click',()=>guard(async()=>{
+  const files=[...$('bundle-file').files];
+  if (!files.length) return;
+  /* Multi-file: one bundle, or a .nam + .wav pair to stage. */
+  let bundle=null, namBinary=null, irTaps=null;
+  for (const file of files){
+    if (/\.nam$/i.test(file.name)){
+      const parsed=F.parseNamFile(await file.text());
+      namBinary=F.namToBinary(parsed).binary;
+    } else if (/\.wav$/i.test(file.name)){
+      irTaps=F.wavToIr(await file.arrayBuffer()).taps;
+    } else {
+      bundle=F.parseBundle(await file.text());
+    }
+  }
+  const slot=Number(saveSlot.value);
+  const parts=[];
+  if (bundle) parts.push('preset "'+bundle.name+'" → '+slotLabel(slot));
+  if (bundle&&bundle.namBinary||namBinary) parts.push('NAM capture');
+  if (bundle&&bundle.irTaps||irTaps) parts.push('user IR');
+  if (!confirm('Import '+parts.join(' + ')+
+      '?\nNAM import switches dedicated mode ON.')) return;
+  if (bundle)
+    await state.client.writePresetRecord(slot,bundle.presetRecord);
+  const nam=bundle&&bundle.namBinary?bundle.namBinary:namBinary;
+  if (nam) state.namStatus=await state.client.uploadNam(nam,true);
+  const ir=bundle&&bundle.irTaps?bundle.irTaps:irTaps;
+  if (ir) await state.client.uploadIr(ir);
+  log('bundle imported: '+parts.join(' + '),'ok');
+  await refresh();
+}));
+/* Drag & drop anywhere: bundle/.nam/.wav go to the bundle
+ * importer (multi-file), library/backup JSON to library. */
+document.addEventListener('dragover',(e)=>e.preventDefault());
+document.addEventListener('drop',(e)=>{
+  e.preventDefault();
+  const files=[...(e.dataTransfer?e.dataTransfer.files:[])];
+  if (!files.length) return;
+  const dt=new DataTransfer();
+  files.forEach(file=>dt.items.add(file));
+  if (files.some(file=>/\.(nam|wav)$/i.test(file.name)||
+                       /bundle/.test(file.name))){
+    $('bundle-file').files=dt.files; setConnectedUI();
+    log(files.length+' file(s) staged for bundle import','ok');
+  } else {
+    $('library-file').files=dt.files; setConnectedUI();
+    log(files.length+' file(s) staged for library import','ok');
+  }
+});
+libraryLoad();
 
 /* ---------- backup / restore ---------- */
 function progress(done,total,label){
@@ -1881,6 +4891,9 @@ function disconnect(quiet){
   if (state.transport&&state.transport.close)
     try{ state.transport.close(); }catch(e){}
   state.transport=null; state.client=null; state.preset=null;
+  state.morph=null;
+  if (morphPollTimer){ clearTimeout(morphPollTimer);
+                       morphPollTimer=null; }
   if (!quiet){ setStatus('not connected'); log('disconnected'); }
   renderAll(); setConnectedUI();
 }

@@ -4,7 +4,8 @@
  * flip_ble_bond.h — BLE bonding persistence (LTK/IRK/CSRK)
  * in one journal slot of the preset bank.
  *
- * Slot allocation: presets 0..79, spare 80..123, BLE bonds
+ * Slot allocation: presets 0..79, NAM model A/B 80..91, spare 92..122,
+ * user IR 123, BLE bonds
  * 124, footswitch 125, global EQ 126, setlist 127. The bond
  * record is deliberately NOT part of editor backup/restore:
  * key material never leaves the device through the editor

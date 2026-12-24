@@ -4,9 +4,10 @@
 The firmware (read-only here; this tool never edits it) saves a preset
 on the PA1+PA3 chord only in CHAIN/PARAM, latched until both pins are
 released, and a chord already held on another screen arms nothing.
-There is no debounce in its HAL: the panel is sampled raw once per
-main-loop iteration, so contact bounce and press skew are visible to
-the chord logic exactly as scripted. This probe measures where the
+Its HAL scans the panel from TIMER1 at 1 ms with a 3-sample
+debounce and latched press edges (hal/hal_jieli.c panel_sample),
+so bounce trains are filtered before the chord logic and a short
+hold between renders still registers. This probe measures where the
 save lands as skew, hold time, bounce and starting screen vary.
 
 Observable: the preset bank (flash 0x65000..0xa5000) in the
@@ -16,10 +17,12 @@ proves nothing), plus the report's flash-op count.
 
     FLIPSIDE_BIN=/path/flipside.bin python3 tools/chord-check.py [--require]
 
-Observed 2026-12-23 (addendum 5), pinned below: in CHAIN the chord
+Observed 2026-12-23 (addendum 5), updated 2026-12-24 for the
+TIMER1 panel scan, pinned below: in CHAIN the chord
 saves with bounce on either/both pins, with press skew up to 300 ms
-either order, and from a 25 ms hold up (<=20 ms can fall between
-main-loop samples and is missed; 30 ms saved at 4 phases). In HOME
+either order, and from a 5 ms hold up (1-2 ms is under the
+3-sample debounce and is missed; before the scan, <=20 ms could
+fall between main-loop samples). In HOME
 it never saves, clean or bounced -- the addendum-4 "bounce chord
 does not save" was a HOME chord, not a bounce effect. A chord held
 while entering CHAIN arms nothing until released and re-pressed.
@@ -58,10 +61,10 @@ for skew in (20, 100):
     CASES.append((f"skew-right-first-{skew}ms",
                   f"{CHAIN},{chord(1200, hold=800, skew=skew, first='PA3')}", True))
 for hold in (1, 2, 5, 10, 20, 25, 30, 35, 40, 45, 50):
-    # sampled once per main-loop (render) iteration: <=20 ms can fall
-    # entirely between samples, >=25 ms saved at every phase tried
+    # 1 ms panel scan + 3-sample debounce + latched edges:
+    # 1-2 ms holds are filtered, >=5 ms saves
     CASES.append((f"clean-sim-hold-{hold}ms",
-                  f"{CHAIN},{chord(1200, hold=hold)}", hold >= 25))
+                  f"{CHAIN},{chord(1200, hold=hold)}", hold >= 5))
 for phase in (0, 7, 13, 21):
     CASES.append((f"clean-sim-hold-30ms-phase{phase}",
                   f"{CHAIN},{chord(1200 + phase, hold=30)}", True))

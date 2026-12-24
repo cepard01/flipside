@@ -37,12 +37,13 @@ untouched), bass-cab headroom term, and re-voiced near-duplicate
 table entries. After: **0 clipped samples, peak 31,722, RMS
 3,556..8,763 (2.46x), min parameter distance 4**.
 
-## UI 16-screen completeness
+## UI screen completeness
 
-The same audit drives the real input path through all 16
-screens (HOME cycle + MODEL/PARAM sub-screens + long-PUSH
-RENAME), asserting each renders a non-blank, distinct frame and
-survives encoder + L/R input: **16/16 reachable**. Gap fixed:
+The same audit drives the real input path through all 17
+screens (HOME cycle incl. NAM + MODEL/PARAM sub-screens +
+long-PUSH RENAME), asserting each renders a non-blank, distinct
+frame and survives encoder + L/R input: **17/17 reachable**
+(16/16 before the NAM screen landed 2026-12-24). Gap fixed:
 PRESETS header still said "40 SLOTS" (now "80 SLOTS"); stale
 header comments (40-slot list, "MOD does not exist yet") fixed.
 Golden frames regenerated for the changed displayed masters.

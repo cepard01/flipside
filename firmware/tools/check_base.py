@@ -50,7 +50,24 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 288 * 1024  # 256 -> 288 KiB 2026-12-24 (block J):
+TEXT_BUDGET_BYTES = 352 * 1024  # 336 -> 352 KiB 2026-12-24 (automation):
+# assignable LFO/envelope engine (dsp/flip_auto.c), AUTO screen,
+# AU record extension and editor/footswitch wiring; measured
+# 350,727 B host. Cross bin measured this block in README test
+# evidence vs the 397,312 B load gate, which remains
+# authoritative.
+# 320 -> 336 KiB 2026-12-24 (pitch):
+# pitch/harmonizer (dual-tap shifter dsp/flip_pitch.c, PITCH
+# screen, PH record extension, editor/footswitch/CC wiring;
+# measured 331,941 B host).
+# 288 -> 320 KiB 2026-12-24 (NAM):
+# NAM A2-Lite dedicated mode (fixed-point inference + binary
+# validation + synthetic model in dsp/flip_nam.c, NAM screen,
+# editor upload protocol, A/B bank persistence in flip_app.c;
+# measured 303,416 B host). Cross bin measured this block:
+# 231,688 B vs the 397,312 B load gate (58%), flash headroom
+# stays >40%; the load gate remains authoritative.
+# 256 -> 288 KiB 2026-12-24 (block J):
 # blocks G/H/I (BLE app wiring, power/OTA-sim/USB-host model,
 # DSP quality MOD7/DLY9/REV7) had already pushed portable text
 # past 256 KiB without a bump; block J telemetry adds ~5.5 KiB
@@ -107,7 +124,18 @@ TEXT_BUDGET_BYTES = 288 * 1024  # 256 -> 288 KiB 2026-12-24 (block J):
 # measured 49,198 B). 46 -> 48 KiB earlier: looper
 # DSP (dsp/flip_tools.c, measured portable text 47,637 B);
 # flash gate remains 397312 B, >88% headroom.
-DATA_BUDGET_BYTES = 6656  # 4608 -> 6656 2026-12-23:
+DATA_BUDGET_BYTES = 9216  # 8192 -> 9216 2026-12-24: automation
+# (LFO shape/sync name tables, AUTO screen rows, 12 param rows;
+# measured 8,756 B host; rodata on chip). 7680 -> 8192 earlier:
+# KEYS expanded (9-timbre table + mode/arp/div name tables +
+# KEYS screen rows; measured 7,980 B host; rodata on chip).
+# 7168 -> 7680 earlier: pitch mode/
+# key/scale name tables + param rows (measured 7,436 B host;
+# rodata on chip). 6912 -> 7168 earlier: drum pattern
+# velocity tables (8x3x16 B) + pattern/row name tables (measured
+# 6,964 B host; rodata on chip). 6656 -> 6912 earlier: morph
+# action/mode name tables (measured 6,660 B host).
+# 4608 -> 6656 2026-12-23:
 # amp/cab/preset tables (9370db0) + UAC1 descriptor growth
 # (measured 6,128 B host; rodata on chip). 4096 -> 4608 earlier:
 # CONNECT/SYSTEM row tables + footswitch action names (measured
@@ -123,7 +151,14 @@ DATA_BUDGET_BYTES = 6656  # 4608 -> 6656 2026-12-23:
 # real cross .pool 214 KiB + 129 KiB loop = ~343 KiB of 368 KiB,
 # leaving ~22 KiB POOL headroom -- IR/morph state must trade
 # against that or shrink the loop, documented in architecture.md).
-BSS_BUDGET_BYTES = 374 * 1024  # 372 -> 374 KiB 2026-12-24 (block J):
+BSS_BUDGET_BYTES = 390 * 1024  # 374 -> 390 KiB 2026-12-24 (NAM):
+# NAM resident weights 3,742 B int16 in POOL + status/staging
+# state (measured 385,525 B host proxy). The 37.2 KiB
+# activation history adds NO BSS: it overlays the looper
+# buffer in dedicated mode (flip_looper_arena_claim). Cross
+# .pool 361,024 B of 376,832 B, ~15.8 KiB headroom; .bss
+# 28,528 B of 72 KiB; app.ld ASSERTs stay authoritative.
+# 372 -> 374 KiB 2026-12-24 (block J):
 # telemetry log ring/counters/fault ~1.7 KiB host BSS, measured
 # 381,047 B total. On chip it lands in the 72 KiB RAM window
 # (cross .bss 27,888 B), not POOL (cross .pool 357,444 B of

@@ -30,6 +30,8 @@ void flip_app_midi_realtime(uint8_t byte, uint32_t now_ms);
 uint32_t flip_hal_ms(void);
 void flip_app_midi_pc(uint8_t program);
 void flip_app_midi_note(bool on, uint8_t note, uint8_t velocity);
+void flip_app_midi_note_from(uint8_t source, bool on,
+                             uint8_t note, uint8_t velocity);
 void flip_app_midi_pitch_bend(int16_t bend);
 int flip_app_editor_handle(const flip_proto_msg_t *msg,
                            uint8_t *resp_cmd, uint8_t *out,
@@ -42,6 +44,11 @@ void flip_app_midi_pc(uint8_t program) { (void)program; }
 void flip_app_midi_note(bool on, uint8_t note, uint8_t velocity)
 {
     (void)on; (void)note; (void)velocity;
+}
+void flip_app_midi_note_from(uint8_t source, bool on,
+                             uint8_t note, uint8_t velocity)
+{
+    (void)source; (void)on; (void)note; (void)velocity;
 }
 void flip_app_midi_pitch_bend(int16_t bend) { (void)bend; }
 int flip_app_editor_handle(const flip_proto_msg_t *msg,

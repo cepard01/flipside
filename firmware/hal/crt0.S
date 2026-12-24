@@ -57,6 +57,20 @@ flip_audio_isr_entry:
 	rti
 
 /*
+ * Panel-scan ISR entry (TIMER1, IRQ 5): same save/restore shape
+ * as the audio entry. It preempts the audio ISR (priority 6
+ * over 3), so the full register save is what makes that safe.
+ */
+	.globl flip_scan_isr_entry
+flip_scan_isr_entry:
+	[--sp] = {psr, rets, reti}
+	[--sp] = {r15-r0}
+	call flip_scan_isr_c
+	{r15-r0} = [sp++]
+	{psr, rets, reti} = [sp++]
+	rti
+
+/*
  * 128 fatal-vector stubs, 6 bytes each: VEC[n] points at
  * flip_fatal_stubs + 6*n. The call leaves rets = stub + 6, so
  * the common handler recovers n from the saved frame.

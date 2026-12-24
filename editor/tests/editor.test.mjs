@@ -26,18 +26,31 @@ test('editor is a single self-contained file with honest transports', () => {
   assert.ok(!/src="http/.test(html), 'no external images');
   for (const needle of ['Mock device', 'WebMIDI', 'WebUSB',
                         'requestMIDIAccess', 'navigator.usb',
-                        'never flashes firmware', 'read-only'])
+                        'never flashes firmware', 'read-only',
+                        'id="morph-slider"', 'id="btn-morph-capture"',
+                        'id="btn-morph-ramp"', 'id="btn-morph-auto"',
+                        'id="btn-morph-hold"', 'id="morph-meta"',
+                        'id="morph-cc"', 'id="morph-ramp-ms"',
+                        'id="morph-auto-bars"', 'MORPH A↔B',
+                        'id="morph-blocks"', 'id="morph-scenes"',
+                        'id="btn-morph-reset"', 'Per-block morph',
+                        'Scene morph targets',
+                        'id="pitch-params"', 'Pitch / harmonizer',
+                        'diatonic third'])
     assert.ok(html.includes(needle), 'missing: ' + needle);
 });
 
 test('metadata mirrors firmware sources (drift guard)', () => {
   const paramC = fw('dsp/flip_param.c');
   const rows = [...paramC.matchAll(
-    /\{\s*FLIP_PID_\w+,\s*FLIP_MOD_\w+,\s*"(\w+)",\s*(-?\d+),\s*([^,]+),\s*(-?\d+),/g)];
+    /\{\s*FLIP_PID_\w+,\s*FLIP_MOD_\w+,\s*"(\w+)",\s*(-?\d+),\s*([^,]+),\s*([^,]+),/g)];
   assert.equal(rows.length, F.PID_COUNT);
-  const counts = { FLIP_DELAY_MODEL_COUNT: 9, FLIP_REVERB_MODEL_COUNT: 7,
-                   FLIP_AMP_MODEL_COUNT: 20, FLIP_MOD_MODEL_COUNT: 7,
-                   FLIP_CAB_MODEL_COUNT: 21 };
+  const counts = { FLIP_DELAY_MODEL_COUNT: 9, FLIP_REVERB_MODEL_COUNT: 8,
+                   FLIP_AMP_MODEL_COUNT: 20, FLIP_MOD_MODEL_COUNT: 9,
+                   FLIP_CAB_MODEL_COUNT: 21, FLIP_CAB_BUILTIN_COUNT: 20, FLIP_DRIVE_MODEL_COUNT: 7,
+                   FLIP_PITCH_MODE_COUNT: 8, FLIP_PITCH_SCALE_COUNT: 3,
+                   FLIP_AUTO_SHAPE_COUNT: 5, FLIP_AUTO_SYNC_COUNT: 7,
+                   FLIP_PID_COUNT: 51 };
   rows.forEach(([, name, min, max, def], pid) => {
     const meta = F.PARAMS[pid];
     assert.equal(meta.name, name, 'pid ' + pid);
@@ -45,8 +58,11 @@ test('metadata mirrors firmware sources (drift guard)', () => {
     const maxN = /COUNT/.test(max)
       ? counts[max.trim().split(' ')[0]] - 1 : Number(max);
     assert.equal(meta.max, maxN, name);
-    assert.equal(meta.def, Number(def), name);
-    if (F.MODELS[pid])
+    const defN = /FLIP_PID_/.test(def)
+      ? { FLIP_PID_DELAY_MIX: 13, FLIP_PID_DRIVE: 3 }[def.trim()]
+      : Number(def);
+    assert.equal(meta.def, defN, name);
+    if (F.MODELS[pid] && !F.AUTO_PARAMS.includes(pid))
       assert.equal(F.MODELS[pid].length, meta.max + 1, name + ' models');
   });
   const appC = fw('app/flip_app.c');
@@ -63,6 +79,32 @@ test('metadata mirrors firmware sources (drift guard)', () => {
     assert.deepEqual(F.MODELS[pid],
       [...seg.matchAll(/"([^"]+)"/g)].map(m => m[1]), fn);
   }
+  /* Morph protocol + defaults mirror the firmware headers. */
+  const protoH = fw('include/flip_proto.h');
+  assert.match(protoH, /FLIP_CMD_GET_MORPH = 0x57, FLIP_CMD_SET_MORPH/);
+  assert.equal(F.CMD.GET_MORPH, 0x57);
+  assert.equal(F.CMD.SET_MORPH, 0x58);
+  const morphH = fw('include/flip_morph.h');
+  const def = (name) => Number(
+    morphH.match(new RegExp('#define ' + name + ' (\\d+)'))[1]);
+  assert.equal(F.MORPH_DEFAULTS.morphCc, def('FLIP_MORPH_CC_DEFAULT'));
+  assert.equal(F.MORPH_DEFAULTS.rampMs,
+               def('FLIP_MORPH_RAMP_MS_DEFAULT'));
+  assert.equal(F.MORPH_DEFAULTS.autoBars,
+               def('FLIP_MORPH_AUTO_BARS_DEFAULT'));
+  assert.match(fw('app/flip_app.h'),
+               /#define FLIP_EXPR_TARGET_MORPH 0xFFFFu/);
+  assert.equal(F.EXPR_TARGET_MORPH, 0xFFFF);
+  /* Block-3 morph blocks mirror flip_morph.h order/count. */
+  assert.deepEqual(F.MORPH_BLOCKS,
+    ['GATE','COMP','DRIVE','AMP','MOD','CAB','DLY','REV','MASTER']);
+  assert.match(morphH, /FLIP_MORPH_BLOCK_MASTER, FLIP_MORPH_BLOCK_COUNT/);
+  assert.equal(def('FLIP_MORPH_AMOUNT_MAX'), 200);
+  const footNames = appC.split('flip_app_footswitch_action_name')[1]
+    .split('};')[0];
+  assert.deepEqual(F.FOOT_ACTIONS,
+    [...footNames.matchAll(/"([^"]+)"/g)].map(m => m[1]));
+  assert.deepEqual(F.MORPH_MODE_NAMES, ['MAN', 'RAMP', 'HOLD', 'AUTO']);
 });
 
 test('CRC known vectors', () => {
@@ -172,7 +214,7 @@ function makeWav({ rate = 48000, channels = 2, bits = 16, format = 1,
 
 test('WAV to IR: downmix, resample, truncate, normalise', () => {
   const ir = F.wavToIr(makeWav({}));
-  assert.equal(ir.taps.length, 128);
+  assert.equal(ir.taps.length, 256);
   assert.equal(ir.truncated, true);
   assert.equal(ir.sourceRate, 48000);
   const peak = Math.max(...[...ir.taps].map(Math.abs));
@@ -181,13 +223,13 @@ test('WAV to IR: downmix, resample, truncate, normalise', () => {
   assert.equal(short.taps.length, 64);
   assert.equal(short.truncated, false);
   const f32 = F.wavToIr(makeWav({ format: 3, bits: 32, channels: 1 }));
-  assert.equal(f32.taps.length, 128);
+  assert.equal(f32.taps.length, 256);
   const p24 = F.wavToIr(makeWav({ bits: 24, channels: 1 }));
-  assert.equal(p24.taps.length, 128);
+  assert.equal(p24.taps.length, 256);
   assert.throws(() => F.wavToIr(makeWav({ fn: () => 0 })), /silent/);
   assert.throws(() => F.wavToIr(new ArrayBuffer(10)), /RIFF/);
   const chunks = F.irChunkPayloads(ir.taps);
-  assert.equal(chunks.length, 2);
+  assert.equal(chunks.length, 4);
   assert.equal(chunks[0][2], 64);
 });
 
@@ -223,7 +265,7 @@ async function mockClient() {
 test('mock loopback: ping/preset/params/select', async () => {
   const { client } = await mockClient();
   const ping = await client.ping();
-  assert.deepEqual(ping, { version: 1, slot: 0, pidCount: 26, irLen: 0 });
+  assert.deepEqual(ping, { version: 1, slot: 0, pidCount: 51, irLen: 0 });
   const preset = await client.getPreset();
   assert.equal(preset.slot, 0);
   assert.equal(preset.name, 'CLEAN');
@@ -237,7 +279,7 @@ test('mock loopback: ping/preset/params/select', async () => {
   assert.equal(p4.name, 'GLASS LAKE');
   assert.equal(p4.dirty, false, 'select discards edits');
   const all = await client.getAllParams();
-  assert.equal(all.length, 26);
+  assert.equal(all.length, 51);
 });
 
 test('mock loopback: EQ, setlist, footswitch', async () => {
@@ -263,8 +305,8 @@ test('mock loopback: IR upload/clear and preset record write', async () => {
   const { client } = await mockClient();
   const ir = F.wavToIr(makeWav({}));
   const up = await client.uploadIr(ir.taps);
-  assert.deepEqual(up, { len: 128, persisted: true });
-  assert.equal((await client.ping()).irLen, 128);
+  assert.deepEqual(up, { len: 256, persisted: true });
+  assert.equal((await client.ping()).irLen, 256);
   assert.deepEqual(await client.clearIr(), { len: 0, persisted: true });
   const values = await client.getAllParams();
   values[20] = 5; values[3] = 66;
@@ -295,7 +337,7 @@ test('mock loopback: full backup then restore to a fresh device', async () => {
   assert.equal(outcomes.filter(o => o.status === 'committed').length, 7);
   assert.equal(outcomes.filter(o => o.status === 'skipped-absent').length,
                84 - 7);
-  assert.equal((await fresh.client.ping()).irLen, 128,
+  assert.equal((await fresh.client.ping()).irLen, 256,
                'IR record kind restores taps presence');
 });
 
@@ -328,4 +370,714 @@ test('client serialises concurrent requests and times out honestly', async () =>
   await assert.rejects(() => silent.ping(), /timeout/);
   /* Queue survives the timeout for the next request. */
   await assert.rejects(() => silent.ping(), /timeout/);
+});
+
+test('preset record carries morph side B (fx_b)', () => {
+  const values = F.PARAMS.map(p => p.def);
+  const valuesB = F.PARAMS.map(p => p.def);
+  values[3] = 20; valuesB[3] = 85; valuesB[20] = 5;
+  const rec = F.buildPresetRecord({ name: 'MORPH', enabled: 0xFF,
+    enabledB: 0xEF, dither: true, order: [0, 1, 2, 3, 4, 5, 6, 7],
+    values, valuesB });
+  const parsed = F.parsePresetRecord(rec);
+  assert.equal(parsed.values[3], 20, 'side A');
+  assert.equal(parsed.valuesB[3], 85, 'side B drive');
+  assert.equal(parsed.valuesB[20], 5, 'side B amp model');
+  assert.equal(parsed.enabledB, 0xEF);
+  /* No valuesB: B clones A, morph is a no-op until Capture B. */
+  const clone = F.parsePresetRecord(F.buildPresetRecord({
+    name: 'CLONE', enabled: 0xFF, dither: true,
+    order: [0, 1, 2, 3, 4, 5, 6, 7], values }));
+  assert.deepEqual(clone.valuesB, clone.values);
+});
+
+test('mock loopback: morph set/capture/reset', async () => {
+  const { device, client } = await mockClient();
+  assert.deepEqual(await client.getMorph(),
+    { permille: 0, target: 0, mode: 0, modeName: 'MAN', morphCc: 24,
+      rampMs: 1500, autoBars: 1, bpm: 120,
+      morphConfig: F.defaultMorphConfig(), activeScene: 0 });
+  /* Direct set clamps and cancels modes; heard chases target. */
+  let m = await client.setMorphPermille(1500);
+  assert.equal(m.target, 1000, 'clamped to B');
+  assert.equal(m.modeName, 'MAN');
+  device.advanceMorph(5000);
+  m = await client.getMorph();
+  assert.equal(m.permille, 1000, 'heard settles exact at B');
+  const preset = await client.getPreset();
+  assert.equal(preset.morphPermille, 1000, 'GET_PRESET append');
+  assert.equal(preset.morphMode, 0);
+  /* Capture B copies side A, marks dirty, keeps position;
+   * later A edits do not touch B. */
+  await client.setParam(3, 44);
+  m = await client.captureMorphB();
+  assert.equal(m.target, 1000, 'capture does not move position');
+  assert.equal(device.valuesB[3], 44);
+  assert.equal((await client.getPreset()).dirty, true);
+  await client.setParam(3, 10);
+  assert.equal(device.valuesB[3], 44, 'edit while morphed edits A only');
+  /* Invalid subop is a device ERROR, state untouched. */
+  await assert.rejects(() => client.setMorph(9, 0), /ERROR/);
+  assert.equal((await client.getMorph()).target, 1000);
+  /* Preset select resets morph to pure A. */
+  await client.selectPreset(1);
+  m = await client.getMorph();
+  assert.deepEqual([m.permille, m.target, m.mode], [0, 0, 0]);
+});
+
+test('preset record carries morph config extension', () => {
+  const values = F.PARAMS.map(p => p.def);
+  const morphConfig = { blockMask: 0x1FB,
+    amounts: [100, 50, 200, 100, 100, 100, 25, 100, 0],
+    sceneTargets: [60, 80, 0, 25], sceneTargetEnabled: 0x0B };
+  const rec = F.buildPresetRecord({ name: 'BLK3', enabled: 0xFF,
+    dither: true, order: [0, 1, 2, 3, 4, 5, 6, 7], values,
+    morphConfig });
+  assert.deepEqual(F.parsePresetRecord(rec).morphConfig, morphConfig);
+  /* Pre-block-3 record (extension zeroed, CRC fixed) migrates. */
+  const old = Uint8Array.from(rec);
+  old.fill(0, 256, 276);
+  const crc = F.crc32(old.subarray(0, 764));
+  old[764] = crc & 0xFF; old[765] = (crc >> 8) & 0xFF;
+  old[766] = (crc >> 16) & 0xFF; old[767] = (crc >> 24) & 0xFF;
+  assert.deepEqual(F.parsePresetRecord(old).morphConfig,
+                   F.defaultMorphConfig());
+  /* Wild values sanitize on build and parse. */
+  const wild = F.parsePresetRecord(F.buildPresetRecord({
+    name: 'WILD', enabled: 0xFF, dither: true,
+    order: [0, 1, 2, 3, 4, 5, 6, 7], values,
+    morphConfig: { blockMask: 0xFFFF, amounts: Array(9).fill(255),
+                   sceneTargets: [200, 0, 0, 0],
+                   sceneTargetEnabled: 0xFF } })).morphConfig;
+  assert.equal(wild.blockMask, 0x1FF);
+  assert.deepEqual(wild.amounts, Array(9).fill(200));
+  assert.equal(wild.sceneTargets[0], 100);
+  assert.equal(wild.sceneTargetEnabled, 0x0F);
+});
+
+test('mock loopback: per-block morph + scene targets', async () => {
+  const { device, client } = await mockClient();
+  let m = await client.setMorphBlockAmount(3, 200); /* AMP */
+  assert.equal(m.morphConfig.amounts[3], 200);
+  m = await client.setMorphBlockEnabled(2, false);  /* DRIVE off */
+  assert.equal(m.morphConfig.blockMask & (1 << 2), 0);
+  m = await client.setMorphSceneTarget(0, 60, true);
+  assert.deepEqual([m.morphConfig.sceneTargets[0],
+                    m.morphConfig.sceneTargetEnabled], [60, 1]);
+  assert.equal((await client.getPreset()).dirty, true,
+               'config edits dirty the preset');
+  /* Invalid block/scene/pct are device ERRORs, state kept. */
+  await assert.rejects(() => client.setMorph(5, 9 | (100 << 8)),
+                       /ERROR/);
+  await assert.rejects(
+    () => client.setMorph(7, 0 | (101 << 4) | (1 << 11)), /ERROR/);
+  m = await client.getMorph();
+  assert.equal(m.morphConfig.amounts[3], 200, 'state kept on error');
+  /* Short GET_MORPH reply (older firmware) defaults config. */
+  const short = F.parseMorphPayload(
+    new Uint8Array([0, 0, 0, 0, 0, 24, 0xDC, 0x05, 1, 120, 0]));
+  assert.deepEqual(short.morphConfig, F.defaultMorphConfig());
+  /* Preset load ramps to scene A's enabled target. */
+  device.records.set(2, F.buildPresetRecord({
+    name: 'TGT', enabled: 0xFF, dither: true,
+    order: [0, 1, 2, 3, 4, 5, 6, 7],
+    values: F.PARAMS.map(p => p.def),
+    morphConfig: { blockMask: 0x1FF, amounts: Array(9).fill(100),
+                   sceneTargets: [60, 0, 0, 0],
+                   sceneTargetEnabled: 1 } }));
+  await client.selectPreset(2);
+  m = await client.getMorph();
+  assert.equal(m.modeName, 'RAMP', 'load ramps to scene A target');
+  device.advanceMorph(5000);
+  m = await client.getMorph();
+  assert.deepEqual([m.permille, m.target, m.mode], [600, 600, 0]);
+  /* Reset restores defaults. */
+  m = await client.resetMorphConfig();
+  assert.deepEqual(m.morphConfig, F.defaultMorphConfig());
+});
+
+test('mock loopback: morph ramp/hold/auto advance', async () => {
+  const { device, client } = await mockClient();
+  /* Ramp: half of 1500 ms reaches the midpoint, tap reverses. */
+  let m = await client.toggleMorphRamp();
+  assert.equal(m.modeName, 'RAMP');
+  device.advanceMorph(750);
+  m = await client.getMorph();
+  assert.ok(Math.abs(m.target - 500) <= 2, 'midpoint: ' + m.target);
+  assert.ok(m.permille > 400 && m.permille <= m.target,
+            'heard chases target: ' + m.permille);
+  await client.toggleMorphRamp(); /* mid-ramp tap reverses */
+  device.advanceMorph(800);
+  m = await client.getMorph();
+  assert.deepEqual([m.target, m.mode], [0, 0], 'arrives A, manual');
+  device.advanceMorph(5000);
+  assert.equal((await client.getMorph()).permille, 0);
+  /* A direct set cancels a ramp (newest control wins). */
+  await client.toggleMorphRamp();
+  m = await client.setMorphPermille(250);
+  assert.deepEqual([m.target, m.mode], [250, 0]);
+  device.advanceMorph(5000);
+  assert.equal((await client.getMorph()).permille, 250);
+  /* Hold: ramps while held, release freezes mid-way. */
+  await client.setMorphPermille(0);
+  device.advanceMorph(5000);
+  m = await client.setMorphHold(true);
+  assert.equal(m.modeName, 'HOLD');
+  device.advanceMorph(375); /* quarter of the 1500 ms ramp */
+  m = await client.setMorphHold(false);
+  assert.equal(m.mode, 0, 'frozen at release');
+  assert.ok(Math.abs(m.target - 250) <= 2, 'freeze point: ' + m.target);
+  const frozenAt = m.target;
+  device.advanceMorph(5000);
+  m = await client.getMorph();
+  assert.deepEqual([m.permille, m.target], [frozenAt, frozenAt]);
+  /* Auto: 1 bar at 120 BPM = 2 s raised-cosine A->B->A cycle. */
+  await client.setMorphPermille(0);
+  device.advanceMorph(5000);
+  m = await client.setMorphAuto(true);
+  assert.equal(m.modeName, 'AUTO');
+  device.advanceMorph(500); /* quarter cycle: smoothstep(0.5) */
+  m = await client.getMorph();
+  assert.ok(Math.abs(m.target - 500) <= 3, 'auto midpoint: ' + m.target);
+  device.advanceMorph(500); /* half cycle: pure B */
+  m = await client.getMorph();
+  assert.ok(m.target >= 995, 'auto peak target: ' + m.target);
+  assert.ok(m.permille > 850, 'auto reaches B side: ' + m.permille);
+  device.advanceMorph(1000); /* full cycle back to A */
+  m = await client.getMorph();
+  assert.ok(m.target <= 5, 'auto returns to A: ' + m.target);
+  m = await client.setMorphAuto(false);
+  assert.equal(m.mode, 0, 'auto off freezes, manual');
+  const frozen = m.target;
+  device.advanceMorph(5000);
+  assert.equal((await client.getMorph()).target, frozen);
+});
+
+test('mock loopback: footswitch morph fields + expr-to-morph', async () => {
+  const { client } = await mockClient();
+  const before = await client.getFootswitch();
+  assert.deepEqual(
+    [before.morphCc, before.morphRampMs, before.morphAutoBars],
+    [24, 1500, 1], 'morph defaults');
+  assert.deepEqual(before.holdActions, [0, 0, 0, 0]);
+  const cfg = { ...before, actions: [14, 16, 15, 17],
+                holdActions: [0, 0, 0, 13],
+                exprCc: 11, exprPid: F.EXPR_TARGET_MORPH,
+                morphCc: 25, morphRampMs: 2000, morphAutoBars: 2 };
+  const saved = await client.setFootswitch(cfg);
+  assert.deepEqual(saved, cfg);
+  assert.deepEqual(await client.getFootswitch(), cfg);
+  /* GET_MORPH reports the persisted morph settings. */
+  const m = await client.getMorph();
+  assert.deepEqual([m.morphCc, m.rampMs, m.autoBars], [25, 2000, 2]);
+  /* Legacy 7 B set (tap/expression only) keeps morph fields. */
+  const legacy = await client.setFootswitch(
+    { actions: [1, 2, 5, 6], exprCc: 11, exprPid: 16 });
+  assert.deepEqual(
+    [legacy.morphCc, legacy.morphRampMs, legacy.morphAutoBars],
+    [25, 2000, 2], 'legacy set preserves morph settings');
+  assert.deepEqual(legacy.holdActions, [0, 0, 0, 13],
+                   'legacy set preserves hold actions');
+  /* Invalid morph fields are rejected whole, like the firmware. */
+  for (const bad of [{ morphCc: 21 }, { morphCc: 200 },
+                     { morphRampMs: 50 }, { morphRampMs: 20000 },
+                     { morphAutoBars: 0 }, { morphAutoBars: 9 },
+                     { exprPid: 99 }, { holdActions: [0, 0, 0, 99] }])
+    await assert.rejects(
+      () => client.setFootswitch({ ...cfg, ...bad }), /ERROR/,
+      JSON.stringify(bad));
+  assert.deepEqual(await client.getFootswitch(), legacy,
+                   'rejected sets change nothing');
+  /* Short legacy replies parse with appended defaults. */
+  const parsed = F.parseFootswitchPayload(
+    Uint8Array.from([1, 2, 5, 6, 11, 16, 0]));
+  assert.deepEqual(
+    [parsed.morphCc, parsed.morphRampMs, parsed.morphAutoBars,
+     parsed.exprMin, parsed.exprMax],
+    [24, 1500, 1, 0, 127]);
+  assert.throws(() => F.parseMorphPayload(new Uint8Array(4)),
+                /GET_MORPH/);
+});
+
+test('NAM A2-Lite subset parse, quantize and mock upload', async () => {
+  /* Synthetic-shaped leaf (weights only; config checked when
+   * present) and the A2 container form. */
+  const weights = Array.from({length: F.NAM_WEIGHTS},
+    (_, i) => Math.sin(i * 0.37) * 0.2);
+  const leaf = {version:'0.7.0', architecture:'WaveNet',
+    config:{layers_configs:[
+      {channels:3,kernel_size:6,dilations:[1,3,7,17,41,101,239],
+       activation:'LeakyReLU',gated:false},
+      {channels:3,kernel_size:6,dilations:[1,3,7,17,41,101,239],
+       activation:'LeakyReLU',gated:false},
+      {channels:3,kernel_size:15,dilations:[1,13],
+       activation:'LeakyReLU',gated:false},
+      {channels:3,kernel_size:6,dilations:[1,3,7,17,41,101,239],
+       activation:'LeakyReLU',gated:false}],
+      head:{kernel_sizes:[16]}},
+    metadata:{name:'TEST AMP', loudness:-24},
+    weights, sample_rate:48000};
+  const parsed = F.parseNamFile(JSON.stringify(leaf));
+  assert.equal(parsed.name, 'TEST AMP');
+  assert.equal(parsed.sampleRate, 48000);
+  const built = F.namToBinary(parsed);
+  assert.equal(built.binary.length, F.NAM_BINARY_SIZE);
+  assert.equal(built.outputGain, 200, 'loudness -24 -> 200%');
+  assert.equal(built.clipped, 0);
+  assert.deepEqual([...built.binary.subarray(0,4)],
+                   [0x46,0x4E,0x4D,0x31], 'FNM1 magic');
+  /* Container picks the Lite leaf and container metadata. */
+  const full = {...leaf, weights:Array(5000).fill(0)};
+  const container = {architecture:'SlimmableContainer',
+    config:{models:[leaf,full]}, weights:[], sample_rate:48000,
+    metadata:{name:'CONTAINER AMP'}};
+  assert.equal(F.parseNamFile(JSON.stringify(container)).name,
+               'CONTAINER AMP');
+  /* Rejections name the reason. */
+  assert.throws(() => F.parseNamFile(JSON.stringify(
+    {...leaf, weights:weights.slice(1)})), /1870 weights/);
+  assert.throws(() => F.parseNamFile(JSON.stringify(
+    {...leaf, architecture:'LSTM'})), /not WaveNet/);
+  assert.throws(() => F.parseNamFile(JSON.stringify(
+    {...leaf, architecture:'Sequential'})), /Sequential/);
+  const badCfg = JSON.parse(JSON.stringify(leaf));
+  badCfg.config.layers_configs[0].channels = 8;
+  assert.throws(() => F.parseNamFile(JSON.stringify(badCfg)),
+                /channels=8/);
+  /* Mock loopback: upload + enable, trims, synthetic, clear. */
+  const client = new F.EditorClient(new F.MockTransport());
+  let st = await client.getNam();
+  assert.equal(st.loaded, false);
+  await assert.rejects(
+    () => client.setNam(F.NAM_SUBOP.ON, 0), /ERROR/,
+    'enable without model rejected');
+  st = await client.uploadNam(built.binary, true);
+  assert.deepEqual([st.dedicated, st.loaded, st.persisted,
+                    st.name, st.outputGain],
+                   [true, true, true, 'TEST AMP', 200]);
+  st = await client.setNam(F.NAM_SUBOP.INPUT_GAIN, 150);
+  assert.equal(st.inputGain, 150);
+  st = await client.setNam(F.NAM_SUBOP.OFF, 0);
+  assert.equal(st.dedicated, false);
+  st = await client.setNam(F.NAM_SUBOP.SYNTHETIC, 0);
+  assert.deepEqual([st.dedicated, st.synthetic, st.name],
+                   [true, true, 'SYNTHETIC TEST']);
+  st = await client.setNam(F.NAM_SUBOP.CLEAR, 0);
+  assert.equal(st.loaded, false);
+  /* Corrupt binary is rejected by the mock commit CRC. */
+  const corrupt = Uint8Array.from(built.binary);
+  corrupt[500] ^= 0xFF;
+  await assert.rejects(
+    () => client.uploadNam(corrupt, false), /ERROR/);
+});
+
+test('looper: status/file codecs + mock transport/undo/transfer', async () => {
+  /* Wire constants mirror firmware. */
+  assert.equal(F.CMD.GET_LOOP, 0x59);
+  assert.equal(F.CMD.SET_LOOP, 0x5A);
+  assert.equal(F.CMD.LOOP_CHUNK, 0x5B);
+  assert.deepEqual(F.FOOT_ACTIONS.slice(-17),
+                   ['LOOP UNDO', 'LOOP REDO', 'LOOP STOP',
+                    'DRUMS', 'DRUM PAT', 'PITCH', 'PITCH MODE',
+                    'KEYS ARP', 'KEYS TIMBRE', 'AUTO LFO',
+                    'AUTO ENV', 'FREEZE', 'MOMENT MOD',
+                    'MOMENT DRV', 'RELIEVE', 'WHAMMY', 'KEYS MODE']);
+  assert.ok(html.includes('id="loop-status"'));
+  assert.ok(html.includes('id="btn-loop-download"'));
+  /* .flloop roundtrip + corruption rejection. */
+  const bytes = Uint8Array.from({length: 5000},
+                                (_, i) => (i * 37) & 0xFF);
+  const file = F.loopFileEncode(
+    {mode:1, quant:2, speed:90, reverse:true, sig:3, bpm:132},
+    bytes);
+  const back = F.loopFileDecode(file);
+  assert.deepEqual([back.mode, back.quant, back.speed,
+                    back.reverse, back.sig, back.bpm,
+                    back.storedSamples],
+                   [1, 2, 90, true, 3, 132, 5000]);
+  assert.deepEqual(back.bytes, bytes);
+  const corrupt = Uint8Array.from(file);
+  corrupt[100] ^= 0xFF;
+  assert.throws(() => F.loopFileDecode(corrupt), /CRC32/);
+  /* Mock loopback: config, transport cycle, undo/redo. */
+  const client = new F.EditorClient(new F.MockTransport());
+  let st = await client.getLoop();
+  assert.deepEqual([st.stateName, st.modeName, st.maxMs],
+                   ['STOP', 'HI 3S', 3000]);
+  st = await client.setLoop(F.LOOP_SUBOP.MODE, 1);
+  assert.deepEqual([st.modeName, st.maxMs], ['LONG 6S', 6000]);
+  st = await client.setLoop(F.LOOP_SUBOP.QUANT, 2);
+  assert.equal(st.quantName, 'BAR');
+  await assert.rejects(
+    () => client.setLoop(F.LOOP_SUBOP.BPM, 500), /ERROR/);
+  st = await client.setLoop(F.LOOP_SUBOP.TRANSPORT, 0);
+  assert.equal(st.stateName, 'REC');
+  st = await client.setLoop(F.LOOP_SUBOP.TRANSPORT, 0);
+  assert.equal(st.stateName, 'PLAY');
+  assert.ok(st.storedSamples > 0 && st.crc32 !== 0);
+  await assert.rejects(
+    () => client.setLoop(F.LOOP_SUBOP.MODE, 2), /ERROR/,
+    'mode change with loop recorded rejected');
+  const crcBase = st.crc32;
+  st = await client.setLoop(F.LOOP_SUBOP.TRANSPORT, 0);
+  assert.deepEqual([st.stateName, st.undo], ['OVERDUB', true]);
+  st = await client.setLoop(F.LOOP_SUBOP.TRANSPORT, 0);
+  assert.notEqual(st.crc32, crcBase);
+  st = await client.setLoop(F.LOOP_SUBOP.UNDO, 0);
+  assert.deepEqual([st.crc32, st.redo], [crcBase, true]);
+  st = await client.setLoop(F.LOOP_SUBOP.REDO, 0);
+  assert.notEqual(st.crc32, crcBase);
+  /* Download then re-upload into a fresh mock. */
+  st = await client.setLoop(F.LOOP_SUBOP.STOP_CLEAR, 0);
+  const downloaded = await client.downloadLoop();
+  const decoded = F.loopFileDecode(downloaded);
+  assert.equal(decoded.mode, 1);
+  assert.equal(decoded.quant, 2);
+  const client2 = new F.EditorClient(new F.MockTransport());
+  const up = await client2.uploadLoop(downloaded);
+  assert.deepEqual([up.stateName, up.modeName, up.quantName,
+                    up.storedSamples, up.crc32],
+                   ['STOP', 'LONG 6S', 'BAR',
+                    decoded.storedSamples, decoded.crc32]);
+  /* Footswitch loop actions are assignable. */
+  const foot = await client.getFootswitch();
+  foot.actions = [6, 18, 19, 20];
+  const foot2 = await client.setFootswitch(foot);
+  assert.deepEqual(foot2.actions, [6, 18, 19, 20]);
+});
+
+test('drums: status codec + mock transport/config', async () => {
+  /* Wire constants mirror firmware. */
+  assert.equal(F.CMD.GET_DRUM, 0x5C);
+  assert.equal(F.CMD.SET_DRUM, 0x5D);
+  assert.ok(html.includes('id="drum-status"'));
+  assert.ok(html.includes('id="btn-drum-toggle"'));
+  /* Pattern names mirror flip_tools.c (drift guard). */
+  const toolsC = fw('dsp/flip_tools.c');
+  for (const name of F.DRUM_PATTERNS)
+    assert.ok(toolsC.includes('"' + name + '"'),
+              'pattern name in firmware: ' + name);
+  const client = new F.EditorClient(new F.MockTransport());
+  let st = await client.getDrum();
+  assert.deepEqual([st.playing, st.patternName, st.level,
+                    st.swing, st.fill, st.bpm, st.patternCount],
+                   [false, 'ROCK', 70, 0, true, 120, 8]);
+  st = await client.setDrum(F.DRUM_SUBOP.TOGGLE, 0);
+  assert.equal(st.playing, true);
+  st = await client.setDrum(F.DRUM_SUBOP.PATTERN, 6);
+  assert.equal(st.patternName, 'BOSSA');
+  await assert.rejects(
+    () => client.setDrum(F.DRUM_SUBOP.PATTERN, 8), /ERROR/);
+  await assert.rejects(
+    () => client.setDrum(F.DRUM_SUBOP.LEVEL, 101), /ERROR/);
+  await assert.rejects(
+    () => client.setDrum(F.DRUM_SUBOP.SWING, 51), /ERROR/);
+  await assert.rejects(
+    () => client.setDrum(F.DRUM_SUBOP.BPM, 500), /ERROR/);
+  st = await client.setDrum(F.DRUM_SUBOP.LEVEL, 55);
+  st = await client.setDrum(F.DRUM_SUBOP.SWING, 12);
+  st = await client.setDrum(F.DRUM_SUBOP.FILL, 0);
+  st = await client.setDrum(F.DRUM_SUBOP.BPM, 132);
+  st = await client.setDrum(F.DRUM_SUBOP.SIG, 3);
+  assert.deepEqual([st.level, st.swing, st.fill, st.bpm, st.sig],
+                   [55, 12, false, 132, 3]);
+  st = await client.setDrum(F.DRUM_SUBOP.TOGGLE, 0);
+  assert.equal(st.playing, false);
+  /* Footswitch drum actions are assignable. */
+  const foot = await client.getFootswitch();
+  foot.actions = [21, 22, 5, 6];
+  const foot2 = await client.setFootswitch(foot);
+  assert.deepEqual(foot2.actions, [21, 22, 5, 6]);
+});
+
+test('keys: status codec + mock transport/config', async () => {
+  /* Wire constants mirror firmware. */
+  assert.equal(F.CMD.GET_KEYS, 0x5E);
+  assert.equal(F.CMD.SET_KEYS, 0x5F);
+  assert.ok(html.includes('id="keys-status"'));
+  assert.ok(html.includes('id="btn-keys-arp"'));
+  /* Timbre names mirror flip_keys.c (drift guard). */
+  const keysC = fw('dsp/flip_keys.c');
+  for (const name of F.KEYS_TIMBRES)
+    assert.ok(keysC.includes('"' + name + '"'),
+              'timbre name in firmware: ' + name);
+  const client = new F.EditorClient(new F.MockTransport());
+  let st = await client.getKeys();
+  assert.deepEqual([st.timbreAName, st.timbreBName, st.modeName,
+                    st.split, st.balance, st.level, st.arpOn,
+                    st.arpDivName, st.bpm, st.arpNote],
+                   ['EP TINE', 'BASS', 'SINGLE', 60, 80, 100,
+                    false, '1/16', 120, -1]);
+  st = await client.setKeys(F.KEYS_SUBOP.TIMBRE_A, 3);
+  assert.equal(st.timbreAName, 'ORGAN');
+  st = await client.setKeys(F.KEYS_SUBOP.MODE, 1);
+  st = await client.setKeys(F.KEYS_SUBOP.SPLIT, 55);
+  st = await client.setKeys(F.KEYS_SUBOP.ARP_MODE, 2);
+  st = await client.setKeys(F.KEYS_SUBOP.ARP_DIV, 1);
+  st = await client.setKeys(F.KEYS_SUBOP.ARP_TOGGLE, 0);
+  assert.deepEqual([st.modeName, st.split, st.arpModeName,
+                    st.arpDivName, st.arpOn],
+                   ['SPLIT', 55, 'UP-DN', '1/8', true]);
+  await assert.rejects(
+    () => client.setKeys(F.KEYS_SUBOP.TIMBRE_A, 14), /ERROR/);
+  await assert.rejects(
+    () => client.setKeys(F.KEYS_SUBOP.SPLIT, 128), /ERROR/);
+  await assert.rejects(
+    () => client.setKeys(F.KEYS_SUBOP.ARP_GATE, 4), /ERROR/);
+  await assert.rejects(
+    () => client.setKeys(F.KEYS_SUBOP.BPM, 500), /ERROR/);
+  st = await client.setKeys(F.KEYS_SUBOP.NEXT_TIMBRE, 0);
+  assert.equal(st.timbreAName, 'PAD');
+  st = await client.setKeys(F.KEYS_SUBOP.BPM, 132);
+  assert.equal(st.bpm, 132);
+  /* Dedicated mode + auto-enter (subops 14/15, status tail). */
+  assert.deepEqual([st.dedicated, st.autoEnter], [false, true]);
+  st = await client.setKeys(F.KEYS_SUBOP.TIMBRE_A, 9);
+  assert.equal(st.timbreAName, 'GRAND');
+  st = await client.setKeys(F.KEYS_SUBOP.DEDICATED, 1);
+  assert.deepEqual([st.dedicated, st.sourceName], [true, 'MANUAL']);
+  st = await client.setKeys(F.KEYS_SUBOP.AUTO_ENTER, 0);
+  assert.equal(st.autoEnter, false);
+  st = await client.setKeys(F.KEYS_SUBOP.DEDICATED, 0);
+  assert.equal(st.dedicated, false);
+  assert.ok(html.includes('id="btn-keys-dedicated"'));
+  assert.ok(html.includes('id="keys-auto-enter"'));
+  /* Footswitch keys actions are assignable. */
+  const foot = await client.getFootswitch();
+  foot.actions = [25, 26, 5, 6];
+  const foot2 = await client.setFootswitch(foot);
+  assert.deepEqual(foot2.actions, [25, 26, 5, 6]);
+});
+
+test('pitch: params, PH record extension, mock GET/SET', async () => {
+  assert.equal(F.PID_COUNT, 51);
+  assert.equal(F.COMPACT_PID_COUNT, 26);
+  assert.deepEqual(F.PITCH_PARAMS, [26, 27, 28, 29, 30]);
+  assert.deepEqual(F.MODELS[27],
+    ['OCT DOWN', 'OCT UP', 'FIFTH UP', 'FIFTH DOWN',
+     'THIRD UP', 'THIRD DOWN', 'WHAMMY', 'RETUNE']);
+  assert.equal(F.PARAMS[27].def, 1); /* OCT UP */
+  assert.equal(F.PARAMS[28].def, 50);
+  /* Record roundtrip: pitch in fx, side B and scenes. */
+  const values = F.PARAMS.map(p => p.def);
+  values[26] = 1; values[27] = 4; values[28] = 65;
+  values[29] = 9; values[30] = 1;
+  const valuesB = [...values]; valuesB[27] = 2; valuesB[28] = 30;
+  const scene = [...values]; scene[26] = 0; scene[27] = 0;
+  const rec = F.buildPresetRecord({ name: 'HARM', enabled: 0xFF,
+    dither: true, order: [0, 1, 2, 3, 4, 5, 6, 7], values, valuesB,
+    pitchScenes: [scene, values, values, values] });
+  assert.equal(rec[288], 0x50); assert.equal(rec[289], 0x48);
+  assert.equal(rec[290], 1);
+  const parsed = F.parsePresetRecord(rec);
+  assert.deepEqual(F.PITCH_PARAMS.map(pid => parsed.values[pid]),
+                   [1, 4, 65, 9, 1]);
+  assert.deepEqual(F.PITCH_PARAMS.map(pid => parsed.valuesB[pid]),
+                   [1, 2, 30, 9, 1]);
+  assert.deepEqual(F.PITCH_PARAMS.map(pid => parsed.pitchScenes[0][pid]),
+                   [0, 0, 65, 9, 1]);
+  /* Pre-pitch record (extension zeroed, CRC fixed): defaults. */
+  const old = Uint8Array.from(rec);
+  old.fill(0, 288, 321);
+  const crc = F.crc32(old.subarray(0, 764));
+  old[764] = crc & 0xFF; old[765] = (crc >> 8) & 0xFF;
+  old[766] = (crc >> 16) & 0xFF; old[767] = (crc >> 24) & 0xFF;
+  const parsedOld = F.parsePresetRecord(old);
+  assert.deepEqual(F.PITCH_PARAMS.map(pid => parsedOld.values[pid]),
+                   [0, 1, 50, 0, 0]);
+  /* Mock device accepts the new PIDs like the firmware. */
+  const client = new F.EditorClient(new F.MockTransport());
+  await client.setParam(26, 1);
+  await client.setParam(27, 4);
+  await client.setParam(28, 65);
+  assert.equal(await client.getParam(26), 1);
+  assert.equal(await client.getParam(27), 4);
+  assert.equal(await client.getParam(28), 65);
+  assert.equal((await client.getAllParams()).length, 51);
+});
+
+test('automation: params, AU record extension, mock GET/SET', async () => {
+  assert.deepEqual(F.AUTO_PARAMS,
+                   [31,32,33,34,35,36,37,38,39,40,41,42]);
+  assert.ok(html.includes('id="auto-params"'));
+  /* Target select offers only assignable (continuous) PIDs. */
+  assert.deepEqual(Object.keys(F.MODELS[36]).map(Number),
+                   F.AUTO_TARGETS);
+  assert.equal(F.MODELS[36][13], 'DELAY MIX');
+  assert.equal(F.PARAMS[38].min, -100); /* signed env depth */
+  /* Record roundtrip: automation in fx, side B and scenes. */
+  const values = F.PARAMS.map(p => p.def);
+  values[31] = 1; values[32] = 4; values[33] = 80; values[34] = 5;
+  values[35] = 65; values[36] = 14; values[37] = 1;
+  values[38] = -60; values[39] = 16; values[40] = 10;
+  values[41] = 90; values[42] = 75;
+  const valuesB = [...values]; valuesB[31] = 0; valuesB[38] = 25;
+  const scene = [...values]; scene[37] = 0; scene[38] = -100;
+  const rec = F.buildPresetRecord({ name: 'AUTO', enabled: 0xFF,
+    dither: true, order: [0,1,2,3,4,5,6,7], values, valuesB,
+    autoScenes: [scene, values, values, values] });
+  assert.deepEqual([...rec.subarray(324, 327)], [0x41, 0x55, 1]);
+  const parsed = F.parsePresetRecord(rec);
+  assert.deepEqual(F.AUTO_PARAMS.map(pid => parsed.values[pid]),
+                   F.AUTO_PARAMS.map(pid => values[pid]));
+  assert.equal(parsed.valuesB[31], 0);
+  assert.equal(parsed.valuesB[38], 25);
+  assert.equal(parsed.autoScenes[0][37], 0);
+  assert.equal(parsed.autoScenes[0][38], -100);
+  /* Pre-AU record (extension zeroed, CRC fixed): defaults. */
+  const old = Uint8Array.from(rec);
+  old.fill(0, 324, 404);
+  const crc = F.crc32(old.subarray(0, 764));
+  old[764] = crc & 0xFF; old[765] = (crc >> 8) & 0xFF;
+  old[766] = (crc >> 16) & 0xFF; old[767] = (crc >> 24) & 0xFF;
+  const parsedOld = F.parsePresetRecord(old);
+  assert.deepEqual(F.AUTO_PARAMS.map(pid => parsedOld.values[pid]),
+                   [0, 0, 35, 0, 50, 13, 0, 50, 3, 20, 40, 60]);
+  /* Mock device accepts the new PIDs like the firmware. */
+  const client = new F.EditorClient(new F.MockTransport());
+  await client.setParam(31, 1);
+  await client.setParam(36, 14);
+  await client.setParam(38, -60);
+  assert.equal(await client.getParam(31), 1);
+  assert.equal(await client.getParam(36), 14);
+  assert.equal(await client.getParam(38), -60);
+  /* Footswitch automation actions are assignable. */
+  const foot = await client.getFootswitch();
+  foot.actions = [27, 28, 5, 6];
+  const foot2 = await client.setFootswitch(foot);
+  assert.deepEqual(foot2.actions, [27, 28, 5, 6]);
+});
+
+test('library: preset/IR entries, file roundtrip, tamper rejection', () => {
+  for (const needle of ['id="library-sec"', 'id="library-search"',
+                        'id="library-list"', 'Preset / IR library',
+                        'flipside-library-v1', 'id="btn-library-share"',
+                        'navigator.canShare'])
+    assert.ok(html.includes(needle), 'missing: ' + needle);
+  const values = F.PARAMS.map(p => p.def);
+  const record = F.buildPresetRecord({ name: 'LIB ONE', enabled: 0xFF,
+    dither: true, order: [0,1,2,3,4,5,6,7], values });
+  const preset = F.libraryEntryFromPreset(record,
+    { tags: 'Rock, live, rock', favorite: true, source: 'test' });
+  assert.equal(preset.name, 'LIB ONE');
+  assert.deepEqual(preset.tags, ['rock', 'live']);
+  assert.deepEqual(F.libraryEntryData(preset), record);
+  const taps = new Int16Array([12000, -8000, 4000, 0, 100]);
+  const ir = F.libraryEntryFromIr(taps, { name: 'CAB A', tags: ['cab'] });
+  assert.equal(ir.meta.taps, 5);
+  assert.deepEqual([...F.bytesToTaps(F.libraryEntryData(ir))], [...taps]);
+  const text = F.serializeLibrary([preset, ir], '2026-12-24T00:00:00Z');
+  const parsed = F.parseLibrary(text);
+  assert.equal(parsed.entries.length, 2);
+  assert.equal(parsed.entries[0].favorite, true);
+  /* Tampered payload / CRC / duplicate / silent IR all reject. */
+  const doc = JSON.parse(text);
+  doc.entries[0].data = Buffer.from(new Uint8Array(768)).toString('base64');
+  assert.throws(() => F.parseLibrary(JSON.stringify(doc)), /CRC32|magic/);
+  const dup = JSON.parse(text); dup.entries.push(dup.entries[0]);
+  assert.throws(() => F.parseLibrary(JSON.stringify(dup)), /duplicate/);
+  assert.throws(() => F.libraryEntryFromIr(new Int16Array([0, 0])),
+                /silent/);
+  assert.throws(() => F.parseLibrary('{"format":"nope"}'),
+                /not a flipside-library/);
+});
+
+test('library: search, merge keeps local metadata, backup extraction', async () => {
+  const client = new F.EditorClient(new F.MockTransport());
+  const records = await client.backupAll();
+  const { entries, skipped } = F.libraryFromBackup(
+    F.parseBackup(F.serializeBackup(records)), 'mock-backup');
+  assert.ok(entries.length >= 1, 'mock saved presets extracted');
+  assert.ok(skipped > 0, 'absent slots reported as skipped');
+  assert.ok(entries.every(e => e.tags.includes('backup')));
+  /* Exact single-record capture matches the full backup bytes. */
+  const one = await client.backupRecord(entries[0] &&
+    records.find(r => r.present === 1 && r.kind < 80).kind);
+  assert.equal(one.present, 1);
+  assert.deepEqual(F.libraryEntryData(
+    F.libraryEntryFromPreset(one.data)), one.data);
+  await assert.rejects(() => client.backupRecord(84), /out of range/);
+  /* Merge: re-import is a no-op and local favorite/tags survive. */
+  const local = [{ ...entries[0], favorite: true, tags: ['mine'] }];
+  const merged = F.mergeLibrary(local, entries);
+  assert.equal(merged.skipped, 1);
+  assert.equal(merged.entries[0].favorite, true);
+  assert.deepEqual(merged.entries[0].tags, ['mine']);
+  /* Search: terms AND together, fav + kind filters work. */
+  assert.equal(F.searchLibrary(merged.entries, 'fav').length, 1);
+  assert.equal(F.searchLibrary(merged.entries, '', 'ir')
+    .every(e => e.kind === 'ir'), true);
+  assert.equal(F.searchLibrary(merged.entries, 'no-such-term').length, 0);
+  /* Apply a library preset to another slot through the mock. */
+  const entry = entries.find(e => e.kind === 'preset');
+  await client.writePresetRecord(79, F.libraryEntryData(entry));
+  const back = await client.backupRecord(79);
+  assert.deepEqual(back.data, F.libraryEntryData(entry));
+  /* Device IR capture path: upload, read kind 83, parse FLIR. */
+  const taps = new Int16Array(128);
+  for (let i = 0; i < 128; i++) taps[i] = Math.round(9000 * Math.exp(-i / 18));
+  await client.uploadIr(taps);
+  const irRec = await client.backupRecord(83);
+  assert.equal(irRec.present, 1);
+  assert.deepEqual([...F.parseIrRecord(irRec.data)], [...taps]);
+  const fromBackup = F.libraryFromBackup(
+    { records: [irRec] }, 'mock');
+  assert.equal(fromBackup.entries.length, 1);
+  assert.equal(fromBackup.entries[0].kind, 'ir');
+});
+
+test('bundle/undo/diagnostics/battery/footswitch v4', async () => {
+  /* Footswitch payload: double/switch-cc/learn roundtrip. */
+  const client = new F.EditorClient(new F.MockTransport());
+  const foot = await client.getFootswitch();
+  assert.deepEqual(foot.doubleActions, [0,0,0,0]);
+  assert.deepEqual(foot.switchCc, [20,21,22,23]);
+  foot.doubleActions = [5,0,0,33]; /* TUNER, WHAMMY */
+  foot.switchCc = [90,21,22,23];
+  foot.learn[0] = {cc:85, pid:3};
+  const foot2 = await client.setFootswitch(foot);
+  assert.deepEqual(foot2.doubleActions, [5,0,0,33]);
+  assert.deepEqual(foot2.switchCc, [90,21,22,23]);
+  assert.deepEqual(foot2.learn[0], {cc:85, pid:3});
+  assert.equal(F.buildFootswitchPayload(foot2).length, 51);
+  /* Device status / battery label honesty. */
+  const st = await client.getDeviceStatus();
+  assert.equal(st.percent, -1);
+  assert.equal(st.batteryLabel, '~70% EST');
+  assert.equal(st.zoneName, 'NORMAL');
+  assert.ok(html.includes('id="battery"'));
+  /* Undo stack coalesces slider drags. */
+  const undo = new F.UndoStack(10);
+  undo.push(3, 40, 50); undo.push(3, 50, 70); undo.push(16, 80, 90);
+  assert.deepEqual(undo.undo(), {pid:16, value:80});
+  assert.deepEqual(undo.undo(), {pid:3, value:40});
+  assert.deepEqual(undo.redo(), {pid:3, value:70});
+  assert.ok(html.includes('id="btn-undo"'));
+  /* Share bundle: preset + NAM + IR, tamper rejected. */
+  const values = F.PARAMS.map(p => p.def);
+  values[27] = 6; values[43] = 37; values[44] = -4;
+  const record = F.buildPresetRecord({name:'BUNDLE', enabled:0xFF,
+    dither:true, order:[0,1,2,3,4,5,6,7], values});
+  assert.equal(record[400], 0x50); /* PW extension */
+  const nam = F.namToBinary({weights:new Array(F.NAM_WEIGHTS).fill(0.01),
+    sampleRate:48000, name:'TESTCAP'}).binary;
+  const irTaps = Int16Array.from([20000, 10000, -5000, 1000]);
+  const text = F.serializeBundle({name:'BUNDLE', presetRecord:record,
+                                  namBinary:nam, irTaps});
+  const bundle = F.parseBundle(text);
+  assert.equal(bundle.name, 'BUNDLE');
+  assert.equal(bundle.parsed.values[43], 37);
+  assert.equal(bundle.parsed.values[44], -4);
+  assert.deepEqual(bundle.namBinary, nam);
+  assert.deepEqual(bundle.irTaps, irTaps);
+  const tampered = text.replace(/"data": "([A-Za-z0-9+/])/, '"data": "A');
+  assert.throws(() => F.parseBundle(tampered), /CRC32|magic|CRC/);
+  assert.ok(html.includes('id="btn-bundle-export"'));
+  assert.ok(html.includes('id="bundle-file"'));
+  /* Diagnostics text carries battery + learn, no secrets. */
+  const diag = F.buildDiagnostics({transport:'mock', deviceStatus:st,
+    foot:foot2, values});
+  assert.match(diag, /battery: ~70% EST/);
+  assert.match(diag, /CC85->drive/);
+  assert.ok(html.includes('id="btn-diagnostics"'));
 });

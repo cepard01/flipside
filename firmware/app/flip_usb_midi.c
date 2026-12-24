@@ -23,12 +23,15 @@ static const uint8_t device_desc[18] = {
     1                   /* bNumConfigurations */
 };
 
-/* Configuration (234 bytes): IF0 audio control, IF1 audio
+/* Configuration (320 bytes): IF0 audio control, IF1 audio
  * streaming capture (alt 1: isochronous IN EP2, processed
  * stereo out to the host), IF2 audio streaming playback
  * (alt 1: isochronous OUT EP3, host backing track in), IF3
- * MIDI streaming (bulk EP1 pair). UAC1, fixed 44.1 kHz stereo
- * 16-bit both ways, no sampling-frequency control advertised.
+ * MIDI streaming (bulk EP1 pair). UAC1 stereo both ways:
+ * alt 1 = 44.1 kHz/16-bit (legacy), alt 2 = 48 kHz/24-bit
+ * container (cubic resampler in flip_usb_audio.c; source is
+ * int16 << 8, no invented resolution). No sampling-frequency
+ * control advertised; format follows the alt setting.
  * Terminal topology: IT1 (microphone-type source, the guitar
  * chain output) -> OT2 (USB streaming) for capture; IT3 (USB
  * streaming) -> OT4 (speaker) for playback. Descriptor shapes
@@ -36,7 +39,7 @@ static const uint8_t device_desc[18] = {
  * strings are original FLIPSIDE work (clean-room). */
 static const uint8_t config_desc[] = {
     /* CONFIGURATION: 4 interfaces, bus-powered 100 mA */
-    9, 2, 234, 0, 4, 1, 0, 0x80, 50,
+    9, 2, 64, 1, 4, 1, 0, 0x80, 50, /* wTotalLength 320 */
     /* IF0: audio control */
     9, 4, 0, 0, 0, 1, 1, 0, 0,
     /* CS AC header: bcdADC 1.00, class total 53, collection
@@ -63,6 +66,14 @@ static const uint8_t config_desc[] = {
     9, 5, FLIP_USB_EP_AUDIO_IN, 0x05, 192, 0, 1, 0, 0,
     /* CS EP general: no sampling-frequency control */
     7, 0x25, 1, 0, 0, 0, 0,
+    /* IF1 alt 2: capture 48 kHz / 24-bit container */
+    9, 4, 1, 2, 1, 1, 2, 0, 0,
+    7, 0x24, 1, 2, 1, 0x01, 0x00,
+    /* CS format type I: 2ch, 3-byte subframes, 24-bit, 48000 */
+    11, 0x24, 2, 1, 2, 3, 24, 1, 0x80, 0xBB, 0x00,
+    /* EP2 IN isochronous, max 288 B (48 x 6), 1 ms */
+    9, 5, FLIP_USB_EP_AUDIO_IN, 0x05, 32, 1, 1, 0, 0,
+    7, 0x25, 1, 0, 0, 0, 0,
     /* IF2 alt 0: playback idle, no endpoints */
     9, 4, 2, 0, 0, 1, 2, 0, 0,
     /* IF2 alt 1: playback streaming, 1 isochronous OUT endpoint */
@@ -74,6 +85,13 @@ static const uint8_t config_desc[] = {
     /* EP3 OUT isochronous asynchronous, max 192 B, 1 ms */
     9, 5, FLIP_USB_EP_AUDIO_OUT, 0x05, 192, 0, 1, 0, 0,
     /* CS EP general: no sampling-frequency control */
+    7, 0x25, 1, 0, 0, 0, 0,
+    /* IF2 alt 2: playback 48 kHz / 24-bit container */
+    9, 4, 2, 2, 1, 1, 2, 0, 0,
+    7, 0x24, 1, 3, 1, 0x01, 0x00,
+    11, 0x24, 2, 1, 2, 3, 24, 1, 0x80, 0xBB, 0x00,
+    /* EP3 OUT isochronous, max 288 B (48 x 6), 1 ms */
+    9, 5, FLIP_USB_EP_AUDIO_OUT, 0x05, 32, 1, 1, 0, 0,
     7, 0x25, 1, 0, 0, 0, 0,
     /* IF3: MIDI streaming, 2 bulk endpoints */
     9, 4, 3, 0, 2, 1, 3, 0, 0,
@@ -90,7 +108,7 @@ static const uint8_t config_desc[] = {
     9, 5, FLIP_USB_EP_MIDI_IN, 2, 64, 0, 0, 0, 0,
     5, 0x25, 1, 1, 2
 };
-_Static_assert(sizeof(config_desc) == 234, "config wTotalLength");
+_Static_assert(sizeof(config_desc) == 320, "config wTotalLength");
 
 static const uint8_t string_lang[] = { 4, 3, 0x09, 0x04 }; /* en-US */
 static const uint8_t string_manufacturer[] = {
@@ -292,8 +310,9 @@ void flip_usb_midi_rx_packet(const uint8_t pkt[4],
         return;
     case 0x08: case 0x09: /* note off/on -> KEYS synth */
         if (pkt[2] < 0x80u && pkt[3] < 0x80u)
-            flip_app_midi_note(cin == 0x09 && pkt[3] != 0,
-                               pkt[2], pkt[3]);
+            flip_app_midi_note_from(FLIP_KEYS_SRC_USB,
+                                    cin == 0x09 && pkt[3] != 0,
+                                    pkt[2], pkt[3]);
         return;
     case 0x0F: /* single-byte real-time: clock/start/stop */
         if (pkt[1] >= 0xF8u)

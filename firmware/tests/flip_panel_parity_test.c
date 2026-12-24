@@ -16,8 +16,8 @@
  * press opens the chain list, encoder moves selection in CHAIN,
  * knob PUSH enters edit mode (PARAM screen), VOL+/- steps of
  * exactly 5, edit marks the preset dirty, held buttons fire once.
- * Remaining divergences pinned below: HOME cycles 13 top modes
- * (16 screens) instead of toggling back, PARA is a legacy
+ * Remaining divergences pinned below: HOME cycles 18 top modes
+ * (21 screens) instead of toggling back, PARA is a legacy
  * emulator-only alias (opens MODEL in CHAIN), the encoder
  * selects a block in HOME/STAGE/CHAIN and PUSH opens MODEL, saving
  * is an explicit LEFT+RIGHT chord inside CHAIN (in PLAY the chord
@@ -57,7 +57,7 @@ static void tap(uint32_t button)
 }
 static void go_home(void)
 {
-    for (int i = 0; i < 16 && flip_app_ui_mode() != UI_HOME; i++)
+    for (int i = 0; i < 20 && flip_app_ui_mode() != UI_HOME; i++)
         tap(FLIP_BTN_HOME);
 }
 static void boot(void)
@@ -540,7 +540,7 @@ int main(void)
      * quick-edit there still holding it, enter CHAIN still
      * holding it -- release and press again inside CHAIN. */
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0); /* chord held in PARAM */
-    for (int i = 0; i < 16 && flip_app_ui_mode() != UI_HOME; i++) {
+    for (int i = 0; i < 20 && flip_app_ui_mode() != UI_HOME; i++) {
         step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT | FLIP_BTN_HOME, 0);
         step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
     }

@@ -54,8 +54,8 @@
  *     from the caller's RNG or reused from the stored bond,
  *     LL_ENC_REQ Rand/EDIV identify the stored LTK on
  *     reconnect, and a bonded central can re-encrypt without
- *     pairing. Secure Connections stays opt-in (see
- *     flip_ble_lesc.h).
+ *     pairing. Secure Connections is opt-in at this layer
+ *     (flip_ble_app enables it; see flip_ble_lesc.h).
  *   - Single-endpoint drive API (advertise_air / rx_connect /
  *     tx_next / rx_air / pump_pair): the seam the app/chip
  *     path (flip_ble_app) and a future AC791N baseband driver
@@ -205,8 +205,9 @@ typedef struct {
      * of distributing invented keys. */
     bool bonding;
     flip_ble_key_material_t keys;
-    /* LE Secure Connections opt-in (default off, see
-     * flip_ble_lesc.h) and SC-only requirement. */
+    /* LE Secure Connections opt-in at this layer (zeroed
+     * config = off; flip_ble_app enables it) and SC-only
+     * requirement. See flip_ble_lesc.h. */
     bool secure_connections;
     bool require_sc;
     /* Bonding persistence: store is borrowed; when bond_bank

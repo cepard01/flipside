@@ -21,13 +21,59 @@ sequence numbers).
   and sliders for every non-model PID (26 stable PIDs total, ranges
   and defaults from `firmware/dsp/flip_param.c`). Values shown are the
   device-echoed, clamped values.
+- **Morph A↔B** (`GET/SET_MORPH` 0x57/0x58): A–B slider (0–1000‰,
+  midpoint tick where discrete fields flip to B), Capture B, ramp
+  toggle, tempo-synced auto, press-and-hold ramp, and a live
+  heard-‰/target/mode (MAN/RAMP/HOLD/AUTO) readout with CC, ramp ms,
+  auto bars and BPM. The editor polls `GET_MORPH` only while the
+  position is moving. Editing parameters edits side A; capture marks
+  the preset dirty and saving on the pedal persists side B (an editor
+  record write still clones A into B — the protocol cannot read B
+  back; the per-block config is carried into the written record).
+  Preset select resets morph to A unless scene A has a target,
+  like the firmware. **Per-block morph** rows (mask checkbox +
+  amount 0–200% per block; unchecked stays on A) and **scene
+  morph target** rows (enable + percent per scene A–D; selecting
+  such a scene ramps morph there) edit the preset's morph config
+  live via `SET_MORPH` subops 5–8, with a Reset blocks button;
+  `GET_MORPH` appends carry the config (28 B, older firmware's
+  11 B reply defaults it).
 - **Global EQ** (5 bands, ±12 dB), **setlist** (≤32, step ±) and
-  **Chocolate Plus** assignment (A–D actions, expression CC/PID) —
-  all save-at-once editor commands.
+  **Chocolate Plus** assignment (A–D tap/hold actions including the
+  MORPH RAMP/HOLD/AUTO/CAP B actions, expression CC driving a
+  parameter or MORPH, morph CC/ramp-ms/auto-bars; the full 51 B
+  `GET/SET_FOOTSWITCH` form, preserving device expression
+  calibration) — all save-at-once editor commands.
+- **NAM A2-Lite dedicated mode**: load a `.nam` capture (plain
+  1,871-weight WaveNet leaf, or the usual A2 `SlimmableContainer`
+  file — its Lite leaf is used), quantize to the compact FNM1
+  binary in-page, upload via `NAM_CHUNK`/`NAM_COMMIT` (persisted
+  on the pedal, A/B bank sets), switch dedicated mode on/off,
+  load the synthetic test model, clear the model, and set
+  input/output trims. Dedicated mode replaces chain+morph+looper
+  on the pedal; the model is not part of the backup below.
+  See `../firmware/docs/nam-a2lite.md`.
+- **Looper**: transport/stop/undo/redo, mode (HI 3 s / LONG 6 s /
+  XL 12 s), quantize OFF/BEAT/BAR, speed/reverse/BPM/signature
+  apply (saved on the pedal, bank slot 92), and loop audio
+  download/upload as a `.flloop` file via `LOOP_CHUNK` — audio
+  does not fit the pedal flash journal, so the file is its
+  persistence. See `../firmware/docs/looper.md`.
 - **User cab IR**: load a WAV (PCM16/24/32 or float32, mono/stereo),
   downmix + resample to the device rate 44118 Hz, truncate to
   **128 taps (~2.9 ms)**, peak-normalise, upload via
   `IR_CHUNK`/`IR_COMMIT`, or clear the device IR.
+- **Preset/IR library**: a local collection persisted in browser
+  localStorage and exported/imported as one
+  `.flipside-library.json` file (whole 768 B preset records, IR
+  taps, tags, favorites, search). Capture is exact for a saved,
+  unedited slot and for the device IR (single-record `BACKUP`
+  read); an unsaved live sound is rebuilt from live values and
+  labelled as such (scenes B–D/side B not captured). Import also
+  accepts a full backup file, extracting every present preset +
+  the user IR and reporting absent/corrupt/cleared skips.
+  Applying an entry writes a preset record to the chosen slot or
+  replaces the device IR, through the normal protocol.
 - **Backup/restore**: full 84-record backup (80 presets + global EQ,
   setlist, footswitch, user IR) to one `.flipside-backup.json` file
   (base64 raw 768 B records + CRC32), and restore with the firmware's
@@ -62,7 +108,10 @@ or save-live command:
 - Preset grid names are the **factory** names. The protocol only
   reports the resident preset's name, so a renamed saved preset
   shows its real name only while resident.
-- Morph A↔B is parked in the firmware and absent here.
+- Morph side B cannot be read back or edited parameter-by-parameter
+  over the protocol: Capture B copies side A, and a whole-record
+  write from the editor clones A into B. Factory presets' distinct
+  derived B is only reachable by sweeping, not by inspecting it here.
 
 ## Tests
 
@@ -70,14 +119,17 @@ or save-live command:
 node --test editor/tests/editor.test.mjs
 ```
 
-16 tests, no browser or pedal needed: the pure `flip-core` script is
+30 tests, no browser or pedal needed: the pure `flip-core` script is
 extracted from the HTML and checked against the firmware sources
 (PID metadata, model and factory names — a drift guard), golden frame
 bytes cross-checked against compiled `flip_proto.c`, pack7/CRC
 vectors, preset-record and backup-file roundtrips, WAV→IR conversion,
-and full mock loopback (params, EQ, setlist, footswitch, IR, record
-write, 84-record backup → restore into a fresh device, corrupt-record
-rejection, request serialisation and timeout).
+and full mock loopback (params, EQ, setlist, footswitch incl. morph
+fields and expression-to-morph, morph set/capture/ramp/hold/auto with
+simulated time, per-block morph + scene targets and the record
+extension/migration, IR, record write incl. side B, 84-record backup →
+restore into a fresh device, corrupt-record rejection, request
+serialisation and timeout, NAM subset parse/quantize/upload).
 
 ## License
 

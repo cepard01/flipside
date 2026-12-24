@@ -155,9 +155,11 @@ static void dispatch(uint8_t status, const uint8_t *data)
         flip_app_midi_pc(data[0]);
         stats.pc++;
     } else if ((status & 0xF0u) == 0x90u) {
-        flip_app_midi_note(data[1] != 0, data[0], data[1]);
+        flip_app_midi_note_from(FLIP_KEYS_SRC_BLE,
+                                data[1] != 0, data[0], data[1]);
     } else if ((status & 0xF0u) == 0x80u) {
-        flip_app_midi_note(false, data[0], 0);
+        flip_app_midi_note_from(FLIP_KEYS_SRC_BLE, false,
+                                data[0], 0);
     } else if ((status & 0xF0u) == 0xE0u) {
         flip_app_midi_pitch_bend((int16_t)(((uint16_t)data[1] << 7) |
                                            data[0]) - 8192);

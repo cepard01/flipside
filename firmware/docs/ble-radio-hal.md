@@ -87,7 +87,20 @@ code consulted):
   point validation), AES-CMAC and SMP f4/f5/f6, wired into
   SMP as Just Works SC (public keys, f4 confirms, randoms,
   DHKey checks, derived LTK). P-256/CMAC are pinned to
-  published/independently cross-checked vectors.
+  published/independently cross-checked vectors and
+  f4/f5/f6 to the Core Specification Vol. 3 Part H
+  Appendix D sample data (D.2/D.3/D.4) in
+  `tests/flip_ble_block_d_test.c`. Pinning those vectors
+  caught three interop bugs loopback symmetry could not:
+  the f5 salt tail was transposed, the MacKey/LTK counters
+  were 1/2 instead of 0/1, and f5/f6 fed addresses in wire
+  order instead of the spec's MSO-first form. Both loopback
+  sides derived the same wrong keys, so pairing "worked".
+  The app now offers SC by default (`flip_ble_app` sets
+  `secure_connections`); block G proves SC pairing, bond
+  journal, reboot reload and bonded re-encryption through
+  the real app endpoint, and a peer without the SC bit
+  still pairs legacy.
 - Emulator: `ConnSchedule` in `emulator/crates/fm1-soc/src/ble.rs`
   mirrors the same anchor/CSA#1/latency/supervision model so
   emulator and firmware agree on event timing and channels.
@@ -114,14 +127,12 @@ are pinned too.
   remain unproven (see `emulator/docs/ble-radio.md` for the
   register-fact inventory). Nothing here transmits on real
   hardware, and the CONNECT screen wording stays as it is.
-- **LE Secure Connections is opt-in, not default.** The
-  P-256/CMAC math is vector-proven and SC Just Works pairing
-  runs end to end in loopback, but the f4/f5/f6 wire shapes
-  have not been checked against the specification's SMP
-  sample data or a real phone, so `secure_connections`
-  defaults off and legacy Just Works remains the default
-  until that interop check exists. Passkey, numeric
-  comparison and OOB methods are not implemented (no MITM).
+- **LE Secure Connections is Just Works only.** f4/f5/f6
+  now match the specification's Appendix D sample data and
+  the app offers SC by default, but no real phone or
+  footswitch has paired (RF UNVERIFIED, no chip RNG), and
+  passkey, numeric comparison (g2) and OOB methods are
+  not implemented, so there is no MITM protection.
 - **Bonding is wired, entropy is not.** The app instantiates
   the endpoint with the bank journal, so a bond would be
   written on the chip path — but no RNG source is wired on
@@ -139,8 +150,11 @@ are pinned too.
   claimed. Extended advertising, RPA generation/privacy
   advertising and isochronous channels are absent. One
   connection, one link.
-- **Bluetooth audio is unchanged**: A2DP/SBC unpacking exists,
-  SBC decode and any classic-BT transport do not.
+- **Bluetooth audio is unchanged**: A2DP/RTP unpacking and
+  an SBC-shaped synthesis pipeline (own conventions,
+  own-encoder roundtrip) exist; spec-exact SBC decoding
+  and any classic-BT transport do not
+  (`docs/sbc-decoder-research.md`).
 
 Coverage effect: bonding persistence, LL control procedures
 and Secure Connections math close most of the remaining
@@ -148,7 +162,11 @@ protocol-code gap. Block G (app/chip wiring, CONNECT real
 state, bond journal on the app path, Chocolate via loopback,
 CSA#2, PHY/data-length procedures) closes the integration
 gap; what is left in Bluetooth is hardware RF + entropy,
-SC interop verification, extended advertising, 2M/Coded
-PHY and Bluetooth audio. Bluetooth ~65% -> ~68%,
-footswitch ~70% -> ~75%, overall roughly +1 point
-(~82% -> ~83%).
+real-peer pairing, passkey/numeric/OOB, extended
+advertising, 2M/Coded PHY and Bluetooth audio.
+Bluetooth ~65% -> ~68% at that point, footswitch
+~70% -> ~75%. The Appendix D f4/f5/f6 pin + SC-by-default
+in the app (2026-12-24) moves Bluetooth ~68% -> ~70%;
+see `docs/parity-map.md` for how the overall figure is
+computed (the earlier ~83% headline was not derivable
+from the category table).

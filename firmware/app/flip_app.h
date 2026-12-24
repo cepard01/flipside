@@ -5,7 +5,7 @@
  * flip_app.h — Application: presets, parameter editing, UI, audio
  * Open-source firmware for M-VAVE / Donner Pocket AMP (JieLi AC791N / pi32v2)
  *
- * UI: sixteen screens (ui_mode_t below; docs/ui-foundation.md).
+ * UI: twenty-one screens (ui_mode_t below; docs/ui-foundation.md).
  * Faithful-mockup plan: stage 0 foundation (2bpp Archivo/Plex
  * fonts, exact tokens, status bar/topbar/hint pill), stage 1
  * HOME, stage A lists (CHAIN blocks, PRESETS, MODEL,
@@ -15,9 +15,18 @@
  * HOME (boot) is the play screen, CHAIN the block list,
  * PRESETS the 80-slot list, MODEL the per-block model list,
  * PARAM the large-value editor; TUNER (autocorrelation pitch)
- * METRO (click audio) and LOOPER (3 s mu-law loop) are real
- * DSP (flip_tools.h); SCENE applies the real A-D parameter
- * snapshots (morph parked, never faked), SETTINGS edits real
+ * METRO (click audio + drum/backing machine: 8 patterns,
+ * kick/snare/hat synth on the metronome grid; docs/drums.md)
+ * and LOOPER (HI 3 s / LONG 6 s / XL
+ * 12 s mu-law loop, quantize, undo/redo; docs/looper.md)
+ * are real DSP (flip_tools.h); SCENE applies the real A-D parameter
+ * snapshots and the live A<->B morph (docs/morph.md),
+ * PITCH is the monophonic harmonizer (octave/fifth/diatonic
+ * third, key/scale, mix; docs/pitch.md), KEYS is the FM synth
+ * module (14 timbres, split/layer, tempo-synced arpeggiator,
+ * dedicated piano/synth mode, MIDI-keyboard auto-entry;
+ * docs/keys.md), AUTO is assignable LFO/envelope automation
+ * (docs/automation.md), SETTINGS edits real
  * output/dither plus stub
  * brightness, STAGE is a high-contrast HOME. Original FLIPSIDE
  * design; stock panel behavior was study-only input to the
@@ -25,10 +34,11 @@
  *
  * Controls (emulator keys in parentheses):
  *   HOME (h)              cycle top modes HOME -> CHAIN -> TUNER
- *                         -> METRO -> LOOPER -> SCENE -> SETTINGS
+ *                         -> METRO -> LOOPER -> SCENE -> MORPH
+ *                         -> PITCH -> KEYS -> AUTO -> SETTINGS
  *                         -> STAGE -> PRESETS -> GLOBAL EQ
  *                         -> SETLIST -> CONNECT -> SYSTEM
- *                         -> HOME; in PARAM
+ *                         -> NAM -> HOME; in PARAM
  *                         or MODEL, HOME returns to CHAIN. (Divergence from the earlier
  *                         PLAY<->CHAIN toggle and from stock HOME:
  *                         first press still opens the chain list.)
@@ -41,8 +51,13 @@
  *                         model, back to the opening screen;
  *                         PRESETS: load slot, back to HOME;
  *                         TUNER: mute toggle;
- *                         METRO: tap tempo; LOOPER:
- *                         transport rec/play/overdub;
+ *                         METRO: tap tempo on the BPM row,
+ *                         drum start/stop on drum rows; PITCH:
+ *                         harmonizer on/off; KEYS: arp on/off;
+ *                         AUTO: LFO on/off;
+ *                         LOOPER:
+ *                         transport rec/play/overdub
+ *                         (quantize-armed when Q on);
  *                         GLOBAL EQ: on/off toggle;
  *                         SETLIST: play entry (long: remove);
  *                         SCENE: apply next scene;
@@ -50,37 +65,51 @@
  *   LEFT / RIGHT          HOME/STAGE: previous / next preset;
  *                         CHAIN/PARAM: move parameter selection;
  *                         PRESETS: page -/+ 6 slots; MODEL:
- *                         toggle block on/off; METRO: BPM -/+ 1;
- *                         LOOPER: speed -/+ 5; SCENE: apply
+ *                         toggle block on/off; METRO: select
+ *                         BPM/DRUMS/LEVEL/SWING/FILL row; PITCH:
+ *                         select ON/MODE/MIX/KEY/SCALE row;
+ *                         LOOPER: select MODE/QUANT/
+ *                         SPEED/REV chip; SCENE: apply
  *                         prev/next scene;
  *                         GLOBAL EQ: select band;
  *                         SETLIST: move entry up/down;
  *                         SETTINGS: scroll.
- *   PARA (p)              HOME/STAGE: next preset (legacy
- *                         emulator alias; no PARA pin on chip);
+ *   PARA (p, or VOL-+VOL+ chord on the pedal: the chip has
+ *   no PARA pin, so VOL- and VOL+ together is the physical
+ *   PARA; hints say "vol-/+")
+ *                         HOME/STAGE: next preset;
  *                         CHAIN: open MODEL for the selected
  *                         block; MODEL: next block; PARAM on
  *                         DRIVE: cycle drive model;
  *                         GLOBAL EQ: reset flat;
  *                         SETLIST: append current preset; LOOPER:
- *                         reverse toggle; SCENE: snapshot live
- *                         sound into next scene; ignored elsewhere.
+ *                         undo/redo last overdub layer;
+ *                         SCENE: snapshot live
+ *                         sound into next scene (long PARA:
+ *                         auto-morph toggle); ignored elsewhere.
  *   encoder (up/down)     HOME/STAGE/CHAIN: move block row
  *                         (mockup enc=block); PARAM: edit
  *                         the selected parameter;
  *                         block row (wraps); PRESETS: scroll
- *                         slots; MODEL: pick model; METRO: BPM;
+ *                         slots; MODEL: pick model; METRO: edit
+ *                         selected row (BPM/pattern/level/
+ *                         swing/fill); PITCH: edit selected row;
  *                         GLOBAL EQ: edit band gain;
  *                         SETLIST: scroll entries; LOOPER:
- *                         speed; SCENE: morph % (parked);
+ *                         edit selected chip; SCENE: morph;
  *                         SETTINGS: scroll, or edit when editing.
  *   VOL- / VOL+ (- / +)   preset master -/+ 5, every screen
- *   LEFT+RIGHT chord      CHAIN/PARAM only: save current preset
+ *                         (both together: PARA chord above,
+ *                         master step suppressed)
+ *   LEFT+RIGHT chord      CHAIN/PARAM: save current preset
  *                         to the flash bank (latched once,
  *                         selection/nav suppressed while held).
- *                         Elsewhere the chord is just its two
- *                         navigation edges; save from CHAIN/PARAM.
+ *                         LOOPER: stop/cancel-arm; again while
+ *                         stopped: clear loop. Elsewhere the
+ *                         chord is just its two nav edges.
  *
+ * Long PUSH on SCENE captures the live side A into morph
+ * side B; long PARA on SCENE toggles tempo-synced auto-morph.
  * Long HOME (>=600 ms) opens the save menu (Save/Rename/
  * Cancel); short HOME cycles on release. Preset change with
  * unsaved edits opens the unsaved dialog (Save and switch /
@@ -89,10 +118,14 @@
  * PLATE/SPRING) and MOD (CHORUS/PHASER/TREMOLO/FLANGER)
  * have real DSP models.
  *
- * Same-frame order is defined: save-chord latch, HOME, PUSH,
- * LEFT/RIGHT/PARA, VOL-/+, then the encoder in the resulting
- * screen/mode (so PUSH+encoder edits in the new mode, and
- * HOME+encoder acts on the new screen). Raw rising edges only;
+ * Same-frame order is defined: VOL chord/PARA translation,
+ * save-chord latch, HOME, PUSH, LEFT/RIGHT/PARA, VOL-/+, then
+ * the encoder in the resulting screen/mode. Deferred buttons
+ * (HOME always; PUSH on HOME/STAGE/CHAIN/SETLIST/SCENE and
+ * PARA on SCENE when the encoder is still) fire on release,
+ * so an encoder turn in the press frame acts on the old
+ * screen and the long-press is unreachable for that press.
+ * Raw rising edges only;
  * a held button fires once (flip_control wiring is a later block).
  *
  * Volume pot (runtime, not preset state): flip_app_main_iter
@@ -120,8 +153,10 @@
  * varied factory presets covering all 20 amp models and all
  * 20 built-in cab models. An empty/corrupt slot falls back to
  * its factory preset; a saved record always wins. The bank
- * journal holds 128 slots: presets 0..79,
- * spare 80..123, user IR 124, reserved globals 125..127.
+ * journal holds 128 slots: presets 0..79, NAM model sets
+ * 80..91, looper config/metadata 92, drum config 93,
+ * spare 94..122, user
+ * IR 123, BLE bonds 124, reserved globals 125..127.
  * A bank written
  * by the 40-preset build opens unchanged (same region, record
  * format and slot numbering); P41..P80 start at their factory
@@ -136,6 +171,9 @@
 #include "flip_bank.h"
 #include "flip_tools.h"
 #include "flip_proto.h"
+#include "flip_morph.h"
+#include "flip_nam.h"
+#include "flip_keys.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -206,17 +244,150 @@ bool flip_app_preset_dirty(void);
  * while switching between enabled scenes dirties nothing by
  * itself. Edits belong to the active scene and persist with
  * the preset on save; the active scene itself is runtime only.
- * Morph A<->B is parked; side B data is preserved on save.
- * select/capture return 0 ok, -1 scene out of range. */
+ * Selecting a scene (or loading a preset) resets morph to
+ * side A. select/capture return 0 ok, -1 scene out of range. */
 uint8_t flip_app_scene_active(void); /* 0..3 = A..D */
 bool flip_app_scene_enabled(uint8_t scene);
 const flip_fx_params_t *flip_app_scene_params(uint8_t scene);
 int flip_app_scene_select(uint8_t scene);
 int flip_app_scene_capture(uint8_t scene); /* snapshot live -> scene */
+/* A<->B morph (docs/morph.md): side A is the active scene's
+ * live set (current_preset.fx), side B is the preset record's
+ * fx_b. The DSP hears a separate interpolated live set, so
+ * morphing never writes stored A or B. Editing while morphed
+ * edits side A (the active scene); capture B copies side A
+ * into B (dial A, capture, dial the new A, morph between
+ * them). Position/mode are runtime only: preset/scene load
+ * resets to A; ramp time, auto bars and the dedicated morph
+ * CC persist in the footswitch record (slot 125, v3). */
+uint32_t flip_app_morph_permille(void);        /* heard 0..1000 */
+uint32_t flip_app_morph_target_permille(void); /* commanded */
+uint8_t flip_app_morph_mode(void);             /* FLIP_MORPH_* */
+void flip_app_morph_set_permille(uint32_t permille);
+void flip_app_morph_toggle_ramp(void);
+void flip_app_morph_hold(bool held);
+void flip_app_morph_set_auto(bool enabled);
+void flip_app_morph_capture_b(void); /* side A -> side B, dirty */
+const flip_fx_params_t *flip_app_morph_side_b(void);
+const flip_fx_params_t *flip_app_morph_live_params(void);
+/* Per-block morph + scene targets (block 3, docs/morph.md):
+ * the resident preset's config. Setters validate (block 0..8,
+ * amount 0..200, scene 0..3, pct 0..100; -1 on bad input, no
+ * state change), mark the preset dirty on change, and block
+ * edits are heard at once. Selecting a scene with an enabled
+ * target ramps morph to it (re-selecting the active scene
+ * re-ramps); preset load does the same for scene A. */
+const flip_morph_config_t *flip_app_morph_config(void);
+int flip_app_morph_set_block(uint8_t block, bool enabled,
+                             uint8_t amount);
+int flip_app_morph_set_scene_target(uint8_t scene, uint8_t pct,
+                                    bool enabled);
+void flip_app_morph_config_reset(void); /* default config */
 /* User cab IR length in taps (0 = none). The authored taps
- * persist in spare bank slot 124 via editor IR_CHUNK/IR_COMMIT
+ * persist in spare bank slot 123 via editor IR_CHUNK/IR_COMMIT
  * and reload at boot; see flip_app_editor_handle. */
 uint16_t flip_app_ir_len(void);
+/* NAM A2-Lite dedicated mode (flip_nam.h, docs/nam-a2lite.md):
+ * a loaded model persists in bank slots 80..91 (two A/B sets of
+ * six 768 B records, generation-ordered, chunk 0 committed
+ * last) and reloads at boot with dedicated OFF. Enabling NAM
+ * bypasses the FX chain, morph and looper (its history overlays
+ * the looper arena; any loop is lost). Editor status payload
+ * (GET_NAM / SET_NAM / NAM_COMMIT reply, 40 B): [dedicated,
+ * loaded, synthetic, persisted, input_pct u16, output_pct u16,
+ * sample_rate u32, name 24, samples u32]. SET_NAM subops:
+ * 0 off, 1 on, 2 synthetic+on, 3 clear (+tombstone),
+ * 4 input pct, 5 output pct. NAM is not in the 84-record
+ * backup (it has its own upload path). */
+const flip_nam_status_t *flip_app_nam_status(void);
+int flip_app_nam_set_dedicated(bool on); /* 0 ok, -1 no model */
+/* Looper (flip_tools.h, docs/looper.md): HI/LONG/XL modes,
+ * quantize to the metronome grid, ping-pong undo/redo.
+ * Config + last-loop metadata persist in bank slot 92
+ * (debounced; editor SET saves at once); loop audio itself
+ * is editor-file only (GET/SET_LOOP + LOOP_CHUNK, layouts at
+ * looper_status_payload in flip_app.c) because the flash
+ * journal cannot hold it. flip_app_looper_save writes slot
+ * 92 now (0 ok, <0 bank unavailable). */
+int flip_app_looper_save(void);
+/* Drum/backing machine (flip_tools.h, docs/drums.md): config
+ * (pattern/level/swing/fill) persists in bank slot 93
+ * (debounced; editor SET saves at once); playing state is
+ * runtime only (boot is always stopped). flip_app_drum_save
+ * writes slot 93 now (0 ok, <0 bank unavailable). */
+int flip_app_drum_save(void);
+/* Pitch/harmonizer (flip_pitch.h, docs/pitch.md): preset state
+ * (PIDs 26..30, "PH" record extension), edited on the PITCH
+ * screen, via editor GET/SET_PARAM, CC25 (mix) / CC26 (on/off),
+ * expression assignment, morph (follows the MOD block) and the
+ * PITCH / PITCH MODE footswitch actions. Diatonic thirds run
+ * the tuner capture off-screen and feed the detected note to
+ * the DSP from the main loop. Toggle/next mark the preset
+ * dirty; next also switches the block on. */
+void flip_app_pitch_toggle(void);
+void flip_app_pitch_next_mode(void);
+/* KEYS synth module (flip_keys.h, docs/keys.md): global config
+ * (timbres A/B, SINGLE/SPLIT/LAYER, split note, balance,
+ * level, arpeggiator) persists in bank slot 94 (debounced;
+ * editor SET saves at once; not in the 84-record backup, like
+ * drums/looper config). Edited on the KEYS screen, via editor
+ * GET/SET_KEYS (0x5E/0x5F), CC27 (arp on/off) / CC28 (next
+ * timbre A) and the KEYS ARP / KEYS TIMBRE footswitch actions.
+ * Arp tempo follows MIDI clock when locked, else metronome
+ * BPM (fed every audio block). flip_app_keys_save writes
+ * slot 94 now (0 ok, <0 bank unavailable);
+ * flip_app_keys_set_config applies + debounce-saves. */
+int flip_app_keys_save(void);
+void flip_app_keys_set_config(const flip_keys_config_t *cfg);
+void flip_app_keys_arp_toggle(void);
+void flip_app_keys_next_timbre(void);
+/* Dedicated KEYS mode (docs/keys.md): the piano/synth takes
+ * the whole audio path -- guitar FX chain, NAM, morph,
+ * automation, looper, drums, tuner/metronome and USB playback
+ * do not run, so 16 synth voices never compete with the
+ * guitar DSP. Master mute, pot trim and USB capture still
+ * apply. Entry: manual (KEYS screen DEDICATED row, CC30,
+ * KEYS MODE footswitch, editor SET_KEYS 14) or automatic
+ * when a MIDI keyboard is detected -- a note-on arriving
+ * over BLE/USB, or a USB-host MIDI device enumerating --
+ * while auto_enter is on (KEYS screen AUTO row, editor
+ * SET_KEYS 15, persisted slot 94 v2). A bare BLE link does
+ * NOT trigger it (Chocolate/phone are not keyboards).
+ * Manual exit while the controller stays connected
+ * suppresses auto re-entry until it disconnects (or a
+ * manual re-entry); disconnect of the auto source exits
+ * back to the screen the mode was entered from. */
+enum {
+    FLIP_KEYS_SRC_NONE = 0, FLIP_KEYS_SRC_MANUAL,
+    FLIP_KEYS_SRC_BLE, FLIP_KEYS_SRC_USB
+};
+typedef struct {
+    bool dedicated;
+    bool auto_enter;
+    uint8_t source;        /* FLIP_KEYS_SRC_* of entry */
+    uint8_t controllers;   /* bitmask: bit0 BLE, bit1 USB */
+    bool auto_suppressed;  /* manual exit, awaiting disconnect */
+} flip_keys_mode_status_t;
+bool flip_app_keys_dedicated(void);
+void flip_app_keys_set_dedicated(bool on); /* manual enter/exit */
+void flip_app_keys_controller_event(uint8_t source, bool connected);
+void flip_app_keys_mode_status(flip_keys_mode_status_t *out);
+/* Source-aware note entry (transports); flip_app_midi_note
+ * below stays the source-less form (no auto-entry). */
+void flip_app_midi_note_from(uint8_t source, bool on,
+                             uint8_t note, uint8_t velocity);
+/* Automation (flip_auto.h, docs/automation.md): per-preset
+ * assignable LFO + input-envelope modulation (PIDs 31..42,
+ * "AU" record extension), edited on the AUTO screen, via
+ * editor GET/SET_PARAM and the AUTO LFO / AUTO ENV footswitch
+ * actions. Applied at audio-block rate over the morph-live
+ * set (stored A/B/scenes never overwritten); LFO sync follows
+ * MIDI clock when locked, else metronome BPM. Toggles mark
+ * the preset dirty. flip_app_auto_state exposes the live
+ * LFO/envelope outputs for the AUTO screen/tests. */
+void flip_app_auto_lfo_toggle(void);
+void flip_app_auto_env_toggle(void);
+const flip_auto_state_t *flip_app_auto_state(void);
 /* Open bank for tests/editor, NULL when unavailable (factory-only). */
 flip_bank_t *flip_app_bank(void);
 uint8_t flip_app_selected_param(void);
@@ -228,15 +399,17 @@ typedef enum {
     UI_HOME = 0, UI_CHAIN, UI_PARAM, UI_TUNER, UI_METRO,
     UI_LOOPER, UI_SCENE, UI_SETTINGS, UI_STAGE, UI_PRESETS,
     UI_MODEL, UI_RENAME, UI_GLOBAL_EQ, UI_SETLIST,
-    UI_CONNECT, UI_SYSTEM, UI_MODE_COUNT
+    UI_CONNECT, UI_SYSTEM, UI_NAM, UI_MORPH, UI_PITCH, UI_KEYS,
+    UI_AUTO, UI_MODE_COUNT
 } ui_mode_t;
 typedef enum { FLIP_SCREEN_PLAY = 0, FLIP_SCREEN_CHAIN } flip_screen_t;
 typedef enum { FLIP_MODE_SELECT = 0, FLIP_MODE_EDIT } flip_edit_mode_t;
 ui_mode_t flip_app_ui_mode(void);
 flip_screen_t flip_app_screen(void);
 flip_edit_mode_t flip_app_edit_mode(void);
-/* UI state for the tool screens plus settings; morph_pct is
- * parked shell state, rendered as such, never as live DSP. */
+/* UI state for the tool screens plus settings; morph_pct
+ * mirrors the commanded morph percent (the SCENE bar/label
+ * render the heard permille from flip_app_morph_permille). */
 typedef struct {
     bool tuner_mute;
     uint16_t metro_bpm;    /* 40..240 */
@@ -244,8 +417,19 @@ typedef struct {
     uint8_t looper_state;  /* flip_looper_state_t mirror */
     uint8_t looper_speed;  /* percent 50..150 varispeed */
     bool looper_reverse;
+    uint8_t looper_mode;   /* flip_looper_mode_t mirror */
+    uint8_t looper_quant;  /* flip_looper_quant_t mirror */
+    uint8_t looper_sel;    /* edited chip 0..3 MODE/Q/SPD/REV */
+    uint8_t drum_sel;      /* METRO row 0 BPM 1 DRUMS 2 LEVEL
+                            * 3 SWING 4 FILL */
+    bool drum_playing;     /* mirror (armed counts as playing) */
+    uint8_t drum_pattern;  /* mirror 0..7 */
     uint8_t scene;         /* 0..3 = A..D active snapshot */
-    uint8_t morph_pct;     /* 0..100 (parked, interpolates nil) */
+    uint8_t morph_pct;     /* 0..100 commanded morph % */
+    uint8_t morph_sel;     /* MORPH row: 0..8 block, 9..12 scene target */
+    uint8_t pitch_sel;     /* PITCH row 0 ON 1 MODE 2 MIX 3 KEY 4 SCALE */
+    uint8_t keys_sel;      /* KEYS row 0..10 (see render_keys) */
+    uint8_t auto_sel;      /* AUTO row 0..11 (see render_auto) */
     uint8_t settings_sel;
     bool settings_edit;
     uint8_t chain_sel;    /* CHAIN row 0..7 blocks (chain order), 8 = MASTER */
@@ -323,7 +507,7 @@ void flip_app_setlist_step(int dir); /* activate + load next/prev */
  * GET/SET_FOOTSWITCH, BACKUP/RESTORE (chunked record protocol,
  * documented at editor_backup in flip_app.c), IR_CHUNK/IR_COMMIT
  * (user cab IR: chunked upload, commit persists the authored
- * taps to spare bank slot 124 with CRC, journal-atomic vs power
+ * taps to spare bank slot 123 with CRC, journal-atomic vs power
  * loss, reloaded at boot; commit total 0 clears; response
  * [len u16, persisted u8], persisted=0 only when the bank is
  * closed and the IR loaded RAM-only). Writes the response
@@ -338,9 +522,11 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
  * (master 7, delay mix 21, reverb mix 22, mod mix 23) EXCEPT
  * CC20-23, which are the Chocolate Plus footswitches A-D and
  * win over the parameter CCs they shadow (21/22/23; those
- * parameters stay editable via UI/editor), and the expression
- * CC (default CC11, the standard expression-controller number).
- * Unmapped CCs are ignored. PC selects preset program % 80,
+ * parameters stay editable via UI/editor), the expression
+ * CC (default CC11, the standard expression-controller number)
+ * and the dedicated morph CC (default CC24, free: no parameter
+ * or switch uses it; if the expression CC is moved onto it,
+ * expression wins). Unmapped CCs are ignored. PC selects preset program % 80,
  * discarding unsaved edits (live switch). Expression permille
  * drives the assigned PID (default MASTER) through its curve.
  *
@@ -353,7 +539,11 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
  * the tap fires on a short release and the hold action fires
  * after FLIP_FS_HOLD_MS (polled in the main loop).
  * SCENE_A..D apply that scene snapshot at once (tails
- * preserved; morph is parked). TUNER enters
+ * preserved, morph resets to A). MORPH_RAMP ramps to the
+ * opposite morph side, MORPH_HOLD ramps while held (tap slot
+ * only: it needs press+release), MORPH_AUTO toggles
+ * tempo-synced auto-morph, MORPH_CAPTURE_B copies side A
+ * into side B. TUNER enters
  * the tuner screen (press again: HOME); BYPASS toggles every
  * block off/on (runtime mask, preset untouched); MUTE toggles
  * a runtime output mute. Preset/setlist steps go through the
@@ -367,11 +557,42 @@ enum {
     FLIP_FS_SETLIST_PREV, FLIP_FS_SETLIST_NEXT,
     FLIP_FS_SCENE_C, FLIP_FS_SCENE_D,
     FLIP_FS_TAP_TEMPO, /* appended block L: tap delay+metro */
+    FLIP_FS_MORPH_RAMP, /* appended morph: ramp to other side */
+    FLIP_FS_MORPH_HOLD, /* ramp while held (tap slot only) */
+    FLIP_FS_MORPH_AUTO, /* toggle tempo-synced auto-morph */
+    FLIP_FS_MORPH_CAPTURE_B, /* side A -> side B */
+    FLIP_FS_LOOP_UNDO,   /* appended looper: undo last layer */
+    FLIP_FS_LOOP_REDO,   /* redo undone layer */
+    FLIP_FS_LOOP_STOP,   /* stop/cancel-arm, again: clear */
+    FLIP_FS_DRUM,        /* appended drums: start/stop backing */
+    FLIP_FS_DRUM_NEXT,   /* next drum pattern */
+    FLIP_FS_PITCH,       /* appended pitch: harmonizer on/off */
+    FLIP_FS_PITCH_NEXT,  /* next interval mode (switches on) */
+    FLIP_FS_KEYS_ARP,    /* appended keys: arpeggiator on/off */
+    FLIP_FS_KEYS_NEXT,   /* next KEYS timbre A */
+    FLIP_FS_AUTO_LFO,    /* appended automation: LFO on/off */
+    FLIP_FS_AUTO_ENV,    /* envelope on/off */
+    FLIP_FS_FREEZE,      /* appended: freeze pad while held
+                            (tap slot, no hold action); as a
+                            fired action it toggles */
+    FLIP_FS_MOMENT_MOD,  /* MOD block inverted while held */
+    FLIP_FS_MOMENT_DRIVE,/* DRIVE block inverted while held */
+    FLIP_FS_RELIEVE,     /* toggle CPU relieve (drive 1x) */
+    FLIP_FS_WHAMMY,      /* appended: whammy bend while held
+                            (tap slot, no hold/double); as a
+                            fired action it toggles bend */
+    FLIP_FS_KEYS_MODE,   /* appended: dedicated KEYS mode toggle */
     FLIP_FS_ACTION_COUNT
 };
 #define FLIP_FOOTSWITCH_COUNT 4
 #define FLIP_FOOTSWITCH_CC_BASE 20 /* A=20 B=21 C=22 D=23 */
 #define FLIP_EXPRESSION_CC_DEFAULT 11
+/* Expression target sentinel: the pedal drives morph position
+ * instead of a parameter. Deliberately NOT a flip_param PID:
+ * appending a PID would shift the schema-v3 compact preset
+ * layout and corrupt stored records. Persisted as-is in the
+ * footswitch record's expr_pid field. */
+#define FLIP_EXPR_TARGET_MORPH 0xFFFFu
 /* Expression calibration (block L): the incoming CC value is
  * mapped through [expr_min, expr_max] (heel/toe as captured on
  * CONNECT EXP CAL) and a curve before it drives expr_pid, so a
@@ -392,8 +613,44 @@ typedef struct {
     uint8_t hold_action[FLIP_FOOTSWITCH_COUNT];
     uint8_t expr_min, expr_max;            /* heel/toe CC 0..127 */
     uint8_t expr_curve;                    /* FLIP_EXPR_CURVE_* */
+    /* Morph appends (record v3; v1/v2 load defaulted):
+     * dedicated morph CC, full-ramp time, auto cycle bars. */
+    uint8_t morph_cc;                      /* 0..127, def 24 */
+    uint16_t morph_ramp_ms;                /* 100..10000 */
+    uint8_t morph_auto_bars;               /* 1..8 */
+    /* Record v4 appends (v1..v3 load defaulted): double-tap
+     * action per switch (NONE = tap fires immediately as
+     * before; set = tap defers FLIP_FS_DOUBLE_MS so a second
+     * press can fire the double action instead), the CC each
+     * switch answers to (MIDI-learnable, default 20..23), and
+     * up to 8 learned CC -> parameter bindings (learn_cc 0xFF
+     * = empty slot). Learned bindings win over the fixed
+     * parameter CC map, lose to switches/expression/morph. */
+    uint8_t double_action[FLIP_FOOTSWITCH_COUNT];
+    uint8_t switch_cc[FLIP_FOOTSWITCH_COUNT];
+    uint8_t learn_cc[8];
+    uint16_t learn_pid[8];
 } flip_footswitch_t;
 #define FLIP_FS_HOLD_MS 600u
+#define FLIP_FS_DOUBLE_MS 350u
+#define FLIP_MIDI_LEARN_SLOTS 8
+/* MIDI learn (learn-by-pressing): arm a target, the next
+ * suitable CC captures it and persists at once. Targets:
+ * a footswitch slot (next press CC becomes its switch_cc --
+ * how a Chocolate Plus with non-default CCs is paired), a
+ * parameter PID (next CC binds in the learn map), or the
+ * expression pedal CC. Arming replaces any previous arm;
+ * reserved CCs (64 sustain, 120/123 all-off) never capture
+ * for parameter/expression targets. */
+enum {
+    FLIP_LEARN_NONE = 0, FLIP_LEARN_SWITCH, FLIP_LEARN_PARAM,
+    FLIP_LEARN_EXPRESSION
+};
+int flip_app_midi_learn_arm(uint8_t kind, uint16_t target);
+void flip_app_midi_learn_cancel(void);
+uint8_t flip_app_midi_learn_kind(void);   /* FLIP_LEARN_* */
+uint16_t flip_app_midi_learn_target(void);
+int flip_app_midi_learn_clear(void);      /* drop all bindings */
 const flip_footswitch_t *flip_app_footswitch(void);
 int flip_app_footswitch_set(const flip_footswitch_t *cfg,
                             bool save_now); /* 0 ok, -1 invalid */
@@ -401,6 +658,35 @@ int flip_app_footswitch_save(void);
 const char *flip_app_footswitch_action_name(uint8_t action);
 bool flip_app_master_muted(void);   /* runtime MUTE action state */
 bool flip_app_bypassed(void);       /* runtime BYPASS action state */
+/* Freeze pad + momentary blocks + relieve (runtime only,
+ * never persisted in presets): freeze sustains a captured
+ * loop under the live signal while held; momentary inverts
+ * a block's enable while held and restores the preset state
+ * on release; relieve drops drive oversampling to 1x. */
+void flip_app_freeze_set(bool held);
+bool flip_app_freeze_active(void);
+void flip_app_momentary_set(uint8_t fx_bit, bool held);
+uint8_t flip_app_momentary_bits(void);
+void flip_app_set_relieve(bool relieve);
+bool flip_app_relieve(void);
+/* Safe mode: true when this boot followed 3 consecutive
+ * faulted boots (optional module loads skipped, factory
+ * preset). flip_app_safemode_clear acknowledges it and
+ * resets the persisted streak. */
+bool flip_app_safe_mode(void);
+uint8_t flip_app_boot_fail_streak(void);
+void flip_app_safemode_clear(void);
+/* CPU load meter: audio-block cost as permille of the block
+ * period (EMA + decaying peak), measured in
+ * flip_app_process_block via flip_hal_us. The note function
+ * is the internal accounting step, exposed for tests/HALs
+ * that time the block themselves. */
+uint32_t flip_app_cpu_load_permille(void);
+uint32_t flip_app_cpu_peak_permille(void);
+void flip_app_cpu_note_block(uint32_t elapsed_us, uint32_t nframes);
+/* USB capture source: FLIP_USB_CAPTURE_* (flip_usb.h). */
+void flip_app_set_usb_capture_mode(uint8_t mode);
+uint8_t flip_app_usb_capture_mode(void);
 void flip_app_midi_cc(uint8_t cc, uint8_t value);
 void flip_app_midi_note(bool on, uint8_t note, uint8_t velocity);
 void flip_app_midi_pitch_bend(int16_t bend);

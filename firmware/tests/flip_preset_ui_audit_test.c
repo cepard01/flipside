@@ -12,7 +12,7 @@
  *    as rendered-audio fingerprint distance, so a table edit that
  *    copies a voicing fails here even if the name differs.
  *
- * 2. All 16 UI screens: every ui_mode_t must be reachable through
+ * 2. All 21 UI screens: every ui_mode_t must be reachable through
  *    the real input path (HOME cycle + PUSH sub-screens + long
  *    PUSH rename), render a non-blank frame, and render a frame
  *    distinct from every other screen (a screen that silently
@@ -297,9 +297,9 @@ int main(void)
     CHECK(min_band_dist > 0.10,
           "no near-duplicate factory voicings (spectrum)");
 
-    /* ---- 16 UI screens ---- */
+    /* ---- 21 UI screens ---- */
     flip_app_load_preset(0);
-    /* HOME cycle visits 13 top screens; collect in visit order. */
+    /* HOME cycle visits 18 top screens; collect in visit order. */
     bool seen[UI_MODE_COUNT] = { false };
     uint64_t hashes[UI_MODE_COUNT] = { 0 };
     uint32_t nonblank[UI_MODE_COUNT] = { 0 };
@@ -314,7 +314,8 @@ int main(void)
             static const char *screen_names[UI_MODE_COUNT] = {
                 "HOME","CHAIN","PARAM","TUNER","METRO","LOOPER",
                 "SCENE","SETTINGS","STAGE","PRESETS","MODEL",
-                "RENAME","GLOBAL_EQ","SETLIST","CONNECT","SYSTEM"
+                "RENAME","GLOBAL_EQ","SETLIST","CONNECT","SYSTEM",
+                "NAM","MORPH","PITCH","KEYS","AUTO"
             };
             printf("screen %-10s nonblank=%u hash=%016llx\n",
                    screen_names[m], nonblank[m],
@@ -369,9 +370,9 @@ int main(void)
                 frames_distinct = false;
     }
     printf("audit: screens seen %d/%d\n", seen_count, (int)UI_MODE_COUNT);
-    CHECK(UI_MODE_COUNT == 16, "16 UI screens declared");
+    CHECK(UI_MODE_COUNT == 21, "21 UI screens declared");
     CHECK(seen_count == UI_MODE_COUNT,
-          "all 16 screens reachable via real input");
+          "all 21 screens reachable via real input");
     CHECK(all_nonblank, "every screen renders non-blank");
     CHECK(frames_distinct, "every screen renders a distinct frame");
 
@@ -379,7 +380,7 @@ int main(void)
      * valid mode and a renderable frame (no dead/crashing screen). */
     flip_app_init();
     bool input_ok = true;
-    for (int step = 0; step < 13; step++) {
+    for (int step = 0; step < 18; step++) {
         flip_app_handle_input(0, 1);
         tap(FLIP_BTN_RIGHT);
         tap(FLIP_BTN_LEFT);

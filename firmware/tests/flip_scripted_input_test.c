@@ -61,7 +61,7 @@ static snapshot_t run_script(void)
     tap(FLIP_BTN_MINUS);                     /* master -5 */
     tap(FLIP_BTN_LEFT);                      /* select DRIVE, PARAM */
     tap(FLIP_BTN_PUSH);                      /* back to CHAIN */
-    for (int i = 0; i < 16 && flip_app_ui_mode() != UI_HOME; i++)
+    for (int i = 0; i < 20 && flip_app_ui_mode() != UI_HOME; i++)
         tap(FLIP_BTN_HOME);                  /* cycle to HOME */
     step(0, 100000);                         /* clamp at max */
     step(0, -200000);                        /* clamp at min */
@@ -252,13 +252,18 @@ int main(void)
     CHECK(flip_emu_gesture_tap(FLIP_BTN_HOME) == 0 &&
           flip_app_ui_mode() == UI_CHAIN,
           "gesture tap HOME in MODEL returns to CHAIN");
-    /* Other held buttons survive a gesture on a different button. */
+    /* Other held buttons survive a gesture on a different button.
+     * (VOL+ held + VOL- tap is the panel PARA chord now, so use
+     * PUSH: CHAIN -> PARAM, master untouched, VOL+ still held.) */
     step(FLIP_BTN_PLUS, 0);
     uint32_t master_held = flip_master_volume;
-    CHECK(flip_emu_gesture_tap(FLIP_BTN_MINUS) == 0 &&
+    CHECK(flip_emu_gesture_tap(FLIP_BTN_PUSH) == 0 &&
           flip_hal_read_buttons() == FLIP_BTN_PLUS &&
-          flip_master_volume == master_held - 50,
+          flip_master_volume == master_held &&
+          flip_app_ui_mode() == UI_PARAM,
           "gesture preserves other held buttons, no re-fire");
+    step(0, 0);
+    tap(FLIP_BTN_PUSH); /* PARAM -> CHAIN for the sections below */
     step(0, 0);
     flip_hal_deinit();
     CHECK(flip_emu_gesture_tap(FLIP_BTN_PARA) < 0,
@@ -319,37 +324,37 @@ int main(void)
      * (old table was degenerate/scrambled); text now readable. */
     /* Regen block F: factory loudness compensation changed the
      * displayed master values; PRESETS sub now reads 80 SLOTS. */
-    check_golden("preset0-clean", 0xaeddf691u);
+    check_golden("preset0-clean", 0x4d9d9caeu);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset1-crunch", 0x34da903eu);
+    check_golden("preset1-crunch", 0x650a4ea5u);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset2-highgain", 0x692c79e3u);
+    check_golden("preset2-highgain", 0xab0aeca0u);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset3-lead", 0xd9061c90u);
+    check_golden("preset3-lead", 0xe38a4327u);
     tap(FLIP_BTN_RIGHT); /* P05: empty slot, factory preset */
     CHECK(flip_preset_slot == 4 &&
           strcmp(flip_app_current_preset()->name, "GLASS LAKE") == 0,
           "P05 empty slot: GLASS LAKE factory preset");
     /* Regen 2026-12-23: P05 is the GLASS LAKE factory preset
      * (80 factory presets), PRESETS list shows factory names. */
-    check_golden("preset4-glasslake", 0x0245b94cu);
+    check_golden("preset4-glasslake", 0x81549a26u);
     for (int i = 0; i < 4; i++) tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0, "LEFT x4 returns P05 -> P01");
-    check_golden("preset0-wrapped", 0xaeddf691u);
+    check_golden("preset0-wrapped", 0x4d9d9caeu);
     flip_app_edit_param(1); step(0, 0); /* edit: UNSAVED appears */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
-    check_golden("preset0-dirty", 0x6bf84cd5u);
+    check_golden("preset0-dirty", 0x1d34a3c2u);
     tap(FLIP_BTN_HOME); /* CHAIN block list (stage A goldens regen
      * 2026-12-23: CHAIN/SETTINGS faithful lists, PRESETS added) */
-    check_golden("chain-select-dirty", 0x038a5427u);
+    check_golden("chain-select-dirty", 0x0c661e89u);
     step(0, 1); /* select BASS */
-    check_golden("chain-select-bass", 0xe20ad2bfu);
+    check_golden("chain-select-bass", 0x9f730f31u);
     tap(FLIP_BTN_PUSH); /* EDIT */
     check_golden("chain-edit-bass", 0x58f11289u);
     step(0, 5);
     check_golden("param-edit-bass", 0x5c1dd665u);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
-    check_golden("chain-after-param", 0xe78af993u);
+    check_golden("chain-after-param", 0x68256915u);
     /* Reorder: long PUSH in CHAIN enters move mode, encoder
      * swaps AMP (row 3) with MOD; short PUSH exits. */
     step(FLIP_BTN_PUSH, 0);
@@ -369,8 +374,8 @@ int main(void)
           flip_app_ui_mode() == UI_CHAIN,
           "short PUSH exits reorder mode");
     /* TUNER/METRO/LOOPER real DSP (flip_tools); stage C faithful
-     * bodies 2026-12-23, goldens regen. SCENE snapshots real,
-     * morph parked. */
+     * bodies 2026-12-23, goldens regen. SCENE snapshots and
+     * morph A<->B real. */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_TUNER, "HOME cycles to TUNER");
     check_golden("tuner", 0x865fb929u);
@@ -381,29 +386,111 @@ int main(void)
     step(0, 10);
     CHECK(flip_app_ui_stub()->metro_bpm == 130,
           "encoder sets metronome BPM");
-    check_golden("metro", 0x80881e50u);
+    check_golden("metro", 0x62030366u); /* drum grid rows */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_LOOPER, "HOME cycles to LOOPER");
     tap(FLIP_BTN_PUSH);
-    tap(FLIP_BTN_RIGHT);
+    step(0, 5); /* SPEED chip is the default selection */
     CHECK(flip_app_ui_stub()->looper_state == 1 &&
           flip_app_ui_stub()->looper_speed == 105,
           "looper transport/speed");
-    check_golden("looper-rec", 0xf6806b8au);
+    tap(FLIP_BTN_LEFT); /* QUANT chip */
+    step(0, 1);
+    CHECK(flip_app_ui_stub()->looper_quant == 1,
+          "looper L/R+encoder sets quantize BEAT");
+    tap(FLIP_BTN_LEFT); /* MODE chip: rejected while recording */
+    step(0, 1);
+    CHECK(flip_app_ui_stub()->looper_mode == 0,
+          "looper mode locked while recording");
+    tap(FLIP_BTN_RIGHT);
+    tap(FLIP_BTN_RIGHT); /* back to SPEED chip */
+    step(0, -5); /* restore 100% for later screens */
+    tap(FLIP_BTN_LEFT);
+    step(0, -1); /* quantize back OFF */
+    tap(FLIP_BTN_RIGHT);
+    check_golden("looper-rec", 0x880dce4eu); /* block 2: MODE/QUANT/SPEED/REV chips */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SCENE, "HOME cycles to SCENE");
     tap(FLIP_BTN_RIGHT); /* apply scene B (clones live) */
-    step(0, 25);         /* morph % parked, interpolates nil */
+    step(0, 25);         /* encoder commands morph 25% */
     CHECK(flip_app_ui_stub()->scene == 1 &&
           flip_app_scene_active() == 1 &&
           flip_app_scene_enabled(1) &&
-          flip_app_ui_stub()->morph_pct == 25,
-          "scene B applied, morph parked");
-    /* Regen overnight-e: real snapshot cards (ACTIVE/SAVED/
-     * EMPTY + DRV/VOL), footer snapshot hint. */
-    check_golden("scene-shell", 0x14bff0bau);
+          flip_app_ui_stub()->morph_pct == 25 &&
+          flip_app_morph_target_permille() == 250,
+          "scene B applied, morph commanded 25%");
+    /* Regen morph: live morph bar (A/B labels, heard % + mode,
+     * midpoint tick), capture/auto footer hints. Heard % is 0
+     * here: no audio blocks ran to smooth toward the target. */
+    check_golden("scene-shell", 0xe0521559u);
     tap(FLIP_BTN_LEFT); /* back to scene A for later screens */
     CHECK(flip_app_scene_active() == 0, "scene A re-applied");
+    /* Block 3: MORPH screen joined the cycle after SCENE
+     * (per-block mask/amount + scene targets). */
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_MORPH, "HOME cycles to MORPH");
+    tap(FLIP_BTN_RIGHT); tap(FLIP_BTN_RIGHT); /* DRIVE row */
+    step(0, -10);        /* DRIVE amount 90% */
+    CHECK(flip_app_morph_config()->amount[FLIP_MORPH_BLOCK_DRIVE] == 90,
+          "MORPH encoder edits DRIVE amount");
+    check_golden("morph-blocks", 0xf3ff25e5u) /* block 3: new screen */;
+    tap(FLIP_BTN_PARA);  /* reset config for later screens */
+    CHECK(flip_app_morph_config()->amount[FLIP_MORPH_BLOCK_DRIVE] == 100,
+          "MORPH PARA resets config");
+    /* Pitch block: PITCH screen joined the cycle after MORPH
+     * (harmonizer ON/MODE/MIX/KEY/SCALE rows). */
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_PITCH, "HOME cycles to PITCH");
+    tap(FLIP_BTN_PUSH); /* harmony on */
+    CHECK(flip_app_current_preset()->fx.pitch.on == 1,
+          "PITCH PUSH toggles harmony on");
+    tap(FLIP_BTN_PARA); /* next interval: FIFTH UP */
+    CHECK(flip_app_current_preset()->fx.pitch.mode ==
+          FLIP_PITCH_FIFTH_UP, "PITCH PARA cycles interval");
+    check_golden("pitch-harmonizer", 0xaa2a70fcu) /* whammy/retune rows added */;
+    tap(FLIP_BTN_PUSH); /* harmony back off for later screens */
+    /* KEYS block: KEYS screen joined the cycle after PITCH
+     * (timbre/mode/split/arp rows). Config reset first so the
+     * golden frame does not depend on earlier soak edits. */
+    {
+        flip_keys_config_t kc;
+        flip_keys_config_default(&kc);
+        flip_app_keys_set_config(&kc);
+    }
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_KEYS, "HOME cycles to KEYS");
+    step(0, 1); /* encoder: timbre A EP TINE -> EP SOFT */
+    CHECK(flip_keys_config()->timbre_a == FLIP_KEYS_EP_SOFT,
+          "KEYS encoder edits timbre A");
+    tap(FLIP_BTN_PUSH); /* arp on */
+    CHECK(flip_keys_config()->arp_on == 1,
+          "KEYS PUSH toggles arp on");
+    tap(FLIP_BTN_PARA); /* next timbre A: DX BELL */
+    CHECK(flip_keys_config()->timbre_a == FLIP_KEYS_DX_BELL,
+          "KEYS PARA cycles timbre A");
+    check_golden("keys-synth", 0xe73cb6ddu) /* dedicated/auto rows + footer */;
+    {
+        flip_keys_config_t kc;
+        flip_keys_config_default(&kc);
+        flip_app_keys_set_config(&kc); /* restore for later screens */
+    }
+    /* AUTO block: AUTO screen joined the cycle after KEYS
+     * (LFO/envelope assignable automation rows). */
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_AUTO, "HOME cycles to AUTO");
+    tap(FLIP_BTN_PUSH); /* LFO on */
+    CHECK(flip_app_current_preset()->fx.auto_cfg.lfo_on == 1,
+          "AUTO PUSH toggles LFO on");
+    tap(FLIP_BTN_PARA); /* envelope on */
+    CHECK(flip_app_current_preset()->fx.auto_cfg.env_on == 1,
+          "AUTO PARA toggles envelope on");
+    tap(FLIP_BTN_RIGHT); tap(FLIP_BTN_RIGHT); /* RATE row */
+    step(0, 5);
+    CHECK(flip_app_current_preset()->fx.auto_cfg.lfo_rate == 40,
+          "AUTO encoder edits LFO rate");
+    check_golden("auto-automation", 0x099e0efau) /* auto block: new screen */;
+    tap(FLIP_BTN_PUSH); /* LFO back off */
+    tap(FLIP_BTN_PARA); /* envelope back off */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SETTINGS,
           "HOME cycles to SETTINGS");
@@ -412,16 +499,16 @@ int main(void)
     CHECK(flip_app_current_preset()->fx.output_profile == 1 &&
           flip_app_preset_dirty(),
           "settings OUTPUT edit is real preset state");
-    check_golden("settings-edit", 0x8b8a1b94u);
+    check_golden("settings-edit", 0x682a6842u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_STAGE, "HOME cycles to STAGE");
     /* Regen overnight-e: scene A re-applied (was stub B). */
-    check_golden("stage", 0x250541dcu);
+    check_golden("stage", 0x83cddf07u);
     /* Stage A: PRESETS joined the cycle after STAGE. */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_PRESETS,
           "HOME cycles STAGE -> PRESETS");
-    check_golden("presets", 0x2d51c40eu);
+    check_golden("presets", 0x1662dde6u);
     step(0, 1);
     CHECK(flip_app_ui_stub()->presets_sel == 1,
           "PRESETS encoder moves slot cursor");
@@ -438,16 +525,16 @@ int main(void)
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_GLOBAL_EQ,
           "HOME cycles PRESETS -> GLOBAL EQ");
-    check_golden("global-eq", 0x91051a00u);
+    check_golden("global-eq", 0x386f28deu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SETLIST,
           "HOME cycles GLOBAL EQ -> SETLIST");
-    check_golden("setlist", 0x672b5880u);
+    check_golden("setlist", 0xccb10faeu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_CONNECT,
           "HOME cycles SETLIST -> CONNECT");
     /* Regen block L: CONNECT gains HOLD A-D + EXP CAL/CURVE rows. */
-    check_golden("connect", 0x5f42fb99u);
+    check_golden("connect", 0x27c7e8ebu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SYSTEM,
           "HOME cycles CONNECT -> SYSTEM");
@@ -457,9 +544,104 @@ int main(void)
      * "ch9 raw 3600 FULL"). All frames carry the status bar,
      * so all hashes moved. */
     /* Regen block H: SYSTEM gains the POWER row (charge/state). */
-    check_golden("system", 0xf9a44320u);
+    check_golden("system", 0xb77a33b8u);
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_NAM,
+          "HOME cycles SYSTEM -> NAM");
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_HOME, "HOME cycle wraps to HOME");
+
+    /* Dedicated KEYS panel rows (after the golden tour so the
+     * extra taps cannot shift hint-pill timing in goldens). */
+    for (int i = 0; i < 8; i++) tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_KEYS, "cycle HOME -> KEYS");
+    for (int i = 0; i < 11; i++) tap(FLIP_BTN_RIGHT);
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_keys_dedicated(),
+          "KEYS DEDICATED row PUSH enters dedicated mode");
+    tap(FLIP_BTN_PUSH);
+    CHECK(!flip_app_keys_dedicated() &&
+          flip_app_ui_mode() == UI_KEYS,
+          "KEYS DEDICATED row PUSH exits, stays on KEYS");
+    tap(FLIP_BTN_RIGHT); /* AUTO ENTER row */
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_keys_config()->auto_enter == 0,
+          "KEYS AUTO ENTER row PUSH toggles auto off");
+    {
+        flip_keys_config_t kc;
+        flip_keys_config_default(&kc);
+        flip_app_keys_set_config(&kc);
+    }
+    for (int i = 0; i < 10; i++) tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_HOME, "cycle KEYS -> HOME");
+
+    /* Audit fixes 2026-12-24: same-slot dirty load dialogs,
+     * VOL-+VOL+ is the physical PARA (chip has no PARA pin),
+     * tuner mute clears on exit, METRO encoder BPM retimes
+     * the delay like tap/clock. */
+    tap(FLIP_BTN_PLUS); /* master edit: dirty */
+    CHECK(flip_app_preset_dirty(), "VOL+ edit marks dirty");
+    for (int i = 0; i < 12; i++) tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_PRESETS, "cycle HOME -> PRESETS");
+    tap(FLIP_BTN_PUSH); /* cursor is on the current slot */
+    CHECK(flip_app_ui_stub()->dialog == 1,
+          "same-slot load with edits opens unsaved dialog");
+    tap(FLIP_BTN_HOME); /* cancel dialog */
+    CHECK(flip_app_ui_stub()->dialog == 0 &&
+          flip_app_preset_dirty(),
+          "dialog cancel keeps edits");
+    tap(FLIP_BTN_HOME); /* GLOBAL_EQ */
+    tap(FLIP_BTN_HOME); /* SETLIST */
+    {
+        uint8_t count_before = flip_app_setlist()->count;
+        uint32_t master_before = flip_master_volume;
+        step(FLIP_BTN_MINUS | FLIP_BTN_PLUS, 0);
+        step(0, 0);
+        CHECK(flip_app_setlist()->count == count_before + 1 &&
+              flip_master_volume == master_before,
+              "VOL-+VOL+ chord appends setlist (panel PARA), "
+              "master untouched");
+    }
+    for (int i = 0; i < 6; i++) tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_TUNER, "cycle SETLIST -> TUNER");
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_stub()->tuner_mute, "tuner mute on");
+    tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_METRO &&
+          !flip_app_ui_stub()->tuner_mute,
+          "leaving TUNER clears mute");
+    step(0, 10);
+    CHECK(flip_app_ui_stub()->metro_bpm == 140 &&
+          flip_app_current_preset()->fx.delay_ms == 60000 / 140,
+          "METRO encoder BPM retimes delay (tempo_apply)");
+    for (int i = 0; i < 8; i++) tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_STAGE, "cycle METRO -> STAGE");
+    CHECK(flip_emu_gesture_hold(FLIP_BTN_PUSH, 700) == 0 &&
+          flip_app_ui_mode() == UI_RENAME,
+          "long PUSH on STAGE opens RENAME");
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_mode() == UI_STAGE,
+          "rename done returns to STAGE");
+    for (int i = 0; i < 4; i++) tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_CONNECT, "cycle STAGE -> CONNECT");
+    step(FLIP_BTN_MINUS | FLIP_BTN_PLUS, 0); step(0, 0);
+    CHECK(flip_app_ui_stub()->dialog == 3 &&
+          flip_app_ui_stub()->dialog_sel == 1,
+          "CONNECT defaults asks, default Cancel");
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_stub()->dialog == 0, "CONNECT reset cancelled");
+    step(FLIP_BTN_MINUS | FLIP_BTN_PLUS, 0); step(0, 0);
+    tap(FLIP_BTN_LEFT);
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_stub()->dialog == 0, "CONNECT reset confirmed");
+    for (int i = 0; i < 3; i++) tap(FLIP_BTN_HOME);
+    CHECK(flip_app_ui_mode() == UI_HOME, "cycle CONNECT -> HOME");
+    for (int i = 0; i < 9 && flip_app_ui_stub()->chain_sel != 8; i++)
+        step(0, 1);
+    tap(FLIP_BTN_PUSH);
+    CHECK(flip_app_ui_mode() == UI_PARAM &&
+          flip_app_selected_param() == FLIP_PARAM_MASTER,
+          "MASTER PUSH opens PARAM level edit");
     flip_hal_deinit();
 
     bool inv_a = false, inv_b = false;

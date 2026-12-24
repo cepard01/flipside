@@ -6,7 +6,9 @@
  * Open-source firmware for M-VAVE / Donner Pocket AMP (JieLi AC791N / pi32v2)
  *
  * Signal chain (per channel unless noted):
- *   input gain -> DC blocker -> noise gate -> compressor -> preamp/drive
+ *   input gain -> DC blocker -> pitch/harmonizer wet (mono,
+ *   pre-chain, flip_pitch.h) added to both channels
+ *   -> noise gate -> compressor -> preamp/drive
  *   -> amp model (tone stack + 3-band EQ) -> modulation -> cab simulation
  *   -> stereo delay (tap tempo) -> stereo reverb -> global 5-band EQ
  *   -> master volume
@@ -23,6 +25,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "flip_dsp.h"
+#include "flip_pitch.h"
+#include "flip_auto.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,7 +39,13 @@ enum {
     FLIP_DRIVE_OD = 1,
     FLIP_DRIVE_DIST = 2,
     FLIP_DRIVE_FUZZ = 3,
-    FLIP_DRIVE_MODEL_COUNT = 4,
+    FLIP_DRIVE_TAPE_BOOST = 4,   /* appended: warm saturated push,
+                                    dark top, slight bass trim */
+    FLIP_DRIVE_TREBLE_BOOST = 5, /* appended: bass-cut bright push
+                                    into the amp (original voicing) */
+    FLIP_DRIVE_PREAMP = 6,       /* appended: preamp-style drive,
+                                    tighter/brighter than OD */
+    FLIP_DRIVE_MODEL_COUNT = 7,
     FLIP_DRIVE_CLEAN = FLIP_DRIVE_BOOST,
     FLIP_DRIVE_CRUNCH = FLIP_DRIVE_OD,
     FLIP_DRIVE_HIGH_GAIN = FLIP_DRIVE_DIST
@@ -55,14 +65,18 @@ enum {
     FLIP_AMP_MODEL_COUNT = 20
 };
 /* Modulation models (mockup MOD block). IDs 0..3 are the
- * original four and never renumber; 4..6 append (block I,
- * stock-like count of 7, original implementations). */
+ * original four and never renumber; 4..6 append (block I),
+ * 7 appends later (DOUBLER: short stereo widening delay,
+ * opposite LFO per side). All original implementations. */
 enum {
     FLIP_MOD_CHORUS = 0, FLIP_MOD_PHASER = 1,
     FLIP_MOD_TREMOLO = 2, FLIP_MOD_FLANGER = 3,
     FLIP_MOD_VIBRATO = 4, FLIP_MOD_ROTARY = 5,
-    FLIP_MOD_AUTO_WAH = 6,
-    FLIP_MOD_MODEL_COUNT = 7
+    FLIP_MOD_AUTO_WAH = 6, FLIP_MOD_DOUBLER = 7,
+    FLIP_MOD_OBI_WAH = 8, /* appended: sample-and-hold wah, filter
+                             jumps to a random step each LFO cycle
+                             (set RATE to the beat: 2 Hz = 120 BPM) */
+    FLIP_MOD_MODEL_COUNT = 9
 };
 /* Delay models: DIGITAL ping-pong taps, ANALOG dark feedback,
  * TAPE saturated feedback, PING-PONG full L/R alternation,
@@ -81,7 +95,7 @@ enum {
 };
 /* Cab models: 20 original FIR voicings + user short IR
  * (<=128 taps, loaded via flip_fx_load_ir / editor protocol and
- * persisted by the app in spare bank slot 124 -- selecting IR
+ * persisted by the app in spare bank slot 123 -- selecting IR
  * with none loaded falls back to 2X12, never silence). Default 2X12
  * = original voicing. IDs 0..3 are the original four (IR stays
  * at 3 so stored presets keep their meaning); the other 17
@@ -101,7 +115,12 @@ enum {
     FLIP_CAB_MODEL_COUNT = 21,
     FLIP_CAB_BUILTIN_COUNT = 20
 };
-#define FLIP_IR_MAX_TAPS 128
+/* User IR length: 256 taps (5.8 ms) direct convolution.
+ * Feasibility (docs/ultrarig-gap-map.md): 512 MAC/frame stereo
+ * worst case; 85 ms direct would be 7500 MAC/frame (infeasible),
+ * partitioned FFT is the documented next step. Cab history is
+ * int16 Q14 so doubling taps costs no POOL for history. */
+#define FLIP_IR_MAX_TAPS 256
 /* Reverb models: HALL long, ROOM short, PLATE bright, SPRING
  * boingy, SWELL (slow-attack wet), SHIMMER (octave sheen from
  * a rectified, low-passed tail -- not a true pitch shift),
@@ -112,7 +131,9 @@ enum {
     FLIP_REVERB_PLATE = 2, FLIP_REVERB_SPRING = 3,
     FLIP_REVERB_SWELL = 4, FLIP_REVERB_SHIMMER = 5,
     FLIP_REVERB_CLOUD = 6,
-    FLIP_REVERB_MODEL_COUNT = 7
+    FLIP_REVERB_DRIP_SPRING = 7, /* appended: spring voicing with
+                                    attack-triggered resonant drip */
+    FLIP_REVERB_MODEL_COUNT = 8
 };
 
 /* Effect enable bits (flip_fx_params_t.enabled) */
@@ -162,6 +183,30 @@ typedef struct {
      * (GATE,COMP,DRIVE,AMP,MOD,CAB,DELAY/REVERB tails bus).
      * Invalid permutation -> default order in set_params. */
     uint8_t  order[8];
+    /* Pitch/harmonizer (flip_pitch.h): preset state, persisted
+     * in the "PH" record extension (flip_param.h), PIDs 26..30.
+     * Not a slot-graph block: fixed pre-chain, mono wet added
+     * before the reorderable slots. */
+    flip_pitch_params_t pitch;
+    /* Automation (flip_auto.h): assignable LFO/envelope,
+     * preset state persisted in the "AU" record extension
+     * (flip_param.h), PIDs 31..42. Applied by the app at
+     * block rate over the morph-live set; the DSP chain
+     * itself never reads it. */
+    flip_auto_params_t auto_cfg;
+    /* Parallel split A/B lite (gap-map block): a second mono
+     * drive->amp-tone->cab path fed from the raw input, mixed
+     * against the main chain before the tails bus. Mode 0 =
+     * off (bit-identical legacy render). Persisted in the
+     * "SP" record extension, PIDs 45..50. */
+    struct {
+        uint8_t mode;        /* 0 off, 1 MIX, 2 LR, 3 WIDE */
+        uint8_t mix;         /* split level 0..100 */
+        uint8_t drive_model; /* FLIP_DRIVE_* for path B */
+        uint8_t drive;       /* path B drive 0..100 */
+        uint8_t amp_model;   /* FLIP_AMP_* voicing for path B */
+        uint8_t cab_model;   /* FLIP_CAB_* voicing (no user IR) */
+    } split;
 } flip_fx_params_t;
 
 /* Global 5-band output EQ: room/output correction, NOT preset
@@ -197,6 +242,7 @@ struct flip_fx_chain {
         int32_t gate_env, gate_gain;
         int32_t comp_env, comp_gain;
         int32_t drive_lp;              /* post-drive one-pole state */
+        int32_t drive_hp_lp;           /* pre-drive bass-trim state */
         /* 2x-oversampled saturation state (block I): previous
          * gained inputs for midpoint interpolation and previous
          * shaped midpoint/sample for [1 2 1]/4 decimation. */
@@ -207,12 +253,12 @@ struct flip_fx_chain {
         flip_biquad_t cab_hp;          /* cab high-pass */
         flip_biquad_t cab_body;        /* cab body resonance peak */
         flip_biquad_t cab_pres;        /* cab presence peak */
-        int32_t cab_hist[FLIP_IR_MAX_TAPS]; /* cab/IR history ring */
+        int16_t cab_hist[FLIP_IR_MAX_TAPS]; /* cab/IR history ring, Q14 (x>>7, sat +-2.0) */
         uint32_t cab_pos;
     } ch[2];
 
     int32_t cab_taps[64];              /* cab FIR coefficients (Q21) */
-    int16_t ir_taps[FLIP_IR_MAX_TAPS]; /* user IR, Q15 (slot 124) */
+    int16_t ir_taps[FLIP_IR_MAX_TAPS]; /* user IR, Q15 (slot 123) */
     uint16_t ir_len;                   /* 0 = none loaded */
     bool cab_body_active; /* body peak non-flat (legacy cabs: off,
                            * bit-identical, zero realtime cost) */
@@ -239,6 +285,16 @@ struct flip_fx_chain {
     int32_t coef_in_gain, coef_master, coef_dly_mix, coef_dly_fb;
     int32_t coef_rev_mix, coef_gate_thr, coef_comp_thr, coef_comp_makeup;
     int32_t coef_drive_gain, coef_drive_bias, coef_drive_lp, coef_drive_level;
+    int32_t coef_drive_hp;   /* pre-drive bass trim 0..1 (0 = legacy) */
+    /* Obi wah sample-and-hold state (runtime): deterministic LCG
+     * picks the next filter step on each LFO phase wrap; the
+     * coefficient glides to it so jumps chirp instead of click. */
+    uint32_t obi_rng;
+    int32_t obi_f, obi_f_target;
+    uint32_t obi_last_phase;
+    /* Drip spring state (runtime): attack envelope + resonant
+     * band-pass ping whose centre glides down as it decays. */
+    int32_t drip_env, drip_lp, drip_bp, drip_slow;
     int32_t coef_rev_fb;
     int32_t coef_rev_damp;   /* comb low-pass amount by model */
     /* Modulation: stereo modulated delay (chorus/flanger),
@@ -276,8 +332,38 @@ struct flip_fx_chain {
     uint32_t fade_pos;                 /* >= FLIP_FX_FADE_SAMPLES: idle */
     int32_t last_out[2];               /* Q21, pre-dither */
     uint32_t rng;                      /* dither LCG state */
+    /* Freeze (runtime, not preset state): while held, the
+     * first FLIP_FX_FREEZE_FRAMES of processed output are
+     * captured (mono mix: the chip POOL region has ~3 KiB
+     * margin, a stereo buffer does not fit the cross link),
+     * then looped with a crossfade under the live signal as
+     * a sustained pad; release fades it out over ~12 ms.
+     * Capture/playback share freeze_pos. */
+    int16_t freeze_buf[1024];
+    uint32_t freeze_pos;
+    int32_t freeze_gain;      /* Q21 pad gain, ramped */
+    int32_t freeze_lp[2];     /* playback smoothing state */
+    bool freeze_held;         /* switch currently down */
+    bool freeze_captured;     /* loop buffer is full */
+    /* Relieve (runtime): true drops drive saturation to 1x
+     * (no 2x oversampling) to save CPU without disabling
+     * any effect. Default false = full quality. */
+    bool relieve;
+    bool nam_insert; /* runtime: NAM in-chain replaces DRIVE+AMP+split */
+    /* Parallel split path B state (mono, lite): DC blocker,
+     * 1x saturation post-LP, bass/treble shelves from the
+     * split amp voicing, cab HP + presence + one-pole rolloff.
+     * ~200 B: a second full chain (delay line + reverb alone
+     * are ~90 KiB) cannot fit the POOL headroom (~0.5 KiB);
+     * this is the proven-feasible subset. Runtime only. */
+    int32_t split_dc_x, split_dc_y, split_lp, split_cab_lp;
+    flip_biquad_t split_tone[2]; /* bass shelf, treble shelf */
+    flip_biquad_t split_cab_hp, split_cab_pres;
+    int32_t coef_split_gain, coef_split_bias, coef_split_post_lp;
+    int32_t coef_split_level, coef_split_mix, coef_split_cab_lp;
     int32_t peak_in;                   /* Q21 peak meters, decayed by app */
     int32_t peak_out;
+    flip_pitch_t pitch;                /* harmonizer state + ring */
 };
 
 /* Initialize chain state and coefficients from params. */
@@ -312,13 +398,41 @@ void flip_fx_reset_tails(flip_fx_chain_t *fx);
 /* Load a user cab IR (int16 Q15 taps, 1..FLIP_IR_MAX_TAPS).
  * Validates (non-NULL, non-silent), gain-stages so sum|taps| <= 2.0,
  * clears cab history. Returns 0 ok, -1 rejected (old IR kept).
- * The app persists the authored taps in spare bank slot 124
+ * The app persists the authored taps in spare bank slot 123
  * (not in presets; the schema stores only cab_model). */
 int flip_fx_load_ir(flip_fx_chain_t *fx, const int16_t *taps, uint32_t len);
 /* Drop the user IR (cab model FLIP_CAB_IR falls back to a
  * built-in voicing); clears cab history like a load. */
 void flip_fx_clear_ir(flip_fx_chain_t *fx);
 uint16_t flip_fx_ir_len(const flip_fx_chain_t *fx);
+
+/* Pitch/harmonizer note feed (main loop): the app forwards
+ * the tuner detector's confident note so diatonic thirds pick
+ * major/minor correctly. valid=false holds the last interval.
+ * flip_fx_pitch_semitones reports the interval currently
+ * sounding; flip_fx_pitch_note the last confident MIDI note
+ * (-1 = none yet), for the PITCH screen. */
+void flip_fx_set_pitch_note(flip_fx_chain_t *fx, uint8_t midi,
+                            bool valid);
+int flip_fx_pitch_semitones(const flip_fx_chain_t *fx);
+int flip_fx_pitch_note(const flip_fx_chain_t *fx);
+bool flip_fx_pitch_note_valid(const flip_fx_chain_t *fx);
+
+#define FLIP_FX_FREEZE_FRAMES 1024u
+/* Freeze pad: flip_fx_freeze_set(true) on switch press starts
+ * capture of the processed output; once captured the loop
+ * sustains under the live signal until set(false) fades it
+ * out. Re-press re-captures. Runtime only, never persisted. */
+void flip_fx_freeze_set(flip_fx_chain_t *fx, bool held);
+bool flip_fx_freeze_active(const flip_fx_chain_t *fx);
+/* Relieve: disable drive 2x oversampling (CPU saving, all
+ * effects stay on). Runtime only. */
+void flip_fx_set_relieve(flip_fx_chain_t *fx, bool relieve);
+/* NAM in-chain lite: while on, DRIVE/AMP slots and the
+ * parallel split are skipped (the app feeds NAM output into
+ * the chain); gate/comp/mod/cab/delay/reverb still run. */
+void flip_fx_set_nam_insert(flip_fx_chain_t *fx, bool on);
+bool flip_fx_relieve(const flip_fx_chain_t *fx);
 
 /* Tap tempo: call on each tap with a monotonic millisecond clock.
  * Returns the resulting delay time in ms (unchanged on first tap). */

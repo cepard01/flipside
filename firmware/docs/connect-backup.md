@@ -46,8 +46,9 @@ the same `flip_ble_midi_rx_packet` entry point.
   (3 s) and crossfade 512 samples (gapless, measured in
   `flip_test`).
 - Assignable actions: none, preset -/+, scene A/B/C/D (apply
-  that parameter snapshot at once, tails preserved; morph is
-  parked), tuner
+  that parameter snapshot at once, tails preserved, morph
+  resets to A), morph ramp/hold/auto/capture-B
+  (docs/morph.md), tuner
   (enter/leave screen), looper transport, bypass (dry input to
   output, runtime only), master mute (runtime only), setlist
   -/+, tap tempo. Preset/setlist steps keep the unsaved-edit
@@ -59,9 +60,10 @@ the same `flip_ble_midi_rx_packet` entry point.
   PARA defaults, 2 s debounce save) and via editor
   `GET/SET_FOOTSWITCH` (0x55/0x56, SET saves at once; payload
   `[action A..D, expr_cc, expr_pid u16 LE, hold A..D, expr_min,
-  expr_max, expr_curve, 0]` = 15 B; a legacy 7 B SET keeps
-  hold/calibration). Slot 125 record is v2 now; v1 records
-  load with hold/calibration defaulted.
+  expr_max, expr_curve, 0, morph_cc, morph_ramp_ms u16 LE,
+  morph_auto_bars]` = 19 B; legacy 7/15 B SETs keep the
+  appended fields). Slot 125 record is v3 now; v1/v2 records
+  load with hold/calibration/morph defaulted.
 
 ## Editor backup/restore
 
@@ -69,7 +71,7 @@ the same `flip_ble_midi_rx_packet` entry point.
 over the same editor transports (USB-MIDI and BLE-MIDI SysEx).
 Records (v2): kind 0-79 preset slots (P01-P80), 80 global EQ
 (bank 126), 81 setlist (127), 82 footswitch (125), 83 user IR
-(spare 124) — 84 records, 11-byte present mask. Each record is
+(spare 123) — 84 records, 11-byte present mask. Each record is
 the raw 768 B bank payload in six 128 B chunks. A full v2
 restore manifest is declared in batches (begin sub-op 4 +
 append sub-op 5) because 84 entries exceed the 256 B proto
@@ -102,15 +104,18 @@ is documented at `editor_backup` in `app/flip_app.c`.
   (`fx`); selecting an empty scene clones the live sound and
   marks the preset dirty, edits belong to the active scene,
   and switching preserves delay/reverb tails. The active scene
-  is runtime only (preset load starts on A); morph A<->B is
-  parked and side-B data is preserved across saves. Panel:
-  SCENE screen L/R/PUSH apply, PARA snapshots the live sound
-  into the next scene. Footswitch actions SCENE_A..D apply
+  is runtime only (preset load starts on A, morph resets to
+  side A). Side B (`fx_b`) is the morph target: factory B per
+  preset, capture B (SCENE long PUSH / footswitch / editor),
+  swept by encoder, expression, CC24 or footswitch
+  ramp/hold/auto (docs/morph.md). Panel: SCENE screen
+  L/R/PUSH apply, PARA snapshots the live sound into the next
+  scene, encoder morphs, long PARA toggles auto-morph. Footswitch actions SCENE_A..D apply
   directly (C/D are appended action IDs, slot-125 records from
   older builds keep their meaning).
 - **User IR** uploads chunked (`IR_CHUNK` stages taps in RAM);
   `IR_COMMIT` validates (non-silent), appends one CRC32 record
-  to spare bank slot **124** before changing the live chain,
+  to spare bank slot **123** before changing the live chain,
   and reloads at boot, so power loss during commit leaves the
   old or the new IR. Commit total 0 persists a cleared
   tombstone. Response `[len u16, persisted u8]`; `persisted=0`

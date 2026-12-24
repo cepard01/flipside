@@ -10,7 +10,8 @@
  * status says RF_UNVERIFIED. A virtual central (Chocolate
  * Plus model) then connects over modeled air packets
  * (CONNECT_IND ChSel -> CSA#2), exchanges data length and
- * PHY (1M only, 2M refused), pairs with bonding (journaled
+ * PHY (1M only, 2M refused), pairs LE Secure Connections
+ * with bonding (journaled
  * to slot 124), and its encrypted CC21/CC20 footswitch
  * presses move the app preset. After a simulated reboot the
  * bond reloads from the journal and the central re-encrypts
@@ -48,14 +49,17 @@ static bool rng_double(void *ctx, uint8_t out[16])
 
 typedef struct {
     int pairing_complete, length, phy;
+    bool sc;
     uint16_t max_tx, max_rx;
     uint8_t phy_tx, phy_rx;
 } evcap_t;
 static void ev_capture(void *ctx, const flip_ble_event_t *ev)
 {
     evcap_t *e = ctx;
-    if (ev->type == FLIP_BLE_EV_PAIRING_COMPLETE)
+    if (ev->type == FLIP_BLE_EV_PAIRING_COMPLETE) {
         e->pairing_complete++;
+        e->sc = ev->secure_connections;
+    }
     if (ev->type == FLIP_BLE_EV_LL_LENGTH) {
         e->length++;
         e->max_tx = ev->max_tx_octets;
@@ -213,6 +217,7 @@ static void central_init(flip_ble_radio_endpoint_t *cen,
     cfg.random = rng_double;
     cfg.random_ctx = rng;
     cfg.bonding = true;
+    cfg.secure_connections = true; /* app offers SC by default */
     cfg.bond_store = &cen_bonds;
     cfg.stack_event = ev_capture;
     cfg.stack_event_ctx = ev;
@@ -351,11 +356,11 @@ int main(void)
               == FLIP_BLE_OK, "pairing starts");
     flip_ble_radio_pump_pair_settle(&cen, per, 100);
     st = flip_ble_app_status();
-    CHECK(ev_c.pairing_complete == 1
+    CHECK(ev_c.pairing_complete == 1 && ev_c.sc
           && flip_ble_radio_encrypted(&cen)
           && flip_ble_radio_encrypted(per)
           && st->state == FLIP_BLE_APP_ENCRYPTED,
-          "bonding pairing + LL encryption, status ENCRYPTED");
+          "SC bonding pairing + LL encryption, status ENCRYPTED");
     CHECK(st->bond_count == 1
           && per->stats.bonds_saved >= 1
           && per->stats.bond_save_failures == 0,

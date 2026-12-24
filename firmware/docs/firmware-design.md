@@ -57,8 +57,9 @@ HOME cycles top modes: HOME -> CHAIN -> TUNER -> METRO -> LOOPER
 7. **SCENE** — A/B/C/D snapshot cards (ACTIVE/SAVED/EMPTY,
    drive/master per scene). LEFT/RIGHT/PUSH apply a scene
    (empty clones the live sound, tails preserved), PARA
-   snapshots the live sound into the next scene; morph percent
-   bar (encoder) is parked and labeled as such.
+   snapshots the live sound into the next scene; morph bar
+   (encoder) sweeps A<->B live (long PUSH captures B, long
+   PARA toggles auto-morph; docs/morph.md).
 8. **SETTINGS** — OUTPUT profile, DITHER, MASTER are real preset
    state (dirty on edit); BRIGHTNESS is a stub (no backlight
    driver) and never dirties. Encoder scrolls, PUSH toggles edit.

@@ -198,7 +198,7 @@ static void eps_program(void)
 static void ep2_tx_service(void)
 {
     if (!configuration || halt_audio_in ||
-        alt_setting[FLIP_USB_IF_CAPTURE] != 1)
+        alt_setting[FLIP_USB_IF_CAPTURE] == 0)
         return;
     uint8_t csr;
     if (!sie_index(2) || !sie_read(S_CSR0, &csr)) return;
@@ -217,7 +217,7 @@ static void ep2_tx_service(void)
 static void ep3_rx_service(void)
 {
     if (!configuration || halt_audio_out ||
-        alt_setting[FLIP_USB_IF_PLAYBACK] != 1)
+        alt_setting[FLIP_USB_IF_PLAYBACK] == 0)
         return;
     uint8_t csr;
     if (!sie_index(3) || !sie_read(S_RXCSR1, &csr)) return;
@@ -234,11 +234,17 @@ static void ep3_rx_service(void)
 /* Alt settings -> streaming state, one place. */
 static void apply_alt_settings(void)
 {
+    flip_usb_audio_set_format(true,
+        alt_setting[FLIP_USB_IF_CAPTURE] == 2
+            ? FLIP_USB_AUDIO_FMT_48K24 : FLIP_USB_AUDIO_FMT_44K16);
+    flip_usb_audio_set_format(false,
+        alt_setting[FLIP_USB_IF_PLAYBACK] == 2
+            ? FLIP_USB_AUDIO_FMT_48K24 : FLIP_USB_AUDIO_FMT_44K16);
     flip_usb_audio_set_streaming(
         configuration &&
-            alt_setting[FLIP_USB_IF_CAPTURE] == 1,
+            alt_setting[FLIP_USB_IF_CAPTURE] != 0,
         configuration &&
-            alt_setting[FLIP_USB_IF_PLAYBACK] == 1);
+            alt_setting[FLIP_USB_IF_PLAYBACK] != 0);
 }
 static void reset_alt_settings(void)
 {
@@ -355,12 +361,13 @@ static void ep0_setup(const uint8_t s[8])
         return;
     }
     if (type == 0x01 && req == 11 && want == 0) { /* SET_INTERFACE */
-        /* Audio streaming interfaces have alt 0 (idle) and
-         * alt 1 (streaming); control/MIDI have alt 0 only. */
+        /* Audio streaming interfaces have alt 0 (idle),
+         * alt 1 (44.1k/16) and alt 2 (48k/24); control/MIDI
+         * have alt 0 only. */
         bool streaming_if = index == FLIP_USB_IF_CAPTURE ||
                             index == FLIP_USB_IF_PLAYBACK;
         if (index >= FLIP_USB_INTERFACE_COUNT ||
-            value > (streaming_if ? 1u : 0u) || !configuration) {
+            value > (streaming_if ? 2u : 0u) || !configuration) {
             ep0_stall(); return;
         }
         alt_setting[index] = (uint8_t)value;
@@ -368,7 +375,7 @@ static void ep0_setup(const uint8_t s[8])
         /* Fresh alt 1: flush any packet the SIE still holds
          * from a previous stream so it cannot leak into this
          * one; the rings were already cleared by the toggle. */
-        if (value == 1u)
+        if (value != 0u)
             ep_program(index == FLIP_USB_IF_CAPTURE ? 2 : 3);
         ep0_no_data();
         return;

@@ -57,7 +57,19 @@ extern "C" {
 #define FLIP_USB_AUDIO_RATE        44100u
 #define FLIP_USB_AUDIO_CHANNELS    2u
 #define FLIP_USB_AUDIO_FRAME_BYTES 4u /* 2ch * 16-bit */
-#define FLIP_USB_AUDIO_MAX_PACKET  192u
+#define FLIP_USB_AUDIO_MAX_PACKET  288u /* alt2: 48 frames x 6 B */
+/* Alt setting 2 (both streaming interfaces): 48 kHz / 24-bit
+ * container stereo. The device clock stays 44118 Hz; a cubic
+ * resampler in the USB poll converts 44118 <-> 48000. The
+ * 24-bit container carries the int16 source << 8 (honest:
+ * no extra resolution is invented). 3-channel capture is
+ * not advertised: SPLIT mode already gives wet+dry in 2ch. */
+enum {
+    FLIP_USB_AUDIO_FMT_44K16 = 0, /* alt 1, legacy */
+    FLIP_USB_AUDIO_FMT_48K24 = 1  /* alt 2 */
+};
+void flip_usb_audio_set_format(bool capture, uint8_t fmt);
+uint8_t flip_usb_audio_format(bool capture);
 
 /* Descriptors (static, original). String index 0 = language IDs,
  * 1 = manufacturer, 2 = product, 3 = serial; NULL if unknown. */
@@ -101,11 +113,32 @@ void flip_usb_audio_set_streaming(bool capture, bool playback);
 bool flip_usb_audio_capture_streaming(void);
 bool flip_usb_audio_playback_streaming(void);
 
+/* Capture source mode (runtime, default WET = the historical
+ * behaviour). DRY sends the raw input for reamping; SPLIT
+ * sends wet on L and dry on R in the same 2-channel stream
+ * (the honest subset of a 3-channel layout within UAC1
+ * 44.1 kHz/16-bit; 48 kHz/24-bit needs descriptor + clock
+ * work unverified on hardware). */
+enum {
+    FLIP_USB_CAPTURE_WET = 0,   /* processed stereo */
+    FLIP_USB_CAPTURE_DRY = 1,   /* raw input stereo (reamp) */
+    FLIP_USB_CAPTURE_SPLIT = 2  /* L wet, R dry */
+};
+void flip_usb_audio_set_capture_mode(uint8_t mode);
+uint8_t flip_usb_audio_capture_mode(void);
+
 /* Audio-path side (ISR-safe: bounded, no locks, no allocation).
  * Both are no-ops while their direction is not streaming, so the
- * app calls them unconditionally every block. */
+ * app calls them unconditionally every block. capture_push is
+ * the wet-only form (dry treated as silence in DRY/SPLIT);
+ * capture_push2 carries both signals and applies the mode. */
 void flip_usb_audio_capture_push(const int16_t *l, const int16_t *r,
                                  uint32_t nframes);
+void flip_usb_audio_capture_push2(const int16_t *wet_l,
+                                  const int16_t *wet_r,
+                                  const int16_t *dry_l,
+                                  const int16_t *dry_r,
+                                  uint32_t nframes);
 void flip_usb_audio_playback_mix(int16_t *l, int16_t *r,
                                  uint32_t nframes);
 

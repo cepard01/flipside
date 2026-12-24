@@ -23,13 +23,15 @@
  * published vectors in tests/flip_ble_block_d_test.c
  * (RFC 4493 CMAC examples; P-256 generator multiples and an
  * ECDH exchange cross-checked with an independent
- * implementation). The f4/f5/f6 concatenation shapes follow
- * the specification definitions as recorded here, but have
- * NOT been checked against the specification's SMP sample
- * data or a real phone: SMP Secure Connections therefore
- * stays opt-in (flip_ble_stack_config.secure_connections,
- * default off) and legacy pairing remains the default until
- * that interop check exists. Just Works only: no passkey,
+ * implementation), and f4/f5/f6 are pinned to the Bluetooth
+ * Core Specification Vol. 3 Part H Appendix D sample data
+ * (D.2/D.3/D.4). That check caught real interop bugs the
+ * loopback could not (f5 salt/counters/address order: both
+ * sides erred identically), so the app now offers SC by
+ * default (flip_ble_app); the stack-level opt-in remains,
+ * a peer without the SC bit still pairs legacy, and no
+ * real phone/footswitch has paired yet (RF UNVERIFIED).
+ * Just Works only: no passkey,
  * numeric comparison or OOB method is implemented, so SC
  * here gives confidentiality without MITM protection.
  * Arithmetic is NOT constant-time (scalar multiplication is

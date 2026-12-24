@@ -140,8 +140,10 @@ armored foundation before features. `make check` is the gate —
 `-Werror` build, unit/fuzz/long-run tests, ASan/UBSan, static
 analysis. See `docs/architecture.md` (invariants + feature gate),
 `docs/parity-map.md` (stock parity by design), `docs/flash-safety.md`
-and `docs/release-checklist.md`. Morph/tuner/looper land only through
-that gate.
+and `docs/release-checklist.md`. Tuner/looper landed through
+that gate; A<->B morph followed 2026-12-24 (`docs/morph.md`):
+two timbres per preset, permille sweep, capture B, encoder /
+expression / CC24 / footswitch ramp+hold+auto controls.
 
 ## Build
 

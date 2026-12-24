@@ -8,6 +8,7 @@
  * License: GPL-3.0-only (see LICENSE)
  */
 #include "flip_ble_app.h"
+#include "flip_app.h" /* KEYS controller disconnect event */
 #include <string.h>
 
 /* Big state lives in the chip POOL region like flip_fx/fb;
@@ -110,6 +111,12 @@ void flip_ble_app_init(flip_bank_t *bank,
     cfg.random_ctx = random_ctx;
     cfg.gatt = &ble_gatt;
     cfg.bonding = true;
+    /* LE Secure Connections (Just Works, no MITM) offered by
+     * default now that f4/f5/f6 are pinned to the spec's
+     * Appendix D sample data; a peer without the SC bit
+     * still pairs legacy, and with no RNG wired the SC bit
+     * is not claimed at all (sc_ready in flip_ble_stack). */
+    cfg.secure_connections = true;
     cfg.bond_store = &ble_bonds;
     cfg.bond_bank = bank; /* NULL: RAM-only, never journaled */
     flip_ble_radio_init(&ble_ep, &cfg);
@@ -126,8 +133,11 @@ void flip_ble_app_poll(uint32_t now_ms)
         ble_was_connected = true;
     if (ble_ep.state == FLIP_BLE_RADIO_DISCONNECTED
         && ble_was_connected && !ble_loopback) {
-        /* Link dropped: want advertising again. */
+        /* Link dropped: want advertising again. If the peer
+         * was a MIDI keyboard that auto-entered dedicated
+         * KEYS, this exits it (no-op otherwise). */
         ble_was_connected = false;
+        flip_app_keys_controller_event(FLIP_KEYS_SRC_BLE, false);
         (void)flip_ble_radio_start_advertising(&ble_ep);
     }
     if (!ble_loopback

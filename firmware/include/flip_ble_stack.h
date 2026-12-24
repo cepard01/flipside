@@ -51,9 +51,10 @@
  * LE Secure Connections (ECDH P-256 + f4/f5/f6, Just Works
  * only) runs only when the caller opts in with
  * secure_connections AND supplies the SC callbacks
- * (flip_ble_lesc_callbacks); it is off by default because the
- * f4/f5/f6 wire shapes are not yet interop-verified against a
- * real peer (see flip_ble_lesc.h). With SC off the SC bit is
+ * (flip_ble_lesc_callbacks); f4/f5/f6 are pinned to the
+ * Part H Appendix D sample data (see flip_ble_lesc.h) and
+ * flip_ble_app opts in, but no real peer has paired yet.
+ * With SC off the SC bit is
  * never set by us and is cleared in our Pairing Response so
  * pairing falls back to legacy; a peer that then sends a
  * Pairing Public Key / DHKey Check gets Pairing Failed.
