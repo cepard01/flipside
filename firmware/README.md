@@ -169,10 +169,13 @@ Headless / CI usage:
 make test   # offline DSP/UI/input tests + .fwsc packager tests
 ```
 
-Audio is optional: ALSA is detected at build time and pumped
-single-threaded from the main loop; without ALSA or a sound device the
-emulator runs silent instead of crashing. `--tone` feeds a synthetic DI
-riff into the chain.
+Audio is optional: ALSA is detected at build time; without ALSA or a
+sound device the emulator runs silent instead of crashing. `--tone`
+feeds a synthetic DI riff into the chain. `--live` plays like a real
+pedalboard — guitar in via an ALSA capture thread + ring buffer,
+through the same DSP chain, out via ALSA playback
+(`--input-device/--output-device/--live-channel/--live-mock`;
+capture failure falls back to `--tone`). See `docs/live-audio.md`.
 
 ### Cross-compile for the chip (JieLi pi32v2)
 

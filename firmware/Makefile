@@ -44,9 +44,9 @@ HOST_CFLAGS  := $(COMMON_CFLAGS) -O2 -g -ffile-prefix-map=$(CURDIR)=. \
 HAVE_ALSA := $(shell test -f /usr/include/alsa/asoundlib.h && echo 1)
 ifeq ($(HAVE_ALSA),1)
   HOST_CFLAGS  += -DFLIP_HAVE_ALSA
-  HOST_LDFLAGS := -lX11 -lasound -lm
+  HOST_LDFLAGS := -lX11 -lasound -lm -pthread
 else
-  HOST_LDFLAGS := -lX11 -lm
+  HOST_LDFLAGS := -lX11 -lm -pthread
 endif
 
 HOST_SRCS := \
@@ -244,6 +244,7 @@ test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN)
 	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render2.wav --preset 1 > $(BUILDDIR)/render2.log
 	cmp $(BUILDDIR)/render1.wav $(BUILDDIR)/render2.wav
 	grep -q "hash" $(BUILDDIR)/render1.log && echo "ok: DI render deterministic (byte-identical)"
+	./$(HOST_BIN) --headless --frames 90 --live-mock $(BUILDDIR)/di_test.wav --preset 1 > $(BUILDDIR)/live_mock.log 2>&1; grep -q "LIVE pedalboard\|LIVE mock" $(BUILDDIR)/live_mock.log && grep -q "live stats" $(BUILDDIR)/live_mock.log && echo "ok: live mock ring -> DSP"
 
 # Sanitizers: ASan+UBSan host test (memory safety / UB gate).
 SAN_BIN := $(BUILDDIR)/flip_test_san

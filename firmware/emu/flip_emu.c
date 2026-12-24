@@ -12,8 +12,17 @@
  *   - NOR flash model (1->0 programming, sector erase), SRAM, real time
  *
  * Usage: flipside_emu [--headless] [--frames N] [--dump-frame out.ppm]
- *                     [--tone] [--no-audio]
+ *                     [--tone] [--no-audio] [--live] [--preset N]
  *   --tone feeds a synthetic DI riff into the chain (demo / smoke test).
+ *   --live plays like a real pedalboard: a capture thread reads the
+ *   guitar from ALSA into a ring buffer, the main loop pops 32-frame
+ *   blocks through the same app/DSP chain and writes ALSA playback.
+ *   --input-device/--output-device pick ALSA names (default "default";
+ *   use hw: names for lowest latency), --live-channel left|right|stereo
+ *   (default left duplicated, the usual DI channel), --live-mock
+ *   file.wav feeds the ring from a looping WAV instead of a device
+ *   (smoke test). If live capture cannot open, it falls back to the
+ *   synthetic --tone riff instead of dying. See docs/live-audio.md.
  *
  * The SAME app sources (app/, dsp/) compile here and on the chip.
  *
@@ -41,6 +50,9 @@
 #endif
 
 #include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include "flip_live_ring.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -71,6 +83,11 @@ static bool     emu_flash_valid = false; /* image holds NOR state */
 static bool     emu_no_audio = false;
 #endif
 static bool     emu_tone = false;
+static bool     emu_live = false;       /* --live pedalboard mode */
+static const char *emu_live_mock = NULL;/* --live-mock file.wav */
+static const char *emu_input_device = "default";
+static const char *emu_output_device = "default";
+static int      emu_live_channel = 0;   /* 0 left, 1 right, 2 stereo */
 static uint32_t emu_max_frames = 0;      /* 0 = run until Esc */
 #ifndef FLIP_EMU_NO_MAIN
 static const char *emu_dump_path = NULL;
@@ -280,8 +297,10 @@ static void emu_alsa_quiet(const char *file, int line, const char *func,
 
 static int emu_alsa_open(snd_pcm_t **pcm, snd_pcm_stream_t stream)
 {
+    const char *device = stream == SND_PCM_STREAM_CAPTURE
+                             ? emu_input_device : emu_output_device;
     snd_lib_error_set_handler(emu_alsa_quiet);
-    if (snd_pcm_open(pcm, "default", stream, SND_PCM_NONBLOCK) < 0)
+    if (snd_pcm_open(pcm, device, stream, SND_PCM_NONBLOCK) < 0)
         return -1;
     snd_pcm_hw_params_t *hw;
     snd_pcm_hw_params_alloca(&hw);
@@ -295,9 +314,16 @@ static int emu_alsa_open(snd_pcm_t **pcm, snd_pcm_stream_t stream)
     unsigned int rate = FLIP_SAMPLE_RATE;
     if (snd_pcm_hw_params_set_rate_near(*pcm, hw, &rate, NULL) < 0)
         goto fail;
-    snd_pcm_uframes_t period = 128;
+    if (rate != FLIP_SAMPLE_RATE)
+        flip_log("emu: ALSA %s rate %u Hz != native %u (plug resamples; "
+                 "hw: may drift pitch/latency)\n",
+                 stream == SND_PCM_STREAM_CAPTURE ? "capture" : "playback",
+                 rate, FLIP_SAMPLE_RATE);
+    /* Live: one DSP block per period, small buffer = low latency.
+     * ALSA rounds to what the device supports; actuals are logged. */
+    snd_pcm_uframes_t period = emu_live ? FLIP_BLOCK_SIZE : 128;
     snd_pcm_hw_params_set_period_size_near(*pcm, hw, &period, NULL);
-    snd_pcm_uframes_t buffer = 1024;
+    snd_pcm_uframes_t buffer = emu_live ? 256 : 1024;
     snd_pcm_hw_params_set_buffer_size_near(*pcm, hw, &buffer);
     if (snd_pcm_hw_params(*pcm, hw) < 0) goto fail;
     if (snd_pcm_prepare(*pcm) < 0) goto fail;
@@ -308,6 +334,141 @@ fail:
     return -1;
 }
 #endif /* FLIP_HAVE_ALSA */
+
+/* ---- Live input: capture thread -> ring -> main-loop pump ---- */
+static flip_live_ring_t emu_live_ring;
+static pthread_t emu_live_thread;
+static atomic_bool emu_live_thread_run = false;
+static bool emu_live_active = false; /* ring is the input source */
+
+static void emu_live_push_mapped(const int16_t *inter, uint32_t frames)
+{
+    int16_t mapped[FLIP_BLOCK_SIZE * 2];
+    for (uint32_t base = 0; base < frames; base += FLIP_BLOCK_SIZE) {
+        uint32_t n = frames - base;
+        if (n > FLIP_BLOCK_SIZE) n = FLIP_BLOCK_SIZE;
+        for (uint32_t i = 0; i < n; i++) {
+            int16_t l = inter[(base + i) * 2];
+            int16_t r = inter[(base + i) * 2 + 1];
+            if (emu_live_channel == 0) r = l;
+            else if (emu_live_channel == 1) l = r;
+            mapped[i * 2] = l;
+            mapped[i * 2 + 1] = r;
+        }
+        flip_live_ring_push(&emu_live_ring, mapped, n);
+    }
+}
+
+#ifdef FLIP_HAVE_ALSA
+static void *emu_live_capture_thread(void *arg)
+{
+    (void)arg;
+    int16_t inter[FLIP_BLOCK_SIZE * 2];
+    while (atomic_load(&emu_live_thread_run)) {
+        int ready = snd_pcm_wait(emu_pcm_cap, 100);
+        if (ready < 0) {
+            if (snd_pcm_recover(emu_pcm_cap, ready, 1) < 0) break;
+            continue;
+        }
+        if (ready == 0) continue;
+        snd_pcm_sframes_t got = snd_pcm_readi(emu_pcm_cap, inter,
+                                              FLIP_BLOCK_SIZE);
+        if (got > 0) emu_live_push_mapped(inter, (uint32_t)got);
+        else if (got < 0 && got != -EAGAIN &&
+                 snd_pcm_recover(emu_pcm_cap, (int)got, 1) < 0)
+            break;
+    }
+    return NULL;
+}
+#endif
+
+/* --live-mock: loop a 16-bit PCM WAV (mono/stereo, native-ish rate;
+ * no resampling, it is a smoke source) into the ring at real pace. */
+static void *emu_live_mock_thread(void *arg)
+{
+    (void)arg;
+    FILE *f = fopen(emu_live_mock, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *raw = size > 44 ? malloc((size_t)size) : NULL;
+    if (!raw || fread(raw, 1, (size_t)size, f) != (size_t)size) {
+        free(raw); fclose(f); return NULL;
+    }
+    fclose(f);
+    uint16_t channels = 0;
+    const uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    for (uint32_t off = 12; off + 8 <= (uint32_t)size; ) {
+        uint32_t len = (uint32_t)raw[off + 4] |
+                       ((uint32_t)raw[off + 5] << 8) |
+                       ((uint32_t)raw[off + 6] << 16) |
+                       ((uint32_t)raw[off + 7] << 24);
+        if (off + 8 + len > (uint32_t)size) break;
+        if (memcmp(raw + off, "fmt ", 4) == 0 && len >= 16)
+            channels = (uint16_t)(raw[off + 10] | (raw[off + 11] << 8));
+        else if (memcmp(raw + off, "data", 4) == 0) {
+            data = raw + off + 8; data_len = len;
+        }
+        off += 8 + len + (len & 1u);
+    }
+    if (!data || (channels != 1 && channels != 2)) { free(raw); return NULL; }
+    uint32_t frames = data_len / (2u * channels);
+    uint32_t pos = 0;
+    while (atomic_load(&emu_live_thread_run) && frames > 0) {
+        int16_t inter[FLIP_BLOCK_SIZE * 2];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+            const uint8_t *sp = data + (size_t)pos * 2u * channels;
+            int16_t l = (int16_t)(sp[0] | ((uint16_t)sp[1] << 8));
+            int16_t r = (int16_t)(channels == 2
+                            ? (sp[2] | ((uint16_t)sp[3] << 8)) : (uint16_t)l);
+            inter[i * 2] = l; inter[i * 2 + 1] = r;
+            pos = (pos + 1) % frames;
+        }
+        emu_live_push_mapped(inter, FLIP_BLOCK_SIZE);
+        struct timespec ts = { 0, (long)(1000000000ULL *
+                               FLIP_BLOCK_SIZE / FLIP_SAMPLE_RATE) };
+        nanosleep(&ts, NULL);
+    }
+    free(raw);
+    return NULL;
+}
+
+static int emu_live_start(void)
+{
+    flip_live_ring_init(&emu_live_ring);
+    atomic_store(&emu_live_thread_run, true);
+    void *(*fn)(void *) = emu_live_mock ? emu_live_mock_thread : NULL;
+#ifdef FLIP_HAVE_ALSA
+    if (!fn) fn = emu_live_capture_thread;
+#endif
+    if (!fn || pthread_create(&emu_live_thread, NULL, fn, NULL) != 0) {
+        atomic_store(&emu_live_thread_run, false);
+        flip_live_ring_destroy(&emu_live_ring);
+        return -1;
+    }
+    emu_live_active = true;
+    return 0;
+}
+
+static void emu_live_stop(void)
+{
+    if (!emu_live_active) return;
+    atomic_store(&emu_live_thread_run, false);
+    pthread_join(emu_live_thread, NULL);
+    flip_log("emu: live stats pushed %llu popped %llu dropped %llu "
+             "underruns %llu ring %u frames (%.1f ms)\\n",
+             (unsigned long long)emu_live_ring.pushed,
+             (unsigned long long)emu_live_ring.popped,
+             (unsigned long long)emu_live_ring.dropped,
+             (unsigned long long)emu_live_ring.underruns,
+             flip_live_ring_count(&emu_live_ring),
+             (double)flip_live_ring_count(&emu_live_ring) * 1000.0 /
+                 FLIP_SAMPLE_RATE);
+    flip_live_ring_destroy(&emu_live_ring);
+    emu_live_active = false;
+}
 
 int flip_audio_setup(flip_audio_cb_t cb, void *user_data,
                      uint32_t sample_rate, uint32_t block_size)
@@ -334,19 +495,48 @@ int flip_audio_start(void)
         return 0;
     }
     if (emu_alsa_open(&emu_pcm_play, SND_PCM_STREAM_PLAYBACK) < 0) {
-        flip_log("emu: no ALSA playback device, continuing silent\n");
+        flip_log("emu: no ALSA playback device '%s', continuing silent\n",
+                 emu_output_device);
         emu_pcm_play = NULL;
-        return 0;   /* graceful fallback, never fatal */
+        if (!emu_live) return 0; /* graceful fallback, never fatal */
+        /* Live without playback still runs (mock/headless evidence);
+         * the fixed-cadence pump consumes the ring. */
     }
-    if (emu_alsa_open(&emu_pcm_cap, SND_PCM_STREAM_CAPTURE) < 0) {
+    if (emu_live && !emu_live_mock &&
+        emu_alsa_open(&emu_pcm_cap, SND_PCM_STREAM_CAPTURE) < 0) {
+        emu_pcm_cap = NULL;
+        emu_tone = true; /* Pedro's fallback: synthetic DI, never die */
+        flip_log("emu: live capture '%s' failed, falling back to "
+                 "synthetic DI riff (--tone)\n", emu_input_device);
+    } else if (!emu_live &&
+               emu_alsa_open(&emu_pcm_cap, SND_PCM_STREAM_CAPTURE) < 0) {
         flip_log("emu: no ALSA capture device, input is %s\n",
                  emu_tone ? "synthetic DI riff" : "silence");
         emu_pcm_cap = NULL;
     }
-    flip_log("emu: ALSA audio running (%u Hz, %u-frame blocks, "
-             "single-threaded pump)\n", FLIP_SAMPLE_RATE, FLIP_BLOCK_SIZE);
+    if (emu_live && (emu_live_mock || emu_pcm_cap)) {
+        if (emu_live_start() == 0)
+            flip_log("emu: LIVE pedalboard: %s -> ring %u frames -> "
+                     "DSP -> %s (%u Hz, %u-frame blocks)\n",
+                     emu_live_mock ? emu_live_mock : emu_input_device,
+                     FLIP_LIVE_RING_FRAMES, emu_output_device,
+                     FLIP_SAMPLE_RATE, FLIP_BLOCK_SIZE);
+        else {
+            emu_tone = true;
+            flip_log("emu: live thread failed, synthetic DI fallback\n");
+        }
+    }
+    flip_log("emu: ALSA audio running (%u Hz, %u-frame blocks)\n",
+             FLIP_SAMPLE_RATE, FLIP_BLOCK_SIZE);
 #else
-    flip_log("emu: built without ALSA, continuing silent\n");
+    if (emu_live && emu_live_mock && emu_live_start() == 0)
+        flip_log("emu: LIVE mock %s -> ring -> DSP (no ALSA build)\n",
+                 emu_live_mock);
+    else if (emu_live) {
+        emu_tone = true;
+        flip_log("emu: built without ALSA, live falls back to --tone\n");
+    } else
+        flip_log("emu: built without ALSA, continuing silent\n");
 #endif
     return 0;
 }
@@ -355,6 +545,7 @@ void flip_audio_stop(void)
 {
     /* Idempotent; the callback setup is kept for a later start. */
     emu_audio_running = false;
+    emu_live_stop();
 #ifdef FLIP_HAVE_ALSA
     if (emu_pcm_play) { snd_pcm_close(emu_pcm_play); emu_pcm_play = NULL; }
     if (emu_pcm_cap)  { snd_pcm_close(emu_pcm_cap);  emu_pcm_cap = NULL; }
@@ -384,8 +575,23 @@ static void emu_audio_block(int16_t *inter)
     int16_t in_l[FLIP_BLOCK_SIZE], in_r[FLIP_BLOCK_SIZE];
     int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
     bool have_input = false;
+    if (emu_live_active) {
+        /* Live: exactly one DSP block from the ring, or silence on
+         * underrun (counted) — never tone mixed under the guitar. */
+        if (flip_live_ring_pop(&emu_live_ring, inter, FLIP_BLOCK_SIZE)) {
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++) {
+                in_l[i] = inter[i * 2];
+                in_r[i] = inter[i * 2 + 1];
+            }
+            have_input = true;
+        } else {
+            for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                in_l[i] = in_r[i] = 0;
+            have_input = true; /* silence, not fallback */
+        }
+    }
 #ifdef FLIP_HAVE_ALSA
-    if (emu_pcm_cap) {
+    if (!have_input && emu_pcm_cap) {
         snd_pcm_sframes_t avail = snd_pcm_avail_update(emu_pcm_cap);
         if (avail < 0) {
             /* Overrun/error: recover instead of wedging forever. */
@@ -1328,6 +1534,23 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--headless") == 0) emu_headless = true;
         else if (strcmp(argv[i], "--no-audio") == 0) emu_no_audio = true;
         else if (strcmp(argv[i], "--tone") == 0) emu_tone = true;
+        else if (strcmp(argv[i], "--live") == 0) emu_live = true;
+        else if (strcmp(argv[i], "--input-live") == 0) emu_live = true;
+        else if (strcmp(argv[i], "--live-mock") == 0 && i + 1 < argc) {
+            emu_live = true; emu_live_mock = argv[++i];
+        }
+        else if (strcmp(argv[i], "--input-device") == 0 && i + 1 < argc) {
+            emu_live = true; emu_input_device = argv[++i];
+        }
+        else if (strcmp(argv[i], "--output-device") == 0 && i + 1 < argc)
+            emu_output_device = argv[++i];
+        else if (strcmp(argv[i], "--live-channel") == 0 && i + 1 < argc) {
+            const char *ch = argv[++i];
+            if (strcmp(ch, "left") == 0) emu_live_channel = 0;
+            else if (strcmp(ch, "right") == 0) emu_live_channel = 1;
+            else if (strcmp(ch, "stereo") == 0) emu_live_channel = 2;
+            else { fprintf(stderr, "emu: --live-channel left|right|stereo\n"); return 2; }
+        }
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
             emu_max_frames = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc)
@@ -1337,7 +1560,7 @@ int main(int argc, char **argv)
         else {
             fprintf(stderr, "usage: %s [--headless] [--frames N] "
                     "[--dump-frame out.ppm] [--tone] [--no-audio] "
-                    "[--dump-screens dir] [--ble-check] [--di in.wav --render out.wav [--preset N]]\n",
+                    "[--dump-screens dir] [--ble-check] [--live [--input-device NAME] [--output-device NAME] [--live-channel left|right|stereo] [--live-mock file.wav] [--preset N]] [--di in.wav --render out.wav [--preset N]]\n",
                     argv[0]);
             return 2;
         }
@@ -1357,6 +1580,7 @@ int main(int argc, char **argv)
     }
 
     flip_app_init();
+    if (render_preset >= 0) flip_app_load_preset((uint8_t)render_preset);
 
     if (ble_check) {
         int rc = emu_ble_check();

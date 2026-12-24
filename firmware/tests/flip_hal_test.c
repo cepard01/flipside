@@ -14,6 +14,7 @@
 #include "flip_hal.h"
 #include "flip_app.h"
 #include "../emu/flip_emu.h"
+#include "../emu/flip_live_ring.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -401,6 +402,26 @@ int main(void)
                                360, 360 + FLIP_EMU_PANEL_HEIGHT);
         CHECK(small && small->button == FLIP_BTN_PARA,
               "panel mapping scales with window size");
+    }
+
+    /* Live ring: exact-block pop, underrun untouched, overflow
+     * drops oldest (bounded latency), wrap preserves order. */
+    {
+        static flip_live_ring_t ring;
+        int16_t rin[64 * 2], rout[32 * 2];
+        flip_live_ring_init(&ring);
+        for (int i = 0; i < 64; i++) { rin[i*2]=(int16_t)i; rin[i*2+1]=(int16_t)-i; }
+        CHECK(!flip_live_ring_pop(&ring, rout, 32) && ring.underruns == 1,
+              "live ring underrun counted, no partial block");
+        flip_live_ring_push(&ring, rin, 64);
+        CHECK(flip_live_ring_pop(&ring, rout, 32) && rout[0]==0 && rout[62]==31,
+              "live ring pops exact block in order");
+        for (int k = 0; k < 80; k++) flip_live_ring_push(&ring, rin, 64);
+        CHECK(flip_live_ring_count(&ring) == FLIP_LIVE_RING_FRAMES &&
+              ring.dropped > 0, "live ring overflow drops oldest, bounded");
+        CHECK(flip_live_ring_pop(&ring, rout, 32),
+              "live ring still pops after wrap/overflow");
+        flip_live_ring_destroy(&ring);
     }
 
     if (failures) {
