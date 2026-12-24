@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 5 USER 05 (factory)
+emu: rendered 1188520 frames @44118 Hz preset 4 peak 27869 rms 4610.3 hash 05ba27f6 -> test-audio/render-mayer-guitar-16bit-lead.wav

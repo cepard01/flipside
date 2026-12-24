@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 5 USER 05 (factory)
+emu: rendered 244854 frames @44118 Hz preset 4 peak 17528 rms 469.0 hash c8e8a314 -> test-audio/render-drop-d-lead.wav

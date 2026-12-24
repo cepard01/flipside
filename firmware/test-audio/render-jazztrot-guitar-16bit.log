@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 2 CRUNCH (factory)
+emu: rendered 1230008 frames @44118 Hz preset 1 peak 32768 rms 8077.9 hash bdc843f3 -> test-audio/render-jazztrot-guitar-16bit.wav

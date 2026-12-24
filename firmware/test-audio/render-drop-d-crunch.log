@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 3 HIGH GAIN (factory)
+emu: rendered 244854 frames @44118 Hz preset 2 peak 11693 rms 686.6 hash bd904418 -> test-audio/render-drop-d-crunch.wav

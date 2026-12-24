@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 2 CRUNCH (factory)
+emu: rendered 1492772 frames @44118 Hz preset 1 peak 32767 rms 10997.5 hash 3f0db977 -> test-audio/render-harmonics-guitar-16bit.wav

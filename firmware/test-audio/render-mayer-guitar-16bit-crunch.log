@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 3 HIGH GAIN (factory)
+emu: rendered 1188520 frames @44118 Hz preset 2 peak 19323 rms 5706.5 hash 61bd9b8f -> test-audio/render-mayer-guitar-16bit-crunch.wav

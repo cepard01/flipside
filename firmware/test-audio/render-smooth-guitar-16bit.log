@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 2 CRUNCH (factory)
+emu: rendered 2150833 frames @44118 Hz preset 1 peak 32767 rms 9371.0 hash 0d2134ed -> test-audio/render-smooth-guitar-16bit.wav

@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 4 LEAD (factory)
+emu: rendered 244854 frames @44118 Hz preset 3 peak 24998 rms 1591.3 hash ec98d98d -> test-audio/render-drop-d-highgain.wav

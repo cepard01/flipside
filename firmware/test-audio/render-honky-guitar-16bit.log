@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 2 CRUNCH (factory)
+emu: rendered 1753230 frames @44118 Hz preset 1 peak 32335 rms 10590.3 hash 208ce717 -> test-audio/render-honky-guitar-16bit.wav

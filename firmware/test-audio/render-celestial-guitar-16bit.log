@@ -1,0 +1,5 @@
+emu: headless mode (no X11 window)
+flip_app: preset 1 CLEAN (factory)
+flip_app: initialized, 80 presets, bank open
+flip_app: preset 2 CRUNCH (factory)
+emu: rendered 1208112 frames @44118 Hz preset 1 peak 32314 rms 9702.4 hash e31dcce8 -> test-audio/render-celestial-guitar-16bit.wav
