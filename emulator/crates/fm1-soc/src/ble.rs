@@ -749,6 +749,47 @@ mod tests {
         assert_eq!(b.column(0, 14), 0x8000);
     }
 
+    /// The stock link-open column burst, replayed verbatim
+    /// (FM1_BLE_TRACE, stock package, 2026-12-23: identical 28
+    /// writes at 1242 ms in peer and no-peer runs). Only the final
+    /// write (column 14 = 0x8000, after clearing it) may flip the
+    /// model to advertising-ready; the earlier column-14 value
+    /// (0x0320), column 1 bit 15 and column 15 0xc000 must not.
+    /// Column meanings beyond that stay UNVERIFIED -- this pins
+    /// the traced sequence and the final column state, nothing
+    /// about what the values mean on air.
+    #[test]
+    fn stock_link_open_column_burst_replayed_verbatim() {
+        let mut b = bring_up();
+        b.write(BLE_IEN, 0x101);
+        let burst: [(u32, u32); 28] = [
+            (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0),
+            (7, 0), (8, 0), (9, 0), (10, 0), (11, 0), (12, 0),
+            (13, 0), (14, 0), (15, 0), (16, 0), (14, 0x0320),
+            (1, 0x8000), (15, 0xc000), (8, 0x41a5), (6, 0x2000),
+            (2, 0), (7, 0), (0, 0), (14, 0), (0, 0), (14, 0x8000),
+        ];
+        for (i, (col, value)) in burst.iter().enumerate() {
+            b.write(BLE_COLDATA, *value);
+            b.write(BLE_COLCMD, col << 10 | 5);
+            let want = if i + 1 == burst.len() {
+                BleState::AdvertisingReady
+            } else {
+                BleState::BasebandReady
+            };
+            assert_eq!(b.state(), want, "after burst write {i} (col {col})");
+        }
+        let want_cols: [u16; 17] = [
+            0, 0x8000, 0, 0, 0, 0, 0x2000, 0, 0x41a5, 0, 0, 0, 0, 0,
+            0x8000, 0xc000, 0,
+        ];
+        for (col, want) in want_cols.iter().enumerate() {
+            assert_eq!(b.column(0, col), *want, "final column {col}");
+        }
+        assert_eq!(b.column_unknown_ops, 0);
+        assert_eq!(b.column_out_of_range, 0);
+    }
+
     #[test]
     fn event_pends_until_acknowledged() {
         let mut b = bring_up();

@@ -773,8 +773,8 @@ void flip_app_init(void)
     expr_seen = false; expr_permille = 0; ir_stage_len = 0;
     pot_seen = false;
     pot_gain = 1000;
-    /* Battery gauge back to the honest default (ch9 UNVERIFIED,
-     * percent unknown) and USB audio rings/streaming cleared;
+    /* Battery gauge back to the honest default (stock-scale
+     * estimate, percent unknown) and USB audio rings cleared;
      * a verified calibration is a hardware bring-up decision,
      * never something init invents. */
     flip_battery_reset();
@@ -1531,7 +1531,7 @@ static uint8_t clamp_u8(int v, int lo, int hi)
 /* Settings rows: 0 OUTPUT, 1 DITHER, 2 BRIGHTNESS (stub),
  * 3 MASTER, 4 INPUT, 5-7 EQ bands, 8 DLY FB, 9 REV DECAY
  * (all real preset state), 10-12 honest status (BT/USB OFF,
- * battery --% unverified; not editable). */
+ * battery stock-scale EST/--%; not editable). */
 #define FLIP_SETTINGS_COUNT 13
 #define FLIP_SETTINGS_EDITABLE 10
 static void settings_edit(int32_t delta)
@@ -2378,11 +2378,18 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
 #define FB_W FLIP_LCD_WIDTH
 #define FB_H FLIP_LCD_HEIGHT
 
-static FLIP_POOL flip_color_t fb[FB_W * FB_H];
+/* aligned(4) even on host: fb_clear stores two pixels per word. */
+static FLIP_POOL __attribute__((aligned(4))) flip_color_t fb[FB_W * FB_H];
 
 static void fb_clear(flip_color_t c)
 {
-    for (uint32_t i = 0; i < FB_W * FB_H; i++) fb[i] = c;
+    /* Full-frame clear is the single biggest render cost after the
+     * LCD blit (57600 px at -Os, audio ISR preempting): store a
+     * duplicated-pixel word at a time, same pixels. FB_W*FB_H is
+     * even, so no tail. */
+    uint32_t pair = ((uint32_t)c << 16) | c;
+    uint32_t *words = (uint32_t *)(void *)fb;
+    for (uint32_t i = 0; i < (FB_W * FB_H) / 2u; i++) words[i] = pair;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2415,8 +2422,17 @@ static void ui_px(int x, int y, flip_color_t c)
 
 static void ui_rect(int x, int y, int w, int h, flip_color_t c)
 {
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++) ui_px(x + i, y + j, c);
+    /* Clip once, then fill row spans directly: ui_px re-checked
+     * both bounds (and recomputed y*FB_W) for every pixel. */
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > FB_W) w = FB_W - x;
+    if (y + h > FB_H) h = FB_H - y;
+    if (w <= 0 || h <= 0) return;
+    for (int j = 0; j < h; j++) {
+        flip_color_t *row = &fb[(y + j) * FB_W + x];
+        for (int i = 0; i < w; i++) row[i] = c;
+    }
 }
 
 static void ui_line(int x0, int y0, int x1, int y1, flip_color_t c)
@@ -2442,25 +2458,77 @@ static bool ui_corner_cut(int i, int j, int w, int h, int r)
     if (cx < 0 || cy < 0) return false;
     return cx * cx + cy * cy > r * r - r;
 }
+/* Left inset of row j of a rounded rect: the first i that is not
+ * corner-cut. The cut is symmetric in i, so the row span is
+ * [inset, w-inset); interior rows (r <= j < h-r) have inset 0.
+ * Only the r corner columns are ever tested, never the interior:
+ * the old per-pixel scan ran ui_corner_cut (two multiplies) over
+ * every pixel of every panel/block, and the outline variant ran
+ * it five times per pixel to find a 1px edge. Pixels are identical
+ * (pinned by the scripted-input frame hashes). */
+static int ui_rrect_inset(int j, int w, int h, int r)
+{
+    if (j >= r && j < h - r) return 0;
+    int inset = 0;
+    while (inset < r && ui_corner_cut(inset, j, w, h, r)) inset++;
+    return inset;
+}
 static void ui_rrect(int x, int y, int w, int h, int r, flip_color_t c)
 {
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++)
-            if (!ui_corner_cut(i, j, w, h, r)) ui_px(x + i, y + j, c);
+    if (w <= 2 * r || h <= 2 * r) { /* tiny: keep the exact scan */
+        for (int j = 0; j < h; j++)
+            for (int i = 0; i < w; i++)
+                if (!ui_corner_cut(i, j, w, h, r)) ui_px(x + i, y + j, c);
+        return;
+    }
+    for (int j = 0; j < h; j++) {
+        int inset = ui_rrect_inset(j, w, h, r);
+        ui_rect(x + inset, y + j, w - 2 * inset, 1, c);
+    }
 }
 static void ui_rrect_outline(int x, int y, int w, int h, int r,
                              flip_color_t c)
 {
-    for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++) {
-            if (ui_corner_cut(i, j, w, h, r)) continue;
-            bool edge = i == 0 || j == 0 || i == w - 1 || j == h - 1 ||
-                ui_corner_cut(i - 1, j, w, h, r) ||
-                ui_corner_cut(i + 1, j, w, h, r) ||
-                ui_corner_cut(i, j - 1, w, h, r) ||
-                ui_corner_cut(i, j + 1, w, h, r);
-            if (edge) ui_px(x + i, y + j, c);
+    if (w <= 2 * r + 2 || h <= 2 * r + 2) { /* tiny: exact scan */
+        for (int j = 0; j < h; j++)
+            for (int i = 0; i < w; i++) {
+                if (ui_corner_cut(i, j, w, h, r)) continue;
+                bool edge = i == 0 || j == 0 || i == w - 1 || j == h - 1 ||
+                    ui_corner_cut(i - 1, j, w, h, r) ||
+                    ui_corner_cut(i + 1, j, w, h, r) ||
+                    ui_corner_cut(i, j - 1, w, h, r) ||
+                    ui_corner_cut(i, j + 1, w, h, r);
+                if (edge) ui_px(x + i, y + j, c);
+            }
+        return;
+    }
+    /* Top/bottom rows are solid spans between the corner insets;
+     * interior rows contribute only i=0 and i=w-1; corner rows
+     * contribute only their r+1 columns at each end (a pixel
+     * further in has no cut neighbour and is on no border). */
+    for (int j = 0; j < h; j++) {
+        if (j == 0 || j == h - 1) {
+            int inset = ui_rrect_inset(j, w, h, r);
+            ui_rect(x + inset, y + j, w - 2 * inset, 1, c);
+        } else if (j > r && j < h - 1 - r) {
+            ui_px(x, y + j, c);
+            ui_px(x + w - 1, y + j, c);
+        } else {
+            for (int k = 0; k <= r; k++) {
+                int cols[2] = { k, w - 1 - k };
+                for (int s = 0; s < 2; s++) {
+                    int i = cols[s];
+                    if (ui_corner_cut(i, j, w, h, r)) continue;
+                    bool edge = i == 0 || i == w - 1 ||
+                        ui_corner_cut(i - 1, j, w, h, r) ||
+                        ui_corner_cut(i + 1, j, w, h, r) ||
+                        ui_corner_cut(i, j - 1, w, h, r) ||
+                        ui_corner_cut(i, j + 1, w, h, r);
+                    if (edge) ui_px(x + i, y + j, c);
+                }
+            }
         }
+    }
 }
 
 /* Thin bar (mockup .bar: 4px, r1, track #1d262e). */
@@ -2528,18 +2596,26 @@ static void ui_text(int x, int baseline, const ui_font_t *f,
         if (g) {
             int gx = (x16 + 8) / 16 + g->xoff;
             int gy = baseline + g->yoff;
-            uint32_t bit = 0;
-            for (int j = 0; j < g->h; j++)
-                for (int i = 0; i < g->w; i++, bit++) {
-                    uint8_t byte = f->bits[g->off + bit / 4];
-                    uint8_t lv = (uint8_t)((byte >> (6 - 2 * (bit % 4))) & 3u);
-                    if (lv) {
-                        int px = gx + i, py = gy + j;
-                        if (px >= 0 && px < FB_W && py >= 0 && py < FB_H)
-                            fb[py * FB_W + px] =
-                                ui_blend(color, fb[py * FB_W + px], lv);
+            /* 2bpp bits MSB-first, four per byte: walk the byte
+             * and shift instead of dividing/modding per pixel. */
+            const uint8_t *bits = &f->bits[g->off];
+            uint8_t byte = 0;
+            int shift = -2; /* reload on the first pixel */
+            for (int j = 0; j < g->h; j++) {
+                int py = gy + j;
+                flip_color_t *row = (py >= 0 && py < FB_H)
+                    ? &fb[py * FB_W] : NULL;
+                for (int i = 0; i < g->w; i++) {
+                    if (shift < 0) { byte = *bits++; shift = 6; }
+                    uint8_t lv = (uint8_t)((byte >> shift) & 3u);
+                    shift -= 2;
+                    if (lv && row) {
+                        int px = gx + i;
+                        if (px >= 0 && px < FB_W)
+                            row[px] = ui_blend(color, row[px], lv);
                     }
                 }
+            }
             x16 += g->adv * 16 + track16;
         }
         s += n;
@@ -2590,27 +2666,18 @@ static const char *ui_mode_label(ui_mode_t m)
     return labels[m];
 }
 
-/* Battery percent for UI rows: "--%" while the gauge is
- * UNKNOWN (the shipped state: ch9 UNVERIFIED), else "NN%". */
+/* Battery value/sub for UI rows: the honesty label is baked
+ * into flip_battery_format_* (verified "NN%", stock-scale
+ * "~NN% EST" with its interval in the sub-line, censored or
+ * unknown "--%"), so no screen can render the estimate as a
+ * plain percent. See flip_battery.h for the model. */
 static void battery_value(char *buf, uint32_t cap)
 {
-    const flip_battery_status_t *b = flip_battery_status();
-    if (b->percent < 0)
-        snprintf(buf, cap, "--%%");
-    else
-        snprintf(buf, cap, "%d%%", b->percent);
+    flip_battery_format_value(flip_battery_status(), buf, cap);
 }
-/* Battery sub-line: the honest reason while unknown (with the
- * raw ch9 count, the bring-up diagnostic), the state name once
- * a verified calibration exists. */
 static void battery_sub(char *buf, uint32_t cap)
 {
-    const flip_battery_status_t *b = flip_battery_status();
-    if (b->percent < 0)
-        snprintf(buf, cap, "ch9 unverified raw %u",
-                 (unsigned)b->raw_filtered);
-    else
-        snprintf(buf, cap, "%s", flip_battery_state_name(b->state));
+    flip_battery_format_sub(flip_battery_status(), buf, cap);
 }
 
 /* USB row value: OFF (no host), WAIT (attached, unconfigured),
@@ -2629,11 +2696,13 @@ static const char *usb_value(void)
 /* Status bar (mockup): BT/USB icons, center alerts, battery.
  * Honest states: no BT stack yet, so its icon renders OFF; the
  * USB icon follows the real device state (teal only once a host
- * configured the endpoints, slashed otherwise); battery channel
- * ch9 is UNVERIFIED, so the shell stays empty with "--%" -
- * never an invented percent. With a verified calibration
- * (simulated in tests today) the shell fills to the percent:
- * teal NORMAL/FULL, amber LOW/CRITICAL (palette has no red). */
+ * configured the endpoints, slashed otherwise); battery shows
+ * "~NN% EST" on the measured stock scale, "--%" in the
+ * censored red/unknown zones, never an unlabelled percent
+ * (divider unknown, flip_battery.h), and the shell fills on
+ * that scale: amber outline/no fill in the red zone, teal
+ * fill above it. With a verified calibration (simulated in
+ * tests today) value and fill follow the percent instead. */
 static void render_statusbar(void)
 {
     ui_icon_bt(12, 10, UI_COL_ICONOFF, true);
@@ -2660,23 +2729,27 @@ static void render_statusbar(void)
     /* Battery: percent + shell + nub (mockup geometry). */
     {
         const flip_battery_status_t *b = flip_battery_status();
-        char pct[8];
+        char pct[12]; /* "~95% EST" + NUL */
         battery_value(pct, sizeof(pct));
         flip_color_t bc = UI_COL_DIM;
         if (b->state == FLIP_BATTERY_LOW ||
-            b->state == FLIP_BATTERY_CRITICAL)
+            b->state == FLIP_BATTERY_CRITICAL ||
+            (b->percent < 0 && b->zone == FLIP_BATTERY_ZONE_RED))
             bc = UI_COL_AMBER;
-        else if (b->percent >= 0)
+        else if (b->fill_permille > 0)
             bc = UI_COL_TEAL;
         int shell_x = 228 - 4 - 3 - 22;
         int pw = ui_text_w(&FONT_PLEX500_10, pct, 0);
         ui_text(shell_x - 4 - pw,
                 ui_cap_baseline(&FONT_PLEX500_10, 8, 16),
                 &FONT_PLEX500_10, pct, bc, 0);
-        ui_rrect_outline(shell_x, 11, 22, 10, 2, UI_COL_DIM);
-        ui_rect(shell_x + 23, 14, 2, 4, UI_COL_DIM);
-        if (b->percent > 0) {
-            int fill = (20 * b->percent) / 100;
+        flip_color_t shell = (b->percent < 0 &&
+                              b->zone == FLIP_BATTERY_ZONE_RED)
+                                 ? UI_COL_AMBER : UI_COL_DIM;
+        ui_rrect_outline(shell_x, 11, 22, 10, 2, shell);
+        ui_rect(shell_x + 23, 14, 2, 4, shell);
+        if (b->fill_permille > 0) {
+            int fill = (20 * b->fill_permille) / 1000;
             if (fill < 2) fill = 2; /* visible sliver when low */
             ui_rect(shell_x + 1, 12, fill, 8, bc);
         }
@@ -3574,7 +3647,7 @@ static void render_settings(void)
         "3-band EQ, 50 = flat", "3-band EQ, 50 = flat",
         "Delay feedback amount", "Reverb decay amount",
         "No BT stack yet", "USB-MIDI + audio",
-        "Channel ch9 unverified"
+        "Stock scale estimate"
     };
     static const char *output_names[] = { "PHONES", "AMP", "MIXER" };
     const flip_fx_params_t *fx = &current_preset.fx;
@@ -3840,7 +3913,7 @@ static void render_global_eq(void)
  * edit the persisted Chocolate Plus assignment (slot 125);
  * scene actions carry * (stub selection, morph parked).
  * SYSTEM is scroll-only status: build hash, bank journal,
- * battery --% (ch9 unverified), flash LOCKED (no chip write
+ * battery EST/--% (stock scale), flash LOCKED (no chip write
  * path proven; backup goes through the editor protocol). */
 #ifndef FLIP_GIT_HASH
 #define FLIP_GIT_HASH "unknown"
@@ -3916,7 +3989,7 @@ static void render_system(void)
         "BACKUP", "BLE RADIO", "USB"
     };
     static const char *subs_fixed[FLIP_SYSTEM_COUNT] = {
-        "FLIPSIDE build", "", "", "Channel ch9 unverified",
+        "FLIPSIDE build", "", "", "Stock scale estimate",
         "No chip write proven", "Editor chunked records",
         "Decoder only, no stack", "USB-MIDI + audio"
     };
@@ -4002,9 +4075,9 @@ int flip_app_main_iter(void)
      * than the deadband from the accepted gain updates the gain
      * and shows the overlay (percent = permille / 10). */
     /* Battery gauge: sample the ch9 slot at 4 Hz. With the
-     * shipped unverified calibration this only tracks the raw
-     * count for the SYSTEM diagnostic; the percent stays
-     * unknown ("--%") until hardware confirms the channel and
+     * shipped unverified calibration this tracks the raw count
+     * and the low-confidence stock-scale estimate; the percent
+     * stays unknown until hardware confirms the channel and
      * divider (flip_battery.h). */
     {
         uint32_t now = flip_hal_ms();

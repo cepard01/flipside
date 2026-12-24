@@ -50,7 +50,13 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 176 * 1024  # 168 -> 176 KiB 2026-12-23:
+TEXT_BUDGET_BYTES = 208 * 1024  # 192 -> 208 KiB 2026-12-23:
+# portable BLE LL/L2CAP/SMP stack + SBC unpack stage
+# (measured 205,189 B host; cross bin 172,188 B vs 397,312 B gate).
+# 176 -> 192 KiB earlier:
+# BLE ATT/GATT server + A2DP/RTP SBC unpacking + battery EST model
+# (measured 190,645 B host; cross bin vs 397,312 B gate authoritative).
+# 168 -> 176 KiB earlier:
 # 20 amp + 20 cab voicings / 80 factory presets (9370db0) +
 # UAC1 audio rings/descriptors + battery gauge (measured
 # 178,311 B host; cross bin 159,476 B vs the 397,312 B gate).

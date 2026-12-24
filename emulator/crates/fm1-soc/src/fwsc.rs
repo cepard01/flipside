@@ -300,15 +300,37 @@ fn unscramble(buf: &mut [u8], from: usize, len: usize, base: usize, key: u16) {
     }
 }
 
+/// A FLIPSIDE-built package (`firmware/tools/make_fwsc.py`): its
+/// manifest sits at head offset 0x3f00, magic `FLIPFWSC`, format
+/// version 1, and a CRC-32 over the manifest's first 136 bytes at
+/// +136. Recognising it lets the loader say *why* it refuses --
+/// a well-formed FLIPSIDE package is not a corrupt vendor package,
+/// and neither this emulator loader nor (UNVERIFIED) the vendor
+/// loader is known to accept it: the container is not vendor UFW.
+fn is_flipside_package(file: &[u8]) -> bool {
+    const AT: usize = 0x3f00;
+    let Some(m) = file.get(AT..AT + 140) else { return false };
+    &m[..8] == b"FLIPFWSC"
+        && u16le(m, 8) == 1
+        && crc32(&m[..136]) == u32le(m, 136)
+}
+
 pub fn unpack(file: &[u8]) -> Result<Unpacked, String> {
     let (blocks, identity) = container(file);
     // (a data byte past the header can read as 0x7D: then the counted header is too long and
     // nothing in the image checks out; 20 blocks is the fallback, as installers do)
-    match unpack_n(file, blocks) {
+    let r = match unpack_n(file, blocks) {
         Err(_) if blocks != 20 => unpack_n(file, 20),
         r => r,
+    };
+    match r {
+        Err(_) if is_flipside_package(file) => Err(
+            "FLIPSIDE package (non-vendor container): this loader does not accept it; \
+             vendor-loader acceptance is UNVERIFIED, do not flash"
+                .into(),
+        ),
+        r => r.map(|u| Unpacked { identity, ..u }),
     }
-    .map(|u| Unpacked { identity, ..u })
 }
 
 fn unpack_n(file: &[u8], blocks: usize) -> Result<Unpacked, String> {
@@ -773,6 +795,33 @@ mod tests {
         unscramble(&mut head, 0, 4, 0, 0x980f ^ 0x400);
         assert_eq!(&head[..4], &plain[..4], "partial block head");
         assert_eq!(&head[4..], &cipher[4..], "past the length: untouched");
+    }
+
+    /// Loader acceptance, classified (2026-12-23 matrix against the
+    /// stock package and a make_fwsc.py package): the stock/vendor
+    /// container unpacks; a well-formed FLIPSIDE package is refused
+    /// *as* a FLIPSIDE package (non-vendor container, vendor
+    /// acceptance UNVERIFIED), not lumped in with corruption; a
+    /// manifest whose own CRC does not check is just corruption.
+    #[test]
+    fn flipside_package_is_refused_by_name_not_as_corruption() {
+        let mut pkg = vec![0xffu8; 0x4000 + 0x1000];
+        let m = &mut pkg[0x3f00..0x3f00 + 140];
+        m[..8].copy_from_slice(b"FLIPFWSC");
+        m[8..10].copy_from_slice(&1u16.to_le_bytes());
+        let crc = crc32(&pkg[0x3f00..0x3f00 + 136]);
+        pkg[0x3f00 + 136..0x3f00 + 140].copy_from_slice(&crc.to_le_bytes());
+        assert!(is_flipside_package(&pkg));
+        let err = unpack(&pkg).err().expect("refused");
+        assert!(err.contains("FLIPSIDE package"), "{err}");
+        assert!(err.contains("UNVERIFIED"), "{err}");
+        // corrupt the manifest: no longer recognisable, generic refusal
+        pkg[0x3f00 + 40] ^= 0xff;
+        assert!(!is_flipside_package(&pkg));
+        assert!(!unpack(&pkg).err().unwrap().contains("FLIPSIDE package"));
+        // truncated below the manifest: generic refusal, no panic
+        assert!(unpack(&pkg[..0x1000]).is_err());
+        assert!(unpack(&[]).is_err());
     }
 
     #[test]

@@ -17,7 +17,7 @@
  *     PH8=HOME, PH9=VOL-, PA0=VOL+, PA1=LEFT, PA3=RIGHT.
  *     FLIP_BTN_PARA is emulator-only; there is no PARA chip pin.
  *     Encoder PC0/PC1, Volume pot PA10 (SARADC ch2, confirmed vs stock),
- *     Battery PC10 (SARADC ch9, UNVERIFIED: stock UI did not confirm it)
+ *     Battery PC10 (SARADC ch9, stock-traced; divider unknown)
  *   USB Device FS: MIDI EP1 bulk, UAC1 EP2 iso IN / EP3 iso OUT
  *   Watchdog: P33 (FM1_P3_WDT_CON=0x80, clear key 0x5A)
  *   System clock: 24 MHz crystal, stock ~360 MHz (PLL1 540 MHz * 2/3)
@@ -100,7 +100,7 @@
 #define SARADC_RES      REG32(0x13104u)
 #define FM1_WLA_CON0    REG32(0x11900u)
 #define SARADC_CH_VOLUME 2u   /* PA10 */
-#define SARADC_CH_BATTERY 9u  /* PC10, UNVERIFIED (see SARADC note below) */
+#define SARADC_CH_BATTERY 9u  /* PC10, stock-traced (see SARADC note) */
 
 /* Interrupts (from fm1_irq.h) */
 #define FM1_VEC         ((volatile uint32_t *)0x01C7FE00u)
@@ -263,16 +263,36 @@ static void lcd_write_data(const uint8_t *data, uint32_t len)
     spi1_cs_high();
 }
 
-/* Row staging for DMA: RGB565 must go out high byte first, so pixels
- * are byte-swapped into RAM one row at a time (max 240 px). */
-static uint8_t lcd_row[240 * 2];
+/* Staging for DMA: RGB565 must go out high byte first, so pixels
+ * are byte-swapped into RAM before each transfer. Four rows per
+ * transfer (1920 B, ~0.5 ms on the wire at BAUD 1) instead of one:
+ * a full frame drops from 240 DMA setups/waits to 60, while the
+ * USB-audio poll below still runs well inside its 1 ms deadline. */
+#define LCD_STAGE_ROWS 4u
+static uint8_t lcd_row[LCD_STAGE_ROWS * 240u * 2u]
+    __attribute__((aligned(4)));
 
 static void lcd_write_pixels(const flip_color_t *pixels, uint32_t count,
                              uint16_t row_width)
 {
+    uint32_t stage = LCD_STAGE_ROWS * (uint32_t)row_width;
     while (count > 0) {
-        uint32_t chunk = count > row_width ? row_width : count;
-        for (uint32_t i = 0; i < chunk; i++) {
+        uint32_t chunk = count > stage ? stage : count;
+        /* Swap two pixels per word when alignment allows (the
+         * framebuffer is 4-aligned and rows are even): each 16-bit
+         * half is byte-swapped in place, halves keep their order,
+         * so the byte stream is identical to the scalar loop. */
+        uint32_t i = 0;
+        if (((uintptr_t)pixels & 3u) == 0) {
+            const uint32_t *src = (const uint32_t *)(const void *)pixels;
+            uint32_t *dst = (uint32_t *)(void *)lcd_row;
+            for (; i + 2u <= chunk; i += 2u) {
+                uint32_t v = src[i / 2u];
+                dst[i / 2u] = ((v & 0x00FF00FFu) << 8) |
+                              ((v >> 8) & 0x00FF00FFu);
+            }
+        }
+        for (; i < chunk; i++) {
             lcd_row[2u * i] = (uint8_t)(pixels[i] >> 8);
             lcd_row[2u * i + 1u] = (uint8_t)(pixels[i] & 0xFFu);
         }
@@ -282,7 +302,7 @@ static void lcd_write_pixels(const flip_color_t *pixels, uint32_t count,
         /* Isochronous USB audio has a 1 ms frame deadline and
          * no retry, but a full-frame blit blocks the main loop
          * far longer than that: while either direction streams,
-         * service the device stack between LCD rows so EP2/EP3
+         * service the device stack between LCD chunks so EP2/EP3
          * packets keep moving. The poll is bounded (a few SIE
          * round trips) and a no-op cost when not streaming is
          * just the two flag reads. Audio ISR preempts as usual. */
@@ -1344,11 +1364,13 @@ uint32_t flip_hal_ms(void)
  * [15:12] start delay (SDK: 15). 10-bit result in RES[9:0].
  * Channels: volume pot PA10 = ch2 (CONFIRMED against stock: ch2
  * sweep moved the stock master-volume overlay, 2026-12-22 spike).
- * Battery PC10 = ch9 is UNVERIFIED: RE notes only, and driving ch9
- * in the stock spike produced no visible battery-icon change (may
- * be cached/thresholded, or the channel differs). Treat
- * adc_values[3] as provisional until hardware confirms it; battery
- * scaling is likewise provisional. */
+ * Battery PC10 = ch9 is stock-traced: stock firmware starts ch9
+ * conversions at the pot rate (1690 vs ch2 1688 in 4 s, ch15=114),
+ * and injecting adc9 from t=0 moves the stock icon on a measured
+ * scale (red below 550, full at >=625, 10-bit; flip_battery.h).
+ * The icon lags step changes by seconds, which is why an earlier
+ * spike saw no change. The divider is still unknown, so
+ * adc_values[3] feeds the stock-scale gauge, never a percent. */
 static int32_t saradc_read(uint32_t ch)
 {
     uint32_t con = 6u | 8u | (15u << 12);   /* SDK divider/delay */
@@ -1373,7 +1395,7 @@ static int32_t saradc_read(uint32_t ch)
 
 /* Poll volume + battery into adc_values (scaled 10-bit -> 12-bit to
  * match flip_hal_read_volume_pct's /4095). adc_values[2] = volume
- * (ch2 confirmed), adc_values[3] = battery (ch9 UNVERIFIED, see
+ * (ch2 confirmed), adc_values[3] = battery (ch9 stock-traced, see
  * above). Called from flip_hal_run's loop; a failed conversion
  * keeps the previous value. */
 static void saradc_poll(void)

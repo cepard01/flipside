@@ -480,5 +480,268 @@ class DryRunTest(unittest.TestCase):
             self.assertEqual(app_path.read_bytes(), fake_app(3000))
 
 
+
+def _mask(data: bytes, key: int = 0xFFFF) -> bytes:
+    """Fixture masking: continuous LFSR stream (self-inverse)."""
+    out = bytearray(len(data))
+    k = key
+    for i, b in enumerate(data):
+        out[i] = b ^ (k & 0xFF)
+        k = ((k << 1) ^ (0x1021 if k & 0x8000 else 0)) & 0xFFFF
+    return bytes(out)
+
+
+def _head(name: str, offset: int, size: int, flags: int = 0,
+          last: bool = False) -> bytes:
+    head = bytearray(32)
+    struct.pack_into("<I", head, 4, offset)
+    struct.pack_into("<I", head, 8, size)
+    head[12] = flags
+    struct.pack_into("<H", head, 14, 1 if last else 0)
+    raw = name.encode("ascii")[:16]
+    head[16:16 + len(raw)] = raw
+    return bytes(head)
+
+
+def vendor_fixture(identity="FM-1_015", chip_key=0x980F,
+                   isd_crc_ok=True, app_name="app.bin",
+                   app_size=0x100, area_size=0x4000,
+                   image_size=0xA000, entry_count=None,
+                   app_dir_extra=()):
+    """Synthetic vendor-shaped package from the traced facts only.
+
+    Test fixture, not a packager: it exists so the validator's
+    acceptance matrix can be pinned without committing a vendor
+    package. Layout: 20 marker blocks, masked directory with a
+    type-0 flash image at stream 0x400, boot heads naming
+    isd_config.ini + app_dir_head, SFC area at 0x4000 whose
+    directory is app.bin/cfg_tool.bin/VM/PRCT/BTIF."""
+    # isd_config blob deriving chip_key: first half zero makes
+    # the clamped sum 0x55, so bit i is set iff blob[16+i] == 0.
+    blob = bytearray(32)
+    for i in range(16):
+        blob[16 + i] = 0 if (chip_key >> i) & 1 else 0xFF
+    crc = fw.crc16_ccitt(bytes(blob))
+    if not isd_crc_ok:
+        crc ^= 0xFFFF
+    isd = bytes(blob) + struct.pack("<H", crc)
+
+    flash = bytearray(b"\xFF" * image_size)
+    flash[0x200:0x200 + len(isd)] = isd
+    boot = (_mask(_head("isd_config.ini", 0x200, len(isd)))
+            + _mask(_head("app_dir_head", fw.APP_BASE, 0,
+                          flags=0x81, last=True)))
+    flash[32:32 + len(boot)] = boot
+
+    area = bytearray(b"\xFF" * area_size)
+    area[0:32] = _head("app_area_head", 0, area_size)
+    directory = b"".join([
+        _head(app_name, 0x120, app_size),
+        _head("cfg_tool.bin", 0x220, 0x17F),
+        _head("VM", 0x8000, 0x1000),
+        _head("PRCT", 0, 0x8000),
+        _head("BTIF", 0x9000, 0x1000),
+        _head("OTP", 0xA000, 0x1000, last=not app_dir_extra),
+    ] + [_head(name, off, size, last=(j == len(app_dir_extra) - 1))
+         for j, (name, off, size) in enumerate(app_dir_extra)])
+    area[32:32 + len(directory)] = directory
+    area[0x120:0x120 + 64] = fake_app(64)
+    scrambled = fw.sfc_crypt(bytes(area), chip_key=chip_key)
+    place = min(len(scrambled), image_size - fw.APP_BASE)
+    if place > 0:
+        flash[fw.APP_BASE:fw.APP_BASE + place] = scrambled[:place]
+
+    blocks = 20
+    hdr = bytearray(blocks * 0x2F)
+    count = 1 if entry_count is None else entry_count
+    struct.pack_into("<H", hdr, 8, count)
+    struct.pack_into("<H", hdr, 0, fw.crc16_ccitt(bytes(hdr[2:0x40])))
+    hdr[0:0x40] = _mask(bytes(hdr[0:0x40]))
+    entry = bytearray(0x50)
+    struct.pack_into("<H", entry, 0, 0)          # type 0: flash
+    struct.pack_into("<I", entry, 8, 0x400)      # stream offset
+    struct.pack_into("<I", entry, 12, image_size)
+    hdr[0x40:0x40 + 0x50] = _mask(bytes(entry))
+    stream = bytes(hdr) + b"\xFF" * (0x400 - len(hdr)) + bytes(flash)
+
+    out = bytearray()
+    for i in range(blocks):
+        out += stream[i * 0x2F:(i + 1) * 0x2F]
+        out.append((ord(identity[i]) + i + 1) & 0xFF
+                   if i < len(identity) else 0x7D)
+    out += stream[blocks * 0x2F:]
+    return bytes(out)
+
+
+class VendorAcceptanceMatrixTest(unittest.TestCase):
+    """Traced loader matrix (docs/sfc-research-notes.md), pinned
+    on synthetic vendor-shaped fixtures: shape acceptance is
+    never integrity and never vendor acceptance."""
+
+    def test_vendor_shaped_accepted_with_holes_reported(self):
+        pkg = vendor_fixture()
+        verdict = fw.classify_fwsc(pkg)
+        self.assertEqual(verdict.kind, "vendor-shaped")
+        self.assertTrue(verdict.accepted_by_emulator_model)
+        info = verdict.info
+        self.assertEqual(info.identity, "FM-1_015")
+        self.assertEqual(info.blocks, 20)
+        self.assertFalse(info.blocks_fallback)
+        self.assertEqual(info.chip_key, 0x980F)
+        self.assertTrue(info.chip_key_crc_checked)
+        self.assertEqual(info.app_area_offset, 0x4000)
+        self.assertEqual(info.app_area_size, 0x4000)
+        self.assertEqual(
+            [h.name for h in info.app_directory],
+            ["app.bin", "cfg_tool.bin", "VM", "PRCT", "BTIF", "OTP"])
+        self.assertEqual(info.app_entry("app.bin").offset, 0x120)
+        joined_w = " ".join(info.warnings)
+        self.assertIn("markers are not CRC-covered", joined_w)
+        self.assertIn("not CRC-checked", joined_w)
+        joined_b = " ".join(info.blockers)
+        self.assertIn("UNVERIFIED", joined_b)
+        self.assertIn("no write/flash mode", joined_b)
+        self.assertEqual(fw.vendor_shape_gaps(pkg), ())
+        dry = fw.vendor_dry_run(pkg)
+        self.assertEqual(dry.image_sectors, 0xA000 // fw.SECTOR)
+        self.assertEqual(dry.app_area_sectors, 4)
+
+    def test_flipside_refused_by_name_with_gaps(self):
+        for encrypt in (False, True):
+            with self.subTest(encrypt=encrypt):
+                pkg = fw.build_fwsc(fake_app(3000), encrypt=encrypt)
+                self.assertTrue(fw.is_flipside_package(pkg))
+                verdict = fw.classify_fwsc(pkg)
+                self.assertEqual(verdict.kind, "flipside")
+                self.assertFalse(verdict.accepted_by_emulator_model)
+                self.assertIn("FLIPSIDE package (non-vendor "
+                              "container)", verdict.reason)
+                gaps = " ".join(verdict.gaps)
+                for needle in ("marker header", "UFW directory",
+                               "isd_config.ini", "app_dir_head",
+                               "ota.bin", "captured vendor vector"):
+                    self.assertIn(needle, gaps)
+                with self.assertRaises(ValueError):
+                    fw.inspect_vendor_fwsc(pkg)
+        # The packaging dry-run carries the same gap list.
+        plan = fw.dry_run_plan(fw.build_fwsc(fake_app(3000)))
+        self.assertTrue(plan.vendor_gaps)
+
+    def test_refused_rows(self):
+        pkg = vendor_fixture()
+        cases = {
+            "empty": (b"", "too short"),
+            "truncated-half": (pkg[:len(pkg) // 2], "truncated"),
+            "truncated-1000": (pkg[:1000], "truncated"),
+            "garbage": (bytes(4096), "too short|not an FM-1"),
+            "no-app-bin": (vendor_fixture(app_name="nope.bin"),
+                           "no app.bin"),
+            "area-past-image": (vendor_fixture(area_size=0x8000),
+                                "app area runs past"),
+            "app-bin-past-area": (
+                vendor_fixture(app_size=0x8000),
+                "app.bin runs past"),
+            "entry-count-overflow": (
+                vendor_fixture(entry_count=100),
+                "does not fit"),
+            "duplicate-app-bin": (
+                vendor_fixture(app_dir_extra=(("app.bin", 0x120,
+                                               0x10),)),
+                "multiple app.bin"),
+        }
+        for name, (data, needle) in cases.items():
+            with self.subTest(case=name):
+                verdict = fw.classify_fwsc(data)
+                self.assertEqual(verdict.kind, "refused")
+                self.assertFalse(verdict.accepted_by_emulator_model)
+                self.assertRegex(verdict.reason, needle)
+        # Header byte flip: header CRC refusal.
+        bad = bytearray(pkg)
+        bad[10] ^= 0xFF
+        verdict = fw.classify_fwsc(bytes(bad))
+        self.assertEqual(verdict.kind, "refused")
+        self.assertIn("header CRC16", verdict.reason)
+
+    def test_accepted_despite_flips_rows(self):
+        pkg = vendor_fixture()
+        # Identity marker flip: accepted, identity changes.
+        bad = bytearray(pkg)
+        bad[2 * 0x30 + 0x2F] ^= 0x01
+        verdict = fw.classify_fwsc(bytes(bad))
+        self.assertEqual(verdict.kind, "vendor-shaped")
+        self.assertNotEqual(verdict.info.identity, "FM-1_015")
+        # App-area byte flip and last-byte flip: accepted; the
+        # integrity hole is a warning, not a silent pass.
+        app_at = 0x400 + fw.APP_BASE + 0x120 + 20  # +20 markers
+        for at in (app_at, len(pkg) - 1):
+            with self.subTest(at=at):
+                bad = bytearray(pkg)
+                bad[at] ^= 0xFF
+                verdict = fw.classify_fwsc(bytes(bad))
+                self.assertEqual(verdict.kind, "vendor-shaped")
+                self.assertIn("not CRC-checked",
+                              " ".join(verdict.info.warnings))
+
+    def test_unchecked_isd_crc_and_wrong_key(self):
+        verdict = fw.classify_fwsc(vendor_fixture(isd_crc_ok=False))
+        self.assertEqual(verdict.kind, "vendor-shaped")
+        self.assertFalse(verdict.info.chip_key_crc_checked)
+        self.assertIn("taken unchecked",
+                      " ".join(verdict.info.warnings))
+        verdict = fw.classify_fwsc(vendor_fixture(chip_key=0x1234))
+        self.assertEqual(verdict.kind, "vendor-shaped")
+        self.assertEqual(verdict.info.chip_key, 0x1234)
+        self.assertIn("not this unit's package",
+                      " ".join(verdict.info.blockers))
+
+    def test_identity_expectation_is_warning_not_refusal(self):
+        info = fw.inspect_vendor_fwsc(
+            vendor_fixture(), expected_identity="FM-1_999")
+        self.assertIn("identity 'FM-1_015' != expected",
+                      " ".join(info.warnings))
+
+    def test_container_counting_and_cap(self):
+        blocks, identity = fw.container_blocks_identity(
+            vendor_fixture(identity="SMK-37 Pro_016"))
+        self.assertEqual((blocks, identity), (20, "SMK-37 Pro_016"))
+        crafted = (b"\x00" * 0x2F + b"\x7D") * 5000
+        blocks, _ = fw.container_blocks_identity(crafted)
+        self.assertLessEqual(blocks, fw.VENDOR_MAX_BLOCKS)
+
+    def test_unscramble_matches_sfc_crypt_at_app_base(self):
+        data = fake_app(5000)
+        self.assertEqual(
+            fw._unscramble_area(fw.sfc_crypt(data), fw.APP_BASE,
+                                fw.CHIP_KEY),
+            data)
+
+    def test_cli_vendor_dry_run_writes_nothing(self):
+        run_cli = CliTest("test_build_verify_simulate_cli").run_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            vendor_path = Path(tmp) / "vendor.fwsc"
+            flip_path = Path(tmp) / "flip.fwsc"
+            vendor_path.write_bytes(vendor_fixture())
+            flip_path.write_bytes(fw.build_fwsc(fake_app(3000)))
+            before = sorted(p.name for p in Path(tmp).iterdir())
+            ok = run_cli("--vendor-dry-run", str(vendor_path))
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("vendor-shaped", ok.stdout)
+            self.assertIn("UNVERIFIED", ok.stdout)
+            self.assertIn("not permission to flash", ok.stdout)
+            self.assertIn("app.bin@0x120", ok.stdout)
+            refused = run_cli("--vendor-dry-run", str(flip_path))
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("flipside", refused.stdout)
+            self.assertIn("vendor-shape gap:", refused.stdout)
+            dry = run_cli("--dry-run", str(flip_path))
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("Vendor-shape gaps", dry.stdout)
+            self.assertEqual(
+                sorted(p.name for p in Path(tmp).iterdir()), before)
+            # No flash/write mode exists on the CLI surface.
+            help_out = run_cli("--help")
+            self.assertNotIn("--flash", help_out.stdout)
+            self.assertNotIn("--write", help_out.stdout)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

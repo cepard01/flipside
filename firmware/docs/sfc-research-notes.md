@@ -72,3 +72,26 @@ app area ends at `0xb5000` (not FLIPSIDE's `0xa5000` bank end),
 and VM/BTIF sit past it -- a FLIPSIDE package must not claim
 that space. This proves container *reading*; vendor-loader
 acceptance of a FLIPSIDE-built package remains unproven.
+
+## Loader acceptance matrix (2026-12-23, emulator loader)
+
+What the emulator's own `.fwsc` loader (`fm1-soc/src/fwsc.rs`,
+`fm1-emu --fwsc`) does with each package class -- this is
+emulator-loader evidence only; vendor-loader acceptance of
+anything FLIPSIDE-built stays UNVERIFIED and flashing stays
+blocked:
+
+| Package | Result |
+|---|---|
+| Stock official package | accepted, directory as traced above, boots |
+| FLIPSIDE `make_fwsc.py` package (plain or `--encrypt`) | refused, now by name: "FLIPSIDE package (non-vendor container)..." (manifest magic/version/CRC recognised; previously indistinguishable from corruption) |
+| Stock truncated (half, 1000 B) | refused: "truncated package" |
+| Stock empty | refused: "too short..." |
+| Stock header byte flipped | refused: "not an FM-1 update package" (header CRC) |
+| Stock identity marker flipped | accepted (identity string changes; markers are not CRC-covered) |
+| Stock app-area byte flipped / last byte flipped | accepted and boots -- the unpack path has no app CRC to check; integrity past the header is NOT verified by this loader |
+
+Pinned in `flipside_package_is_refused_by_name_not_as_corruption`
+plus the existing malformed-package fuzz tests. The app-byte row
+is the honest warning: "the emulator loads it" proves container
+shape, never integrity or vendor acceptance.

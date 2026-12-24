@@ -143,3 +143,30 @@ ISR accesses match the modeled words (event IEN/IPND/IACK/G2/STAT,
 RX IEN/IPND/IACK). This is emulator-model evidence only: on-air
 behaviour, GATT database and descriptor format stay UNVERIFIED
 (absent list above), and FLIPSIDE firmware has no radio stack yet.
+
+## Access census + link-open burst (2026-12-23, second trace)
+
+Stock package, `FM1_BLE_TRACE=1`, 6 s, peer
+`2500:connect,2700:midi:903c64,3000:gatt:903e64,3500:rx:9c000000,5000:disconnect`
+(3 RX packets / 12 bytes acked, TX columns still never written):
+1578 logged accesses. Before advertising-ready (1242 ms): RF 100,
+Wi-Fi/BBP window 156, BT baseband 574, ICFG 176. Advertising
+(1242-2500 ms): 227 accesses, all BT baseband, 17 distinct
+addresses. Connected (2500-5000 ms): 246 accesses, only the six
+ISR status words (`0x28028/2c/30/38`, `0x2804c/50`) -- no column
+port, no descriptor/RAM window, no RF, no classic-BT/audio
+register activity of any kind; after disconnect the same six.
+So the virtual peer proves the stock ISR ack path and nothing
+past it: payload consumption, GATT and any BT-audio path remain
+absent/UNVERIFIED (a real LL connection is still the missing
+evidence, per the absent list).
+
+The link-open column burst is deterministic: identical 28 writes
+at 1242 ms in peer and no-peer runs -- columns 0..16 cleared,
+then 14=`0x0320`, 1=`0x8000`, 15=`0xc000`, 8=`0x41a5`,
+6=`0x2000`, 2/7/0 cleared, 14 cleared, 0 cleared, finally
+14=`0x8000`. Replayed verbatim in
+`stock_link_open_column_burst_replayed_verbatim` (only the final
+write flips the model to advertising-ready; final columns
+1=`0x8000`, 6=`0x2000`, 8=`0x41a5`, 14=`0x8000`, 15=`0xc000`,
+rest 0). What those values mean stays UNVERIFIED.

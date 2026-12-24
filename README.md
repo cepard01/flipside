@@ -4,7 +4,7 @@
   <img alt="License GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-22D3EE">
   <img alt="Platform AC791N" src="https://img.shields.io/badge/platform-JieLi%20AC791N-2DD4BF">
   <img alt="Status emulator-proven" src="https://img.shields.io/badge/status-emulator--proven%2C%20not%20flashed-F59E0B">
-  <img alt="Stock coverage" src="https://img.shields.io/badge/stock%20coverage-~74%25-22D3EE">
+  <img alt="Stock coverage" src="https://img.shields.io/badge/stock%20coverage-~78%25-22D3EE">
 </p>
 
 # FLIPSIDE
@@ -35,12 +35,12 @@ not plans. Full detail: [`firmware/docs/parity-map.md`](firmware/docs/parity-map
 | Tuner / metronome / looper | tuner | tuner + metronome + 3 s looper w/ overdub/reverse | **100%** |
 | UI | 240×240 panel UI | 16 screens, signal-chain HOME, dialogs, rename | **90%** |
 | USB | MIDI + audio + editor | USB-MIDI + editor SysEx + UAC1 audio (emulator ~84% iso frames) | **80%** |
-| Bluetooth | BLE control + audio | BLE-MIDI decoder + radio fact inventory; **radio UNVERIFIED, no BT audio** | **30%** |
+| Bluetooth | BLE control + audio | BLE-MIDI decoder + original LL/L2CAP/SMP + ATT/GATT stack (loopback-tested) + A2DP/RTP SBC unpacking; **radio/crypto/SBC decode UNVERIFIED** | **50%** |
 | Footswitch / expression | Chocolate Plus | CC20–23 assignable + CC11 expression (virtual peer) | **70%** |
 | Persistence | presets survive power | journal bank, atomic, power-cut tested (emulator) | **90%** |
-| Battery / power | gauge + states | gauge logic + raw ADC; ch9 stock-traced (1690 vs pot 1688/4 s), divider UNVERIFIED, UI `--%` | **45%** |
-| Firmware update | `.fwsc` OTA | packager + dry-run + SFC vectors; stock container directory traced, vendor acceptance unproven | **40%** |
-| **Overall vs stock** | | | **~74%** |
+| Battery / power | gauge + states | stock ch9 scale measured (red <550, full >=625, ch15-invariant), shell fills on it, `~NN% EST` low-confidence model, divider UNVERIFIED | **55%** |
+| Firmware update | `.fwsc` OTA | packager + vendor-shaped validation/dry-run + SFC vectors + acceptance matrix; vendor acceptance unproven | **50%** |
+| **Overall vs stock** | | | **~78%** |
 
 **Beyond stock:** global 5-band EQ, setlist, KEYS FM synth (16 voices),
 live pedalboard mode in the host emulator, backup/restore, NAM A2-Lite
@@ -52,9 +52,9 @@ original FLIPSIDE differentiator, until the base is hardware-proven.
 | Check | Result |
 |---|---|
 | `make test` (host suites, panel parity, fwsc, flash-plan, DI render, live-mock) | ✅ PASS |
-| Cross-compile pi32v2 | ✅ `flipside.bin` 159,476 B |
+| Cross-compile pi32v2 | ✅ `flipside.bin` 172,188 B |
 | Chip emulator realtime, 4 + sampled P05/P28/P41/P66/P80 | ✅ 3915 halves/6000 ms each, peaks 1417–7254 |
-| LCD frames in realtime run | ⚠️ CLEAN 29 vs floor 30 (known, audio exact) |
+| LCD frames in realtime run | ✅ CLEAN 61, others 62 (floor 30) |
 | `make check` sanitizers | ⚠️ timed out on this VM, not a failure verdict |
 | Real hardware | ❌ never flashed — backup rule |
 

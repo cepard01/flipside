@@ -142,7 +142,10 @@ static snapshot_t run_soak(bool *invariants_ok)
 }
 
 /* Golden frame hashes: exact UI regression pins for the key
- * states. Any intentional UI change must regenerate them:
+ * states. Regenerated for the battery estimate label (status
+ * bar "~95% EST" at the emulator's full-zone default instead
+ * of "--%", SETTINGS/SYSTEM battery rows likewise).
+ * Any intentional UI change must regenerate them:
  *   FLIP_PRINT_GOLDEN=1 ./build/flip_scripted_input_test | grep golden
  * then paste the printed values below and say why in the commit.
  * A hash change without a UI change is a rendering regression. */
@@ -311,37 +314,37 @@ int main(void)
      * CHAIN footer hold-to-move, PARAM EXP assignment name.
      * Earlier regen 2026-12-22: font5x7 glyphs replaced
      * (old table was degenerate/scrambled); text now readable. */
-    check_golden("preset0-clean", 0x0efa4b13u);
+    check_golden("preset0-clean", 0xdb48b3bfu);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset1-crunch", 0xc6c22b3au);
+    check_golden("preset1-crunch", 0x6afed666u);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset2-highgain", 0xfef81d9bu);
+    check_golden("preset2-highgain", 0x7d16f837u);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset3-lead", 0xa7ea6fbau);
+    check_golden("preset3-lead", 0x6a341946u);
     tap(FLIP_BTN_RIGHT); /* P05: empty slot, factory preset */
     CHECK(flip_preset_slot == 4 &&
           strcmp(flip_app_current_preset()->name, "GLASS LAKE") == 0,
           "P05 empty slot: GLASS LAKE factory preset");
     /* Regen 2026-12-23: P05 is the GLASS LAKE factory preset
      * (80 factory presets), PRESETS list shows factory names. */
-    check_golden("preset4-glasslake", 0x1541724au);
+    check_golden("preset4-glasslake", 0xb25209a6u);
     for (int i = 0; i < 4; i++) tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0, "LEFT x4 returns P05 -> P01");
-    check_golden("preset0-wrapped", 0x0efa4b13u);
+    check_golden("preset0-wrapped", 0xdb48b3bfu);
     flip_app_edit_param(1); step(0, 0); /* edit: UNSAVED appears */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
-    check_golden("preset0-dirty", 0xecc3fb3fu);
+    check_golden("preset0-dirty", 0xccd2bba3u);
     tap(FLIP_BTN_HOME); /* CHAIN block list (stage A goldens regen
      * 2026-12-23: CHAIN/SETTINGS faithful lists, PRESETS added) */
-    check_golden("chain-select-dirty", 0x41d7aea1u);
+    check_golden("chain-select-dirty", 0x83c8f195u);
     step(0, 1); /* select BASS */
-    check_golden("chain-select-bass", 0x01a05fe9u);
+    check_golden("chain-select-bass", 0xe08ccb6du);
     tap(FLIP_BTN_PUSH); /* EDIT */
-    check_golden("chain-edit-bass", 0x3e3f9ae5u);
+    check_golden("chain-edit-bass", 0x58f11289u);
     step(0, 5);
-    check_golden("param-edit-bass", 0x5b4ed831u);
+    check_golden("param-edit-bass", 0x5c1dd665u);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
-    check_golden("chain-after-param", 0xd4a2c815u);
+    check_golden("chain-after-param", 0xf9c59ee1u);
     /* Reorder: long PUSH in CHAIN enters move mode, encoder
      * swaps AMP (row 3) with MOD; short PUSH exits. */
     step(FLIP_BTN_PUSH, 0);
@@ -364,7 +367,7 @@ int main(void)
      * bodies 2026-12-23, goldens regen. SCENE morph parked. */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_TUNER, "HOME cycles to TUNER");
-    check_golden("tuner", 0x73d476cdu);
+    check_golden("tuner", 0x865fb929u);
     tap(FLIP_BTN_PUSH);
     CHECK(flip_app_ui_stub()->tuner_mute, "tuner mute toggles");
     tap(FLIP_BTN_HOME);
@@ -372,7 +375,7 @@ int main(void)
     step(0, 10);
     CHECK(flip_app_ui_stub()->metro_bpm == 130,
           "encoder sets metronome BPM");
-    check_golden("metro", 0x54477aa8u);
+    check_golden("metro", 0x80881e50u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_LOOPER, "HOME cycles to LOOPER");
     tap(FLIP_BTN_PUSH);
@@ -380,7 +383,7 @@ int main(void)
     CHECK(flip_app_ui_stub()->looper_state == 1 &&
           flip_app_ui_stub()->looper_speed == 105,
           "looper transport/speed");
-    check_golden("looper-rec", 0x7e43d89au);
+    check_golden("looper-rec", 0xf6806b8au);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SCENE, "HOME cycles to SCENE");
     tap(FLIP_BTN_RIGHT);
@@ -388,7 +391,7 @@ int main(void)
     CHECK(flip_app_ui_stub()->scene == 1 &&
           flip_app_ui_stub()->morph_pct == 25,
           "scene/morph stubs");
-    check_golden("scene-shell", 0x57febbdcu);
+    check_golden("scene-shell", 0x6ca29a0cu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SETTINGS,
           "HOME cycles to SETTINGS");
@@ -397,15 +400,15 @@ int main(void)
     CHECK(flip_app_current_preset()->fx.output_profile == 1 &&
           flip_app_preset_dirty(),
           "settings OUTPUT edit is real preset state");
-    check_golden("settings-edit", 0xce5d203au);
+    check_golden("settings-edit", 0x1e7886eau);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_STAGE, "HOME cycles to STAGE");
-    check_golden("stage", 0xc2a0d5d4u);
+    check_golden("stage", 0xcd6cd4e4u);
     /* Stage A: PRESETS joined the cycle after STAGE. */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_PRESETS,
           "HOME cycles STAGE -> PRESETS");
-    check_golden("presets", 0x6c092930u);
+    check_golden("presets", 0xe94dfae0u);
     step(0, 1);
     CHECK(flip_app_ui_stub()->presets_sel == 1,
           "PRESETS encoder moves slot cursor");
@@ -422,22 +425,24 @@ int main(void)
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_GLOBAL_EQ,
           "HOME cycles PRESETS -> GLOBAL EQ");
-    check_golden("global-eq", 0x4afafbd0u);
+    check_golden("global-eq", 0x91051a00u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SETLIST,
           "HOME cycles GLOBAL EQ -> SETLIST");
-    check_golden("setlist", 0x304190b0u);
+    check_golden("setlist", 0x672b5880u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_CONNECT,
           "HOME cycles SETLIST -> CONNECT");
-    check_golden("connect", 0xc430d716u);
+    check_golden("connect", 0x24da3646u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SYSTEM,
           "HOME cycles CONNECT -> SYSTEM");
-    /* Golden regen 2026-12-23: BATTERY sub-line now shows the
-     * raw ch9 count ("ch9 unverified raw NNNN"), USB sub-line
-     * "USB-MIDI + audio". Percent still --% (unverified). */
-    check_golden("system", 0xed14febeu);
+    /* Golden regen 2026-12-23: battery shell fills on the
+     * measured stock ch9 scale (host-emu default raw 3600 =
+     * stock full zone, teal fill, still --%; SYSTEM sub-line
+     * "ch9 raw 3600 FULL"). All frames carry the status bar,
+     * so all hashes moved. */
+    check_golden("system", 0x44a65a9eu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_HOME, "HOME cycle wraps to HOME");
     flip_hal_deinit();

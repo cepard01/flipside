@@ -33,13 +33,16 @@ register protocols marked PA-MOD are adapted from pendel-bsp
 - SARADC (PA-MOD `fm1_adc.h`): CON 0x13100 / RES 0x13104 — note
   0x13E00 is the P33 mailbox, not the ADC. Volume PA10 ch2
   (confirmed vs stock: ch2 sweep moved the stock volume overlay),
-  battery PC10 ch9 (channel now traced: stock firmware in the
-  chip emulator starts ch9 conversions at the pot's rate --
-  1690 vs ch2 1688 in 4 s, plus ch15 bandgap 114; report line
-  `saradc conversions:`), SDK divider/delay, 10-bit, timeout
-  keeps the last value, analog pins with DIE/pulls off. The
-  channel is stock-confirmed; divider/scaling remain
-  UNVERIFIED until hardware confirms them.
+  battery PC10 ch9 (stock-traced: stock firmware in the chip
+  emulator starts ch9 conversions at the pot's rate -- 1690 vs
+  ch2 1688 in 4 s, plus ch15 bandgap 114, rising to 2882 in
+  12 s; report line `saradc conversions:`), SDK divider/delay,
+  10-bit, timeout keeps the last value, analog pins with
+  DIE/pulls off. The stock icon scale on ch9 is measured
+  (red below 550, fill 4/18 px at 550, 13/18 at 600, full at
+  >=625, 10-bit; ch15 injection does not move it;
+  `emulator/tools/battery-scale-check.py`). The divider stays
+  UNVERIFIED until hardware measures it, so no percent.
 - SPI1 hardware + DMA LCD (PA-MOD `pa_lcd_hw.h`, verified on unit
   there): CON 0x4021, BAUD 1, cmd via BUF, data via ADR/CNT DMA,
   done bit15 / clear bit14, timeout counter, RGB565 byte-swapped
@@ -67,7 +70,8 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   fixed: ALNK LEN 128 words/half with 64-frame half buffers (ISR
   runs 2x 32-frame app blocks), RX conversion sign-extends bit 23,
   PC5/PC9 default to stock levels (PC OUT 0x1C0). Battery SARADC
-  ch9 is stock-traced (see SARADC above); its scaling is not.
+  ch9 is stock-traced with its icon scale measured (see
+  SARADC above); the divider is not.
 - `flip_hal_ms/us` from TIMER4 (24 MHz) with a 64-bit epoch
   accumulated in `flip_hal_run` and on every read, so the raw
   ~179 s counter wrap never reaches callers (only the documented
@@ -128,13 +132,14 @@ register protocols marked PA-MOD are adapted from pendel-bsp
 - **Battery gauge**: logic real (`app/flip_battery.c`: EMA
   filter, percent mapping, LOW/CRITICAL/FULL hysteresis,
   invalid/rail sample handling, simulated-ADC host tests, UI
-  states in status bar/SETTINGS/SYSTEM), but the divider/scaling
-  on the stock-traced SARADC ch9/PC10 are UNVERIFIED, so the shipped
-  calibration is explicitly unverified and the UI shows `--%`
-  with the raw ch9 count as a bring-up diagnostic, never an
-  invented percent. A verified calibration
+  states in status bar/SETTINGS/SYSTEM). The shipped gauge
+  reports the measured stock scale (zone RED/NORMAL/FULL +
+  fill permille, anchors in `flip_battery.h`) and the raw ch9
+  count, with `--%`: the divider is UNVERIFIED, a percent is
+  not derivable from the stock icon's 18 px fill, and none is
+  invented. A verified calibration
   (`flip_battery_set_calibration`) is the only change needed
-  once hardware confirms channel + divider.
+  once hardware measures the divider.
 - **Clock reprogramming** (320 MHz m-bootloader case), power
   rails (VDC14/SYSVDD raise), Bluetooth/Wi-Fi: untouched.
 - **Flashing**: blocked — see `sfc-research-notes.md` (container

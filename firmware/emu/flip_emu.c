@@ -171,7 +171,10 @@ static void emu_encoder_add(int32_t delta)
     emu_encoder_delta = (int32_t)v;
 }
 static uint32_t emu_volume_pct = 1000;
-static uint32_t emu_adc[4] = {2048, 2048, 2048, 2048};
+/* Battery slot [3] defaults to 3600 = stock ch9 900 << 2 (the
+ * chip emulator's near-full default), inside the stock full
+ * zone; the generic 2048 would sit in the stock red zone. */
+static uint32_t emu_adc[4] = {2048, 2048, 2048, 3600};
 
 static uint64_t emu_tone_n = 0;        /* --tone sample counter */
 static uint32_t emu_audio_hash = 2166136261u; /* FNV of pumped output */
@@ -204,6 +207,7 @@ int flip_hal_init(void)
     emu_encoder_delta = 0;
     emu_volume_pct = 1000;
     for (int i = 0; i < 4; i++) emu_adc[i] = 2048;
+    emu_adc[3] = 3600; /* battery: stock full zone (see above) */
     emu_running = true;
     emu_tone_n = 0;
     emu_audio_hash = 2166136261u;

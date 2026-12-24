@@ -34,10 +34,12 @@ visual OK before the next stage pushes.
   Honest states: no BT stack yet → BT icon OFF (grey, slashed);
   USB icon follows the real device state (teal only when a host
   configured the endpoints);
-  battery channel ch9 UNVERIFIED → empty shell + `--%`, never an
-  invented percent (gauge logic + LOW/CRITICAL/FULL fill states
-  are real and simulated-ADC tested; they light up only with a
-  verified calibration). Alerts: REC / MUTE / CLIP from real state.
+  battery `--%` (divider unknown, never an invented percent)
+  with the shell filled on the measured stock ch9 scale
+  (amber/no fill in the stock red zone, teal fill above;
+  gauge logic + LOW/CRITICAL/FULL percent states are real and
+  simulated-ADC tested, lighting up with a verified
+  calibration). Alerts: REC / MUTE / CLIP from real state.
 
 ## Stage 1 — HOME faithful (frames gated by Pedro)
 
@@ -88,7 +90,7 @@ every other block honestly lists its single model. SETTINGS
 grew to 13 rows: OUTPUT/DITHER/BRIGHTNESS(stub*)/MASTER plus
 real INPUT, EQ LOW/MID/HIGH, DELAY FB, REVERB DECAY, and honest
 non-editable BLUETOOTH OFF / USB OFF-WAIT-MIDI-AUDIO (live
-state) / BATTERY --% (raw ch9 count in the sub-line) rows.
+state) / BATTERY --% (stock zone + raw ch9 in the sub-line) rows.
 Semantics (mockup, parity tests updated intentionally): CHAIN
 encoder moves the block row, L/R moves the parameter, PARA in
 CHAIN opens MODEL (L/R there toggles block on/off, PARA cycles

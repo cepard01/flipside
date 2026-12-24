@@ -57,7 +57,8 @@ HOST_SRCS := \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
 	$(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
-	$(APPDIR)/flip_ble_midi.c \
+	$(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_bt_audio.c \
+	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_a2dp.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
 	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
@@ -104,7 +105,8 @@ CROSS_SRCS := \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
 	$(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
-	$(APPDIR)/flip_ble_midi.c \
+	$(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_bt_audio.c \
+	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_a2dp.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
 	$(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
@@ -174,13 +176,38 @@ TEST_SRCS := $(APPDIR)/flip_app.c $(APPDIR)/flip_store.c \
              $(APPDIR)/flip_store_hal.c $(APPDIR)/flip_bank.c \
              $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
              $(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
-	$(APPDIR)/flip_ble_midi.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
+	$(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_bt_audio.c \
+	$(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_a2dp.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
              $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
              tests/flip_test.c
 
 $(TEST_BIN): $(TEST_SRCS)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(HOST_CFLAGS) -o $@ $(TEST_SRCS) -lm
+
+# BLE ATT/GATT server + A2DP/SBC unpacker: standalone, app MIDI/
+# editor handlers stubbed in the test (decoder itself is real).
+GATT_A2DP_BIN := $(BUILDDIR)/flip_ble_gatt_a2dp_test
+GATT_A2DP_SRCS := $(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)/flip_a2dp.c \
+                  $(APPDIR)/flip_ble_midi.c $(APPDIR)/flip_bt_audio.c \
+                  $(APPDIR)/flip_proto.c \
+                  tests/flip_ble_gatt_a2dp_test.c
+$(GATT_A2DP_BIN): $(GATT_A2DP_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(GATT_A2DP_SRCS) -lm
+
+# Portable BLE LL/L2CAP/SMP stack: standalone loopback test.
+BLE_STACK_BIN := $(BUILDDIR)/flip_ble_stack_test
+BLE_STACK_SRCS := $(APPDIR)/flip_ble_stack.c tests/flip_ble_stack_test.c
+$(BLE_STACK_BIN): $(BLE_STACK_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(BLE_STACK_SRCS) -lm
+BLE_STACK_SAN_BIN := $(BUILDDIR)/flip_ble_stack_test_san
+$(BLE_STACK_SAN_BIN): $(BLE_STACK_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(BLE_STACK_SRCS) -lm
 
 # HAL contract test: real emulator HAL (headless, no main), checking
 # NOR/LCD/audio/init semantics portable code relies on. Needs X11
@@ -233,8 +260,10 @@ $(PARITY_BIN): $(PARITY_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(PARITY_SRCS) \
 	    $(HOST_LDFLAGS)
 
-test: $(TEST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(PARITY_BIN) $(HOST_BIN)
+test: $(TEST_BIN) $(GATT_A2DP_BIN) $(BLE_STACK_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(PARITY_BIN) $(HOST_BIN)
 	./$(TEST_BIN)
+	./$(GATT_A2DP_BIN)
+	./$(BLE_STACK_BIN)
 	./$(HAL_TEST_BIN)
 	./$(STORE_HAL_BIN)
 	./$(SCRIPT_BIN)
@@ -288,7 +317,8 @@ $(PARITY_SAN_BIN): $(PARITY_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(PARITY_SRCS) $(HOST_LDFLAGS)
-test-sanitize: $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN) $(PARITY_SAN_BIN)
+test-sanitize: $(BLE_STACK_SAN_BIN) $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN) $(PARITY_SAN_BIN)
+	./$(BLE_STACK_SAN_BIN)
 	./$(SAN_BIN)
 	./$(HAL_SAN_BIN)
 	./$(STORE_HAL_SAN_BIN)

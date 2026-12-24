@@ -66,14 +66,28 @@ Usage:
     python3 tools/make_fwsc.py --verify out.fwsc
     python3 tools/make_fwsc.py --simulate-install out.fwsc
     python3 tools/make_fwsc.py --dry-run out.fwsc
+    python3 tools/make_fwsc.py --vendor-dry-run any.fwsc
 
 --dry-run validates the package, runs the NOR install simulation in
 memory, and prints the sector plan plus every reason the package is
 still NOT flashable (container is not vendor UFW, the package head is
 not a boot head with SPL/isd_config, SFC is unproven or the app is
-plaintext, preset-bank overlap, staging-sector reuse). It writes
-nothing. Exit 0 means "plan computed", never "permission to flash"
-(see docs/flash-safety.md).
+plaintext, preset-bank overlap, staging-sector reuse) and the
+vendor-shape gap list. It writes nothing. Exit 0 means "plan
+computed", never "permission to flash" (see docs/flash-safety.md).
+
+--vendor-dry-run is read-only validation of a *vendor-shaped*
+container (inspect_vendor_fwsc / classify_fwsc below), built only
+from traced facts (emulator loader behaviour and the stock
+directory in docs/sfc-research-notes.md): marker header blocks,
+masked UFW directory, type-0 flash image, boot JLFS heads
+(isd_config.ini chip key, app_dir_head), SFC-scrambled app area
+with its directory (app.bin required). It never builds a vendor
+package and has no write/flash mode: "vendor-shaped" means the
+emulator-loader model accepts the shape, vendor-loader acceptance
+stays UNVERIFIED, and known integrity gaps (identity markers and
+app-area bytes are not CRC-checked by the traced unpack) are
+reported as warnings, never hidden.
 """
 
 import argparse
@@ -559,6 +573,502 @@ def simulate_install(package: bytes, flash: NorFlash | None = None) -> NorFlash:
     return flash
 
 
+# --- Vendor-shaped container validation (read-only, traced facts) -----------
+# Facts used, and only these: header blocks of 0x30 bytes whose last
+# byte is a marker (identity[i] + i + 1 while the identity lasts,
+# 0x7D after it; FM-1 packages 20 blocks, counted while i < 20 or
+# the marker is 0x7D, capped at 1024 against crafted files); the
+# stream is the header blocks without their markers followed by the
+# rest of the file; the first 0x40 stream bytes and each 0x50-byte
+# directory entry are masked with the 0xFFFF-seeded LFSR stream
+# (poly 0x1021); the header CRC16 covers stream[2:0x40], the entry
+# count is at +8, entries start at 0x40 (type +0, offset +8,
+# length +12, word +0x14, all stream-relative); the type-0 entry is
+# the flash image; inside it, 32-byte JLFS heads from offset 32
+# (masked the same way; offset +4, size +8, flags +12, last +14,
+# name +16) name isd_config.ini (32-byte chip-key blob + CRC16)
+# and app_dir_head (flags 0x81, offset = app area); the app area
+# is SFC-scrambled in 32-byte blocks seeded from its own start,
+# its first head carries the area size, and the following heads
+# are its directory (app.bin required; stock also traced
+# cfg_tool.bin area-relative, VM/BTIF at flash offsets, PRCT with
+# offset 0 and size = protected-image end). Acceptance mirrors
+# the emulator loader matrix in docs/sfc-research-notes.md,
+# including its holes: identity markers are not CRC-covered and
+# app-area bytes are not CRC-checked, so flips there are accepted
+# with warnings. Nothing here writes, extracts or flashes.
+
+VENDOR_BLOCK = 0x30
+VENDOR_BLOCK_DATA = 0x2F
+VENDOR_MIN_BLOCKS = 20
+VENDOR_MAX_BLOCKS = 1024
+VENDOR_ENTRY_SIZE = 0x50
+VENDOR_FLASH_ENTRY_TYPE = 0
+# Stock app area ends at 0xB5000 (traced); FLIPSIDE's own app/bank
+# limit is APP_MAX_END. A vendor image reaching past the latter
+# would collide with the preset bank / VM if written whole.
+STOCK_APP_END = 0xB5000
+
+
+def _unmask(data: bytes, key: int = 0xFFFF) -> bytes:
+    """Continuous LFSR mask stream (self-inverse), seeded `key`.
+
+    Unlike sfc_crypt this does not reseed every 32 bytes: header,
+    directory-entry and JLFS-head masking runs continuously over
+    each masked buffer from its 0xFFFF seed."""
+    out = bytearray(len(data))
+    k = key
+    for i, b in enumerate(data):
+        out[i] = b ^ (k & 0xFF)
+        k = ((k << 1) ^ (0x1021 if k & 0x8000 else 0)) & 0xFFFF
+    return bytes(out)
+
+
+def _unscramble_area(data: bytes, area: int, key: int) -> bytes:
+    """SFC descramble of app-area bytes starting at flash `area`.
+
+    Same documented formula as sfc_crypt (32-byte blocks, seed
+    key ^ ((pos - area) >> 2)) without sfc_crypt's APP_BASE
+    restriction, so a traced area at another offset still reads."""
+    out = bytearray(len(data))
+    for start in range(0, len(data), 32):
+        k = key ^ ((start >> 2) & 0xFFFF)
+        for i in range(start, min(start + 32, len(data))):
+            out[i] = data[i] ^ (k & 0xFF)
+            k = ((k << 1) ^ (0x1021 if k & 0x8000 else 0)) & 0xFFFF
+    return bytes(out)
+
+
+def is_flipside_package(package: bytes) -> bool:
+    """True for a well-formed FLIPSIDE package (manifest magic,
+    format version and manifest CRC32 all check), so it can be
+    refused by name instead of as vendor corruption."""
+    m = package[MANIFEST_OFFSET:MANIFEST_OFFSET + MANIFEST_SIZE]
+    if len(m) < MANIFEST_SIZE:
+        return False
+    return (m[:8] == MANIFEST_MAGIC
+            and struct.unpack_from("<H", m, 8)[0]
+            == MANIFEST_FORMAT_VERSION
+            and struct.unpack_from("<I", m, MANIFEST_CRC_OFFSET)[0]
+            == zlib.crc32(m[:MANIFEST_CRC_OFFSET]) & 0xFFFFFFFF)
+
+
+def container_blocks_identity(package: bytes) -> tuple[int, str]:
+    """(header block count, identity) from the marker bytes."""
+    def marker(i: int):
+        at = i * VENDOR_BLOCK + VENDOR_BLOCK_DATA
+        return package[at] if at < len(package) else None
+
+    blocks = 0
+    while blocks < VENDOR_MAX_BLOCKS:
+        m = marker(blocks)
+        if m is None or (blocks >= VENDOR_MIN_BLOCKS and m != 0x7D):
+            break
+        blocks += 1
+    end = blocks
+    while end > 0 and marker(end - 1) == 0x7D:
+        end -= 1
+    identity = "".join(
+        chr((marker(i) - (i + 1)) & 0xFF) for i in range(end))
+    return blocks, identity
+
+
+@dataclass(frozen=True)
+class VendorEntry:
+    """One UFW directory entry (stream-relative offset/length)."""
+    type: int
+    offset: int
+    length: int
+    word14: int
+
+
+@dataclass(frozen=True)
+class VendorHead:
+    """One 32-byte JLFS head (boot directory or app directory)."""
+    name: str
+    offset: int
+    size: int
+    flags: int
+    last: bool
+
+
+@dataclass(frozen=True)
+class VendorInfo:
+    """A vendor-shaped package, validated read-only.
+
+    `warnings` are traced integrity/acceptance holes that do not
+    stop the emulator-loader model accepting the shape;
+    `blockers` are why it still must not be flashed/written by
+    us (vendor acceptance UNVERIFIED is always among them)."""
+    identity: str
+    blocks: int
+    blocks_fallback: bool   # counted header failed, 20 assumed
+    entries: tuple[VendorEntry, ...]
+    flash_image_size: int
+    trailing_bytes: int     # stream bytes past the flash image
+    chip_key: int
+    chip_key_crc_checked: bool
+    app_area_offset: int
+    app_area_size: int
+    boot_directory: tuple[VendorHead, ...]
+    app_directory: tuple[VendorHead, ...]
+    warnings: tuple[str, ...]
+    blockers: tuple[str, ...]
+
+    @property
+    def app_area_end(self) -> int:
+        return self.app_area_offset + self.app_area_size
+
+    def app_entry(self, name: str) -> VendorHead | None:
+        return next((h for h in self.app_directory
+                     if h.name == name), None)
+
+
+def _parse_head(raw: bytes) -> VendorHead:
+    name = raw[16:32].split(b"\x00", 1)[0]
+    return VendorHead(
+        name=name.decode("ascii", errors="replace"),
+        offset=struct.unpack_from("<I", raw, 4)[0],
+        size=struct.unpack_from("<I", raw, 8)[0],
+        flags=raw[12],
+        last=struct.unpack_from("<H", raw, 14)[0] != 0,
+    )
+
+
+def _chip_key_from_isd(blob: bytes) -> tuple[int, bool]:
+    """(chip key, CRC checked) from isd_config.ini's 34 bytes:
+    32-byte blob + CRC16. Derivation as traced in the emulator
+    loader; an unchecked CRC is still used there (some stock
+    packages store wrong CRCs), so it is reported, not refused."""
+    total = sum(blob[:16]) & 0xFF
+    if total >= 0xE0:
+        total = 0xAA
+    elif total <= 0x10:
+        total = 0x55
+    key = 0
+    for i in range(16):
+        if (blob[16 + i] ^ blob[15 - i]) < total:
+            key |= 1 << i
+    checked = crc16_ccitt(blob[:32]) == struct.unpack_from(
+        "<H", blob, 32)[0]
+    return key, checked
+
+
+def _inspect_vendor_n(package: bytes, blocks: int,
+                      identity: str,
+                      expected_identity: str | None) -> VendorInfo:
+    if blocks < VENDOR_MIN_BLOCKS or \
+            len(package) < blocks * VENDOR_BLOCK:
+        raise ValueError("too short for an FM-1 update package (.fwsc)")
+    hdr = b"".join(
+        package[i * VENDOR_BLOCK:i * VENDOR_BLOCK + VENDOR_BLOCK_DATA]
+        for i in range(blocks))
+    stream = hdr + package[blocks * VENDOR_BLOCK:]
+    header = _unmask(stream[:0x40])
+    if crc16_ccitt(header[2:0x40]) != struct.unpack_from(
+            "<H", header, 0)[0]:
+        raise ValueError("not an FM-1 update package (.fwsc) "
+                         "(header CRC16 mismatch)")
+    count = struct.unpack_from("<H", header, 8)[0]
+    if 0x40 + count * VENDOR_ENTRY_SIZE > len(hdr):
+        raise ValueError(
+            f"directory entry count {count} does not fit the "
+            f"{blocks}-block container header")
+    entries = []
+    for k in range(count):
+        at = 0x40 + k * VENDOR_ENTRY_SIZE
+        e = _unmask(stream[at:at + VENDOR_ENTRY_SIZE])
+        entries.append(VendorEntry(
+            type=struct.unpack_from("<H", e, 0)[0],
+            offset=struct.unpack_from("<I", e, 8)[0],
+            length=struct.unpack_from("<I", e, 12)[0],
+            word14=struct.unpack_from("<I", e, 0x14)[0]))
+    warnings: list[str] = [
+        "identity markers are not CRC-covered: a flipped marker "
+        "changes the identity and is still accepted",
+        "app-area bytes are not CRC-checked by the traced unpack: "
+        "a flipped app byte is accepted; shape is not integrity",
+    ]
+    if expected_identity is not None and identity != expected_identity:
+        warnings.append(
+            f"identity {identity!r} != expected "
+            f"{expected_identity!r} (markers are not CRC-covered, "
+            "so this is a warning, not a refusal)")
+    if identity and any(not 0x20 <= ord(c) <= 0x7E
+                        for c in identity):
+        warnings.append(f"identity {identity!r} is not printable ASCII")
+    flash_entries = [e for e in entries
+                     if e.type == VENDOR_FLASH_ENTRY_TYPE]
+    if not flash_entries:
+        raise ValueError("no flash image in the package "
+                         "(no type-0 directory entry)")
+    if len(flash_entries) > 1:
+        raise ValueError("multiple type-0 flash-image entries")
+    fe = flash_entries[0]
+    if fe.offset + fe.length > len(stream) or fe.length == 0:
+        raise ValueError("truncated package (flash image entry "
+                         "runs past the file)")
+    for e in entries:
+        if e.type != VENDOR_FLASH_ENTRY_TYPE and \
+                e.offset + e.length > len(stream):
+            warnings.append(
+                f"directory entry type {e.type} runs past the "
+                "file; the traced unpack ignores such entries")
+    flash = stream[fe.offset:fe.offset + fe.length]
+    trailing = len(stream) - (fe.offset + fe.length)
+
+    # Boot JLFS directory: masked 32-byte heads from offset 32.
+    boot: list[VendorHead] = []
+    chip_key = None
+    key_checked = False
+    area = None
+    at = 32
+    while at + 32 <= len(flash):
+        head = _parse_head(_unmask(flash[at:at + 32]))
+        if any(not 0x20 <= ord(c) <= 0x7E for c in head.name):
+            raise ValueError(
+                f"boot directory head at 0x{at:X} has a "
+                "non-printable name (malformed package)")
+        boot.append(head)
+        if head.name == "isd_config.ini" and chip_key is None:
+            blob = flash[head.offset:head.offset + 34]
+            if len(blob) < 34:
+                raise ValueError(
+                    "truncated package (isd_config.ini blob runs "
+                    "past the flash image)")
+            chip_key, key_checked = _chip_key_from_isd(blob)
+        if head.name == "app_dir_head" and head.flags == 0x81 \
+                and area is None:
+            area = head.offset
+        if head.last:
+            break
+        at += 32
+    else:
+        warnings.append("boot directory has no last head before "
+                        "the end of the flash image")
+    if chip_key is None or area is None:
+        raise ValueError("no chip key or app area in the flash "
+                         "image (isd_config.ini / app_dir_head "
+                         "not found)")
+    if not key_checked:
+        warnings.append("isd_config.ini CRC16 does not check; "
+                        "chip key taken unchecked, as the traced "
+                        "loader does")
+
+    # App area: descramble its head for the size, then its
+    # directory heads. Bounds are checked before any read.
+    if area + 32 > len(flash):
+        raise ValueError("app area runs past the flash image")
+    area_head = _parse_head(
+        _unscramble_area(flash[area:area + 32], area, chip_key))
+    size = area_head.size
+    if size < 64 or area + size > len(flash):
+        raise ValueError("app area runs past the flash image")
+    # Directory heads descramble as part of the whole area (the
+    # SFC block seeding counts from the area start), so read the
+    # area once, bounded by the checked size above.
+    plain_area = _unscramble_area(flash[area:area + size], area,
+                                  chip_key)
+    app_dir: list[VendorHead] = []
+    at = 32
+    while at + 32 <= size:
+        head = _parse_head(plain_area[at:at + 32])
+        app_dir.append(head)
+        if head.last:
+            break
+        at += 32
+    names = [h.name for h in app_dir]
+    if "app.bin" not in names:
+        raise ValueError("no app.bin in the app area")
+    if names.count("app.bin") > 1:
+        raise ValueError("multiple app.bin entries in the app area")
+    for head in app_dir:
+        if head.name in ("app.bin", "cfg_tool.bin"):
+            # Area-relative offsets (traced stock layout).
+            if head.size == 0 or head.offset + head.size > size:
+                raise ValueError(
+                    f"{head.name} runs past the app area")
+        elif head.name in ("VM", "BTIF", "OTP", "USR"):
+            # Flash offsets (traced stock layout), past the area.
+            if head.offset + head.size > FLASH_SIZE:
+                raise ValueError(
+                    f"{head.name} reserved area runs past the "
+                    "1 MiB flash")
+            if head.offset + head.size > len(flash):
+                warnings.append(
+                    f"{head.name} reserved area "
+                    f"[0x{head.offset:X}, "
+                    f"0x{head.offset + head.size:X}) extends past "
+                    "the package flash image")
+        elif head.name == "PRCT" and head.offset == 0:
+            if head.size > len(flash):
+                warnings.append(
+                    "PRCT protected-image end runs past the flash "
+                    "image; the traced unpack ignores it")
+
+    blockers = [
+        "vendor-loader acceptance is UNVERIFIED; vendor-shaped "
+        "only means the emulator-loader model accepts the shape",
+        "no write/flash mode exists for vendor packages here; "
+        "this inspection wrote nothing",
+    ]
+    if chip_key != CHIP_KEY:
+        blockers.append(
+            f"chip key 0x{chip_key:04X} != Pocket AMP key "
+            f"0x{CHIP_KEY:04X}; not this unit's package")
+    if len(flash) > FLASH_SIZE:
+        blockers.append(
+            f"flash image is {len(flash)} bytes, larger than "
+            "the 1 MiB flash")
+    if area + size > APP_MAX_END:
+        blockers.append(
+            f"app area ends at 0x{area + size:X}, past the "
+            f"FLIPSIDE app/bank limit 0x{APP_MAX_END:X} "
+            f"(stock traced end 0x{STOCK_APP_END:X}); writing "
+            "it whole would collide with the preset bank / VM")
+    return VendorInfo(
+        identity=identity, blocks=blocks, blocks_fallback=False,
+        entries=tuple(entries), flash_image_size=len(flash),
+        trailing_bytes=trailing, chip_key=chip_key,
+        chip_key_crc_checked=key_checked, app_area_offset=area,
+        app_area_size=size, boot_directory=tuple(boot),
+        app_directory=tuple(app_dir), warnings=tuple(warnings),
+        blockers=tuple(blockers))
+
+
+def inspect_vendor_fwsc(
+        package: bytes,
+        expected_identity: str | None = None) -> VendorInfo:
+    """Validate a vendor-shaped container read-only.
+
+    Raises ValueError with a named reason for anything the traced
+    loader model refuses (too short, header CRC, truncated, no
+    flash image / chip key / app area / app.bin, malformed
+    directory). A counted header that fails is retried as the
+    20-block FM-1 header, as installers do when a data byte past
+    the header reads as a 0x7D marker. Acceptance here is shape
+    only; see VendorInfo warnings/blockers."""
+    blocks, identity = container_blocks_identity(package)
+    try:
+        return _inspect_vendor_n(package, blocks, identity,
+                                 expected_identity)
+    except ValueError:
+        if blocks == VENDOR_MIN_BLOCKS:
+            raise
+        info = _inspect_vendor_n(package, VENDOR_MIN_BLOCKS,
+                                 identity, expected_identity)
+        return VendorInfo(
+            **{**info.__dict__, "blocks_fallback": True,
+               "warnings": info.warnings + (
+                   f"counted {blocks}-block header failed; "
+                   "20-block header assumed",)})
+
+
+def vendor_shape_gaps(package: bytes) -> tuple[str, ...]:
+    """What a FLIPSIDE package lacks to be vendor-shaped.
+
+    The packaging dry-run gap list: every item is a traced piece
+    of the vendor container this tool does not produce. Returns
+    () for a vendor-shaped package."""
+    try:
+        inspect_vendor_fwsc(package)
+        return ()
+    except ValueError:
+        pass
+    if not is_flipside_package(package):
+        return ("package is neither vendor-shaped nor a "
+                "well-formed FLIPSIDE package",)
+    return (
+        "no marker header blocks (0x30-byte blocks, identity "
+        "markers + 0x7D padding) wrapping the container",
+        "no masked UFW directory (entry count, 0x50-byte masked "
+        "entries) naming a type-0 flash image",
+        "head is a FLIPSIDE manifest head, not a boot head: no "
+        "SPL/uboot.boot, no isd_config.ini chip-key blob, no "
+        "app_dir_head (flags 0x81) naming the app area",
+        "no OTA loader entry (ota.bin) or app_area_head / "
+        "cfg_tool.bin directory as in the vendor container",
+        "app area is a raw binary at 0x4000, not an "
+        "SFC-scrambled area with its own directory (app.bin, "
+        "cfg_tool.bin, VM, PRCT, BTIF); SFC itself has no "
+        "captured vendor vector proving it byte-for-byte",
+        "product identity is a manifest string, not the "
+        "container identity markers a loader checks",
+    )
+
+
+@dataclass(frozen=True)
+class VendorVerdict:
+    """Acceptance-matrix row for one package, read-only."""
+    kind: str               # vendor-shaped | flipside | refused
+    accepted_by_emulator_model: bool
+    reason: str
+    info: VendorInfo | None
+    gaps: tuple[str, ...]   # vendor-shape gaps (flipside only)
+
+
+def classify_fwsc(package: bytes,
+                  expected_identity: str | None = None
+                  ) -> VendorVerdict:
+    """Classify a package against the traced acceptance matrix.
+
+    Vendor-shaped packages are accepted by the emulator-loader
+    model (shape only, warnings/blockers in the VendorInfo);
+    FLIPSIDE packages are refused by name with their gap list;
+    everything else is refused with the validator's reason.
+    Writes nothing; there is no flash/write path from here."""
+    try:
+        info = inspect_vendor_fwsc(package, expected_identity)
+    except ValueError as exc:
+        if is_flipside_package(package):
+            return VendorVerdict(
+                kind="flipside",
+                accepted_by_emulator_model=False,
+                reason="FLIPSIDE package (non-vendor container): "
+                       "this loader does not accept it; "
+                       "vendor-loader acceptance is UNVERIFIED, "
+                       "do not flash",
+                info=None, gaps=vendor_shape_gaps(package))
+        return VendorVerdict(
+            kind="refused", accepted_by_emulator_model=False,
+            reason=str(exc), info=None, gaps=())
+    return VendorVerdict(
+        kind="vendor-shaped", accepted_by_emulator_model=True,
+        reason="vendor-shaped container accepted by the "
+               "emulator-loader model (shape only; vendor-loader "
+               "acceptance UNVERIFIED, do not flash)",
+        info=info, gaps=())
+
+
+@dataclass(frozen=True)
+class VendorDryRun:
+    """Read-only vendor dry-run: verdict plus descriptive sector
+    counts. No sector is written; counts describe the image, they
+    are not an install plan for a real unit."""
+    verdict: VendorVerdict
+    image_sectors: int
+    app_area_sectors: int
+    blockers: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+def vendor_dry_run(package: bytes,
+                   expected_identity: str | None = None
+                   ) -> VendorDryRun:
+    """Classify + describe a package without writing anything."""
+    verdict = classify_fwsc(package, expected_identity)
+    info = verdict.info
+    if info is None:
+        return VendorDryRun(
+            verdict=verdict, image_sectors=0, app_area_sectors=0,
+            blockers=(verdict.reason,), warnings=())
+    return VendorDryRun(
+        verdict=verdict,
+        image_sectors=(info.flash_image_size + SECTOR - 1) // SECTOR,
+        app_area_sectors=(info.app_area_size + SECTOR - 1) // SECTOR,
+        blockers=info.blockers, warnings=info.warnings)
+
+
 @dataclass(frozen=True)
 class DryRunPlan:
     """Sector plan for a package, plus why it is not flashable.
@@ -574,6 +1084,8 @@ class DryRunPlan:
     staging_sector: int              # bounce sector, erased per sector
     blockers: tuple[str, ...]
     warnings: tuple[str, ...]
+    vendor_gaps: tuple[str, ...]  # vendor-shape gaps, see
+                                  # vendor_shape_gaps()
 
 
 def dry_run_plan(package: bytes) -> DryRunPlan:
@@ -618,6 +1130,7 @@ def dry_run_plan(package: bytes) -> DryRunPlan:
         staging_sector=OTA_STAGING,
         blockers=tuple(blockers),
         warnings=tuple(warnings),
+        vendor_gaps=vendor_shape_gaps(package),
     )
 
 
@@ -627,6 +1140,45 @@ def _print_info(info: PackageInfo) -> None:
     print(f"  app: {info.app_size} bytes at 0x{info.app_base:X} "
           f"(padded {info.app_padded_size}), package {info.package_size} bytes")
     print(f"  app CRC32=0x{info.app_crc32:08X} SHA-256={info.app_sha256_hex}")
+
+
+def _vendor_dry_run_cli(path: str, package: bytes) -> int:
+    """Print the acceptance verdict; 0 only if vendor-shaped.
+
+    Read-only: nothing is written or extracted, and a
+    vendor-shaped verdict is never permission to flash."""
+    dry = vendor_dry_run(package)
+    verdict = dry.verdict
+    print(f"VENDOR DRY RUN: {path}: {verdict.kind}; nothing written")
+    print(f"  {verdict.reason}")
+    info = verdict.info
+    if info is not None:
+        print(f"  identity={info.identity!r} blocks={info.blocks}"
+              f"{' (20-block fallback)' if info.blocks_fallback else ''} "
+              f"entries={len(info.entries)} "
+              f"flash image={info.flash_image_size} bytes "
+              f"({dry.image_sectors} sectors), "
+              f"trailing={info.trailing_bytes} bytes")
+        print(f"  chip key=0x{info.chip_key:04X} "
+              f"(isd_config CRC "
+              f"{'checked' if info.chip_key_crc_checked else 'UNCHECKED'}) "
+              f"app area [0x{info.app_area_offset:X}, "
+              f"0x{info.app_area_end:X}) "
+              f"({dry.app_area_sectors} sectors)")
+        print("  app directory: " + ", ".join(
+            f"{h.name}@0x{h.offset:X}+0x{h.size:X}"
+            for h in info.app_directory))
+        for warning in dry.warnings:
+            print(f"  warning: {warning}")
+        print("  BLOCKED, not flashable:")
+        for blocker in dry.blockers:
+            print(f"    - {blocker}")
+    for gap in verdict.gaps:
+        print(f"  vendor-shape gap: {gap}")
+    print("  A vendor-shaped verdict is not permission to flash "
+          "(docs/flash-safety.md).")
+    print(WARNING)
+    return 0 if verdict.accepted_by_emulator_model else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -654,14 +1206,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", metavar="PACKAGE",
                     help="Validate, simulate in memory, print the sector "
                          "plan and flash blockers; writes nothing")
+    ap.add_argument("--vendor-dry-run", metavar="PACKAGE",
+                    help="Read-only vendor-shaped container validation "
+                         "and acceptance verdict; writes nothing, "
+                         "never flashes")
     args = ap.parse_args(argv)
 
-    read_mode = args.verify or args.simulate_install or args.dry_run
+    read_mode = (args.verify or args.simulate_install or args.dry_run
+                 or args.vendor_dry_run)
     modes = [bool(args.verify), bool(args.simulate_install),
-             bool(args.dry_run), bool(args.app_bin or args.output)]
+             bool(args.dry_run), bool(args.vendor_dry_run),
+             bool(args.app_bin or args.output)]
     if sum(modes) != 1:
         ap.error("give exactly one mode: APP_BIN OUTPUT, --verify PACKAGE, "
-                 "--simulate-install PACKAGE, or --dry-run PACKAGE")
+                 "--simulate-install PACKAGE, --dry-run PACKAGE, or "
+                 "--vendor-dry-run PACKAGE")
     if read_mode and (args.version is not None
                       or args.product is not None or args.encrypt):
         ap.error("--version/--product/--encrypt only apply to build mode")
@@ -673,6 +1232,8 @@ def main(argv: list[str] | None = None) -> int:
             path = read_mode
             with open(path, "rb") as f:
                 package = f.read()
+            if args.vendor_dry_run:
+                return _vendor_dry_run_cli(path, package)
             info = verify_fwsc(package)
             if args.dry_run:
                 plan = dry_run_plan(package)
@@ -689,6 +1250,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("  BLOCKED, not flashable:")
                 for blocker in plan.blockers:
                     print(f"    - {blocker}")
+                print("  Vendor-shape gaps (packaging dry-run):")
+                for gap in plan.vendor_gaps:
+                    print(f"    - {gap}")
                 print("  A computed dry-run plan is not permission to "
                       "flash (docs/flash-safety.md).")
             elif args.verify:

@@ -80,5 +80,5 @@ untouched). CONNECT: BLE radio UNVERIFIED, BLE-MIDI decoder
 ready, footswitch A-D assignments, expression CC/target, USB
 state, BLE RX/malformed stats. SYSTEM (scroll-only): build git
 hash, preset, bank journal generation/appends, battery `--%`
-(ch9 unverified), flash LOCKED (no chip write proven; backup
+(stock scale), flash LOCKED (no chip write proven; backup
 via editor), backup ready, BLE radio, USB state.

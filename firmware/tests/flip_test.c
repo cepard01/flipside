@@ -20,6 +20,7 @@
 #include "flip_battery.h"
 #include "flip_ui.h"
 #include "flip_ble_midi.h"
+#include "flip_bt_audio.h"
 #include "../hal/flip_lcd_init.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1505,17 +1506,127 @@ int main(void)
         flip_usb_audio_reset();
     }
 
-    /* ---- Battery gauge: honest UNVERIFIED + simulated ADC ---- */
+    /* ---- Battery gauge: stock scale + simulated ADC ---- */
     {
-        /* Shipped default: ch9 unverified, no percent ever, but
-         * the raw count is tracked for bring-up diagnostics. */
+        /* Shipped default: no unlabelled percent ever (divider
+         * unknown); the raw count, stock-equivalent zone/fill
+         * and a low-confidence estimate are tracked. 2048 =
+         * 10-bit 512, inside the stock red zone (< 550): zone
+         * RED, no fill, estimate censored to an upper bound. */
         flip_battery_reset();
         for (int i = 0; i < 10; i++) flip_battery_feed(2048);
         const flip_battery_status_t *b = flip_battery_status();
         CHECK(b->state == FLIP_BATTERY_UNKNOWN && b->percent == -1 &&
               !b->verified && b->raw_filtered == 2048 &&
-              b->samples == 10,
-              "battery unverified: unknown percent, raw tracked");
+              b->samples == 10 &&
+              b->zone == FLIP_BATTERY_ZONE_RED &&
+              b->fill_permille == 0 && b->est_percent == -1 &&
+              b->est_lo == 0 && b->est_hi == 25 &&
+              b->confidence == FLIP_BATTERY_CONF_NONE,
+              "battery stock red zone: --%, bound only, raw tracked");
+        /* Stock anchors (12-bit scale, flip_battery.h): red
+         * below 2200 (10-bit 549), fill 222 permille at 2200
+         * (550, stock 4/18 px), 740 at 2400 (600, stock 13/18
+         * bin), full at 2500 (625) and saturating above. Each
+         * point reseeds the EMA via reset for exactness. */
+        /* Estimate at the same anchors: floored to 5, capped
+         * at 95 (saturated full never claims ~100), interval
+         * outward-rounded to 5, percent/state untouched. */
+        static const struct {
+            int raw, zone, fill, est, lo, hi, conf;
+            const char *value;
+        } anchors[] = {
+            { 400,  FLIP_BATTERY_ZONE_RED,    0,    -1, 0,  25,
+              FLIP_BATTERY_CONF_NONE, "--%" },
+            { 2196, FLIP_BATTERY_ZONE_RED,    0,    -1, 0,  25,
+              FLIP_BATTERY_CONF_NONE, "--%" },
+            { 2200, FLIP_BATTERY_ZONE_NORMAL, 222,  20, 15, 30,
+              FLIP_BATTERY_CONF_LOW, "~20% EST" },
+            { 2400, FLIP_BATTERY_ZONE_NORMAL, 740,  70, 70, 80,
+              FLIP_BATTERY_CONF_LOW, "~70% EST" },
+            { 2496, FLIP_BATTERY_ZONE_NORMAL, 989,  95, 95, 100,
+              FLIP_BATTERY_CONF_LOW, "~95% EST" },
+            { 2500, FLIP_BATTERY_ZONE_FULL,   1000, 95, 95, 100,
+              FLIP_BATTERY_CONF_LOW, "~95% EST" },
+            { 3600, FLIP_BATTERY_ZONE_FULL,   1000, 95, 95, 100,
+              FLIP_BATTERY_CONF_LOW, "~95% EST" },
+        };
+        for (unsigned i = 0; i < sizeof(anchors) / sizeof(anchors[0]); i++) {
+            char value[12], sub[32];
+            flip_battery_reset();
+            flip_battery_feed(anchors[i].raw);
+            b = flip_battery_status();
+            flip_battery_format_value(b, value, sizeof(value));
+            flip_battery_format_sub(b, sub, sizeof(sub));
+            CHECK(b->percent == -1 &&
+                  b->state == FLIP_BATTERY_UNKNOWN &&
+                  b->zone == (flip_battery_zone_t)anchors[i].zone &&
+                  b->fill_permille == anchors[i].fill &&
+                  b->est_percent == anchors[i].est &&
+                  b->est_lo == anchors[i].lo &&
+                  b->est_hi == anchors[i].hi &&
+                  b->confidence ==
+                      (flip_battery_confidence_t)anchors[i].conf &&
+                  strcmp(value, anchors[i].value) == 0 &&
+                  (anchors[i].est < 0 ||
+                   strstr(sub, "low conf") != NULL),
+                  "battery anchor zone/fill/EST interval + label");
+        }
+        /* Estimate sweep: monotone, multiples of 5 only (no
+         * fake 1% precision), point inside its interval, and
+         * the interval stays narrow (icon-fit ambiguity only;
+         * confidence LOW covers everything unmeasured). */
+        {
+            int prev_est = -1;
+            bool sweep_ok = true;
+            for (int raw = 2200; raw <= 2500; raw += 4) {
+                flip_battery_reset();
+                flip_battery_feed(raw);
+                b = flip_battery_status();
+                sweep_ok = sweep_ok && b->est_percent >= prev_est &&
+                    b->est_percent % 5 == 0 && b->est_lo % 5 == 0 &&
+                    b->est_hi % 5 == 0 &&
+                    b->est_lo <= b->est_percent &&
+                    b->est_percent <= b->est_hi &&
+                    b->est_hi - b->est_lo <= 15 &&
+                    b->confidence == FLIP_BATTERY_CONF_LOW &&
+                    b->percent == -1;
+                prev_est = b->est_percent;
+            }
+            CHECK(sweep_ok && prev_est == 95,
+                  "battery EST sweep monotone, 5% steps, interval");
+        }
+        /* No reading at all: --%, no interval, NONE. */
+        {
+            char value[12], sub[32];
+            flip_battery_reset();
+            b = flip_battery_status();
+            flip_battery_format_value(b, value, sizeof(value));
+            flip_battery_format_sub(b, sub, sizeof(sub));
+            CHECK(b->est_percent == -1 && b->est_lo == -1 &&
+                  b->est_hi == -1 &&
+                  b->confidence == FLIP_BATTERY_CONF_NONE &&
+                  strcmp(value, "--%") == 0 &&
+                  strcmp(sub, "ch9 raw 0 UNKNOWN") == 0,
+                  "battery no reading: --% NONE");
+            flip_battery_format_value(NULL, value, sizeof(value));
+            CHECK(strcmp(value, "--%") == 0 &&
+                  strcmp(flip_battery_confidence_name(
+                             FLIP_BATTERY_CONF_LOW), "LOW") == 0,
+                  "battery NULL status formats as --%");
+        }
+        flip_battery_reset();
+        flip_battery_feed(3600); /* reseeded for the streak below */
+        /* Sustained invalid samples clear zone/fill too. */
+        flip_battery_feed(0);
+        flip_battery_feed(4095);
+        flip_battery_feed(-1);
+        b = flip_battery_status();
+        CHECK(b->zone == FLIP_BATTERY_ZONE_UNKNOWN &&
+              b->fill_permille == -1 && b->percent == -1 &&
+              b->est_percent == -1 && b->est_lo == -1 &&
+              b->confidence == FLIP_BATTERY_CONF_NONE,
+              "battery invalid streak clears zone/fill/EST");
         /* Degenerate calibration refused. */
         flip_battery_cal_t bad = {3000, 1000, true};
         flip_battery_set_calibration(&bad);
@@ -1524,13 +1635,22 @@ int main(void)
               "battery degenerate calibration refused");
         /* Simulated verified calibration (empty 1000, full
          * 3000 counts): the logic the UI will use once hardware
-         * confirms ch9 + divider. */
+         * measures the divider. */
         flip_battery_cal_t sim = {1000, 3000, true};
         flip_battery_set_calibration(&sim);
         flip_battery_feed(2000); /* seeds EMA: exactly 50% */
         b = flip_battery_status();
-        CHECK(b->percent == 50 && b->state == FLIP_BATTERY_NORMAL,
-              "battery simulated 50% NORMAL");
+        {
+            char value[12], sub[32];
+            flip_battery_format_value(b, value, sizeof(value));
+            flip_battery_format_sub(b, sub, sizeof(sub));
+            CHECK(b->percent == 50 && b->state == FLIP_BATTERY_NORMAL &&
+                  b->est_percent == -1 &&
+                  b->confidence == FLIP_BATTERY_CONF_VERIFIED &&
+                  strcmp(value, "50%") == 0 &&
+                  strcmp(sub, "NORMAL") == 0,
+                  "battery simulated 50% NORMAL, plain label");
+        }
         for (int i = 0; i < 60; i++) flip_battery_feed(1300);
         b = flip_battery_status();
         CHECK(b->percent >= 14 && b->percent <= 16 &&
@@ -1574,15 +1694,34 @@ int main(void)
         CHECK(flip_battery_status()->percent == 50,
               "battery reseeds on next valid sample");
         /* UI state: simulated ADC through the real app path
-         * (main_iter samples adc[3], status bar fills teal at
-         * 50%); the shipped unverified default renders empty. */
-        flip_app_init(); /* resets gauge to unverified */
+         * (main_iter samples adc[3]). Shipped default: percent
+         * unknown, shell fill on the stock scale — empty/amber
+         * in the red zone (2000), teal partial fill at 2400. */
+        flip_app_init(); /* resets gauge to stock scale */
         stub_adc[3] = 2000;
         (void)flip_app_main_iter();
         flip_app_render_ui();
         CHECK(flip_battery_status()->percent == -1 &&
+              flip_battery_status()->zone == FLIP_BATTERY_ZONE_RED &&
+              flip_battery_status()->est_percent == -1 &&
               captured[13 * FLIP_LCD_WIDTH + 202] != UI_COL_TEAL,
-              "battery UI empty shell while unverified");
+              "battery UI red zone: empty shell, --%");
+        stub_adc[3] = 2400;
+        for (int i = 0; i < 20; i++) {
+            stub_ms += 300; /* past the 250 ms sample throttle */
+            (void)flip_app_main_iter();
+        }
+        flip_app_render_ui();
+        CHECK(flip_battery_status()->percent == -1 &&
+              flip_battery_status()->zone == FLIP_BATTERY_ZONE_NORMAL &&
+              flip_battery_status()->est_percent == 70 &&
+              captured[13 * FLIP_LCD_WIDTH + 202] == UI_COL_TEAL,
+              "battery UI stock fill at raw 2400, ~70% EST");
+        stub_adc[3] = 2000;
+        for (int i = 0; i < 20; i++) {
+            stub_ms += 300;
+            (void)flip_app_main_iter();
+        }
         flip_battery_set_calibration(&sim);
         stub_ms += 300; /* past the 250 ms sample throttle */
         (void)flip_app_main_iter();
@@ -3124,6 +3263,85 @@ int main(void)
         for(int b=0;b<400;b++) flip_app_process_block(sil,sil,ol,orr,64);
         CHECK(flip_app_keys_active()==0, "all-notes-off clears keys");
         flip_app_load_preset(0);
+    }
+    /* ---- SBC frame layer (BT audio): real encoder vectors ----
+     * Frames below are verbatim ffmpeg SBC encoder output
+     * (2026-12-23): joint stereo 44.1 kHz bitpool 5, mono
+     * 44.1 kHz bitpool 19, stereo 44.1 kHz bitpool 29. They pin
+     * the frame-length formula and the CRC-8 (init 0x0F, covering
+     * header + join bits + scale factors). Transport/decoder are
+     * UNVERIFIED/absent -- this only proves the frame boundary. */
+    {
+        static const uint8_t joint[] = {
+            0x9c,0xbd,0x05,0xe6,0xfe,0xb5,0x43,0x23,0x22,0x00,0x00,
+            0x00,0x02,0x7b,0xdf,0x09,0x5f,0x59,0xb4,0x98,0x72,0x90,0xeb};
+        static const uint8_t mono[] = {
+            0x9c,0xb1,0x13,0x3d,0xb6,0x53,0x33,0x23,0x7f,0x76,0xb0,
+            0x0e,0xd6,0x09,0xda,0xc4,0xc3,0x1a,0x39,0xb1,0xc0,0x72,
+            0x3f,0x61,0xaf,0xc3,0xb5,0xd6,0x76,0xb3,0xce,0xd5,0x7d,
+            0xda,0x94,0x3b,0x50,0x67,0x6a,0x04,0xed,0x47,0x5d,0xaa,
+            0x83,0xb5};
+        static const uint8_t stereo[] = {
+            0x9c,0xb9,0x1d,0x88,0xb5,0x43,0x23,0x22,0xb5,0x43,0x23,
+            0x22,0x7f,0xb6,0xfe,0xdc,0x01,0xb7,0xf6,0xe0,0x8d,0xc0,
+            0xb7,0x0d,0x8e,0x1a,0x39,0x8c,0xd3,0x13,0x62,0x04,0xc4,
+            0x13,0x63,0x1e,0xc4,0x7a,0xb6,0xf5,0x5b,0xbd,0x37,0x78,
+            0xdc,0xad,0xb9,0x56,0xda,0x4d,0xb4,0x36,0x83,0x6d,0x05,
+            0xb2,0x9b,0x65,0x2d,0x93,0x9b,0x26,0x6c,0xe8,0xd9,0xcb,
+            0x6b,0xc6,0xd7,0x9b};
+        flip_sbc_info_t info;
+        CHECK(flip_sbc_parse(joint, sizeof(joint), &info) == FLIP_SBC_OK
+              && info.channel_mode == FLIP_SBC_JOINT_STEREO
+              && info.sample_rate == 44100 && info.bitpool == 5
+              && info.blocks == 16 && info.subbands == 8
+              && info.channels == 2 && info.frame_len == sizeof(joint)
+              && info.samples == 128, "sbc joint frame parses + CRC");
+        CHECK(flip_sbc_parse(mono, sizeof(mono), &info) == FLIP_SBC_OK
+              && info.channel_mode == FLIP_SBC_MONO
+              && info.channels == 1 && info.bitpool == 19
+              && info.frame_len == sizeof(mono), "sbc mono frame");
+        CHECK(flip_sbc_parse(stereo, sizeof(stereo), &info) == FLIP_SBC_OK
+              && info.channel_mode == FLIP_SBC_STEREO
+              && info.bitpool == 29
+              && info.frame_len == sizeof(stereo), "sbc stereo frame");
+        /* stream walk: concatenated frames split exactly */
+        uint8_t stream[sizeof(joint) + sizeof(mono) + sizeof(stereo)];
+        memcpy(stream, joint, sizeof(joint));
+        memcpy(stream + sizeof(joint), mono, sizeof(mono));
+        memcpy(stream + sizeof(joint) + sizeof(mono), stereo,
+               sizeof(stereo));
+        uint16_t at = 0; int frames = 0;
+        while (at < sizeof(stream)
+               && flip_sbc_parse(stream + at,
+                                 (uint16_t)(sizeof(stream) - at),
+                                 &info) == FLIP_SBC_OK) {
+            at = (uint16_t)(at + info.frame_len);
+            frames++;
+        }
+        CHECK(frames == 3 && at == sizeof(stream), "sbc stream walk");
+        /* rejections are named, never guessed */
+        uint8_t bad[sizeof(joint)];
+        memcpy(bad, joint, sizeof(bad)); bad[0] = 0x00;
+        CHECK(flip_sbc_parse(bad, sizeof(bad), &info)
+              == FLIP_SBC_BAD_SYNC, "sbc bad sync");
+        memcpy(bad, joint, sizeof(bad)); bad[2] = 1;
+        CHECK(flip_sbc_parse(bad, sizeof(bad), &info)
+              == FLIP_SBC_BAD_BITPOOL, "sbc bitpool below spec");
+        memcpy(bad, joint, sizeof(bad)); bad[2] = 251;
+        CHECK(flip_sbc_parse(bad, sizeof(bad), &info)
+              == FLIP_SBC_BAD_BITPOOL, "sbc bitpool above spec");
+        memcpy(bad, joint, sizeof(bad)); bad[5] ^= 0x40; /* scale factor */
+        CHECK(flip_sbc_parse(bad, sizeof(bad), &info)
+              == FLIP_SBC_BAD_CRC, "sbc corrupt scale factor caught");
+        memcpy(bad, joint, sizeof(bad)); bad[4] ^= 0x80; /* join bit */
+        CHECK(flip_sbc_parse(bad, sizeof(bad), &info)
+              == FLIP_SBC_BAD_CRC, "sbc corrupt join bit caught");
+        CHECK(flip_sbc_parse(joint, 10, &info) == FLIP_SBC_SHORT
+              && info.frame_len == sizeof(joint),
+              "sbc short frame reports needed length");
+        CHECK(flip_sbc_parse(joint, 2, &info) == FLIP_SBC_SHORT
+              && flip_sbc_parse(NULL, 0, &info) == FLIP_SBC_SHORT,
+              "sbc truncated header");
     }
     printf(failures ? "RESULT: %d FAILURE(S)\n" : "RESULT: ALL PASS\n",
            failures);

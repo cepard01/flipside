@@ -603,20 +603,37 @@ int main(void)
           "replay lands in MOD PARAM edit (block semantics)");
 
     /* --- Battery UI states via simulated ADC (host emulator):
-     * shipped unverified calibration renders --% (percent
-     * unknown) whatever counts are injected; a simulated
-     * verified calibration lights the gauge through the real
-     * main-iter sampling path. Channel ch9 itself stays
-     * UNVERIFIED on hardware. */
+     * shipped calibration renders --% (percent unknown,
+     * divider unmeasured) with the stock-equivalent zone/fill
+     * whatever counts are injected; a simulated verified
+     * calibration lights the percent through the real
+     * main-iter sampling path. */
     boot();
     flip_emu_inject_adc(3, 2000);
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < 40; i++) { /* EMA settles from 3600 */
         flip_emu_advance_ms(300); /* past the sample throttle */
         step(0, 0);
     }
     CHECK(flip_battery_status()->percent == -1 &&
-          flip_battery_status()->raw_filtered == 2000,
-          "battery unverified in emulator: raw tracked, --%");
+          flip_battery_status()->raw_filtered == 2000 &&
+          flip_battery_status()->zone == FLIP_BATTERY_ZONE_RED &&
+          flip_battery_status()->fill_permille == 0,
+          "battery stock red zone in emulator: raw tracked, --%");
+    flip_emu_inject_adc(3, 2400);
+    for (int i = 0; i < 40; i++) {
+        flip_emu_advance_ms(300);
+        step(0, 0);
+    }
+    CHECK(flip_battery_status()->percent == -1 &&
+          flip_battery_status()->zone == FLIP_BATTERY_ZONE_NORMAL &&
+          flip_battery_status()->fill_permille >= 730 &&
+          flip_battery_status()->fill_permille <= 750,
+          "battery stock-scale fill at raw 2400 in emulator, --%");
+    flip_emu_inject_adc(3, 2000);
+    for (int i = 0; i < 40; i++) {
+        flip_emu_advance_ms(300);
+        step(0, 0);
+    }
     {
         flip_battery_cal_t sim = {1000, 3000, true};
         flip_battery_set_calibration(&sim);
