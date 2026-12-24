@@ -65,10 +65,20 @@ Usage:
     python3 tools/make_fwsc.py app.bin out.fwsc [--version X] [--product Y]
     python3 tools/make_fwsc.py --verify out.fwsc
     python3 tools/make_fwsc.py --simulate-install out.fwsc
+    python3 tools/make_fwsc.py --dry-run out.fwsc
+
+--dry-run validates the package, runs the NOR install simulation in
+memory, and prints the sector plan plus every reason the package is
+still NOT flashable (container is not vendor UFW, the package head is
+not a boot head with SPL/isd_config, SFC is unproven or the app is
+plaintext, preset-bank overlap, staging-sector reuse). It writes
+nothing. Exit 0 means "plan computed", never "permission to flash"
+(see docs/flash-safety.md).
 """
 
 import argparse
 import hashlib
+import os
 import struct
 import sys
 import zlib
@@ -82,6 +92,11 @@ APP_MAX_END = 0xA5000               # app area is [0x4000, 0xA5000)
 OTA_STAGING = 0xB8000
 CHIP_KEY = 0x980F
 SECTOR = 4096
+# FLIPSIDE preset journal carved from the app-area tail
+# (docs/flash-safety.md): a package whose padded app reaches it would
+# erase presets on install; bank preservation is not implemented.
+PRESET_BANK = (0x65000, APP_MAX_END)
+DEFAULT_PRODUCT = "Pocket AMP_900"
 
 APP_MAX_SIZE = APP_MAX_END - APP_BASE
 FLASH_HEADER_SIZE = 32
@@ -126,7 +141,22 @@ def sfc_crypt(data: bytes, base_addr: int = APP_BASE,
     is XORed with k & 0xFF, then k advances as an LFSR:
     k = ((k << 1) ^ (0x1021 if k & 0x8000 else 0)) & 0xFFFF.
     Encrypt and decrypt are the same operation. NOT verified against a
-    captured vector in this repo (see module WARNING)."""
+    captured vector in this repo (see module WARNING).
+
+    base_addr must be a 32-byte block boundary at or after APP_BASE
+    inside the 1 MiB flash: the documented formula reseeds per block
+    from its flash address, so a mid-block start has no defined
+    keystream offset and is refused instead of guessed."""
+    if not 0 <= chip_key <= 0xFFFF:
+        raise ValueError(f"chip key out of 16-bit range: {chip_key!r}")
+    if base_addr < APP_BASE or (base_addr - APP_BASE) % 32 != 0:
+        raise ValueError(
+            f"SFC base address 0x{base_addr:X} is not a 32-byte block "
+            f"boundary at or after the app base 0x{APP_BASE:X}")
+    if base_addr + len(data) > FLASH_SIZE:
+        raise ValueError(
+            f"SFC range [0x{base_addr:X}, 0x{base_addr + len(data):X}) "
+            f"exceeds the 1 MiB flash")
     out = bytearray(len(data))
     for block_start in range(0, len(data), 32):
         addr = base_addr + block_start
@@ -153,14 +183,26 @@ def _fixed_ascii(value: str, field: str, size: int = 32) -> bytes:
         raise ValueError(f"{field} must be ASCII: {value!r}") from exc
     if len(raw) > size:
         raise ValueError(f"{field} too long: {len(raw)} bytes, max {size}")
+    if any(not 0x20 <= b <= 0x7E for b in raw):
+        raise ValueError(
+            f"{field} must be printable ASCII without NUL/control "
+            f"characters: {value!r}")
     return raw.ljust(size, b"\x00")
 
 
 def _decode_fixed_ascii(raw: bytes, field: str) -> str:
-    try:
-        return raw.split(b"\x00", 1)[0].decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"manifest {field} is not ASCII") from exc
+    # Canonical form only: printable ASCII, then NUL padding to the
+    # end of the field. Garbage after the first NUL (or control bytes
+    # before it) is a corrupted/non-canonical manifest, not a string
+    # to silently truncate.
+    text, sep, pad = raw.partition(b"\x00")
+    if sep and pad != b"\x00" * len(pad):
+        raise ValueError(
+            f"manifest {field} has non-NUL bytes after its terminator")
+    if any(not 0x20 <= b <= 0x7E for b in text):
+        raise ValueError(
+            f"manifest {field} is not printable ASCII: {text!r}")
+    return text.decode("ascii")
 
 
 def _padded_size(size: int) -> int:
@@ -192,7 +234,7 @@ def _build_manifest(app_bin: bytes, app_padded_size: int, package_size: int,
 
 
 def build_fwsc(app_bin: bytes, version: str = "1.0.0",
-               product: str = "Pocket AMP_900",
+               product: str = DEFAULT_PRODUCT,
                encrypt: bool = False) -> bytes:
     """Wrap a raw app binary in a .fwsc package (see WARNING)."""
     if not app_bin:
@@ -281,7 +323,7 @@ def parse_fwsc(package: bytes) -> PackageInfo:
         )
 
     manifest = package[MANIFEST_OFFSET:MANIFEST_OFFSET + MANIFEST_SIZE]
-    (magic, format_version, flags, chip_key, _reserved, app_base,
+    (magic, format_version, flags, chip_key, reserved, app_base,
      ota_staging, app_size, app_padded_size, package_size, app_crc32,
      app_sha256, version_raw, product_raw,
      manifest_crc32) = MANIFEST_STRUCT.unpack(manifest)
@@ -309,6 +351,9 @@ def parse_fwsc(package: bytes) -> PackageInfo:
         )
     if flags & ~FLAG_ENCRYPTED:
         raise ValueError(f"unknown manifest flags: 0x{flags:04X}")
+    if reserved != 0:
+        raise ValueError(
+            f"manifest reserved field is 0x{reserved:04X}, expected 0")
     encrypted = bool(flags & FLAG_ENCRYPTED)
     if app_base != APP_BASE:
         raise ValueError(
@@ -514,6 +559,68 @@ def simulate_install(package: bytes, flash: NorFlash | None = None) -> NorFlash:
     return flash
 
 
+@dataclass(frozen=True)
+class DryRunPlan:
+    """Sector plan for a package, plus why it is not flashable.
+
+    Computed without writing anything: the package is validated and
+    the NOR install is simulated in memory. `blockers` is never
+    empty today (the container is not vendor UFW and its head is not
+    a boot head); a computed plan is not permission to flash."""
+
+    info: PackageInfo
+    app_sectors: tuple[int, ...]     # flash offsets, installed first
+    head_sectors: tuple[int, ...]    # flash offsets, installed last
+    staging_sector: int              # bounce sector, erased per sector
+    blockers: tuple[str, ...]
+    warnings: tuple[str, ...]
+
+
+def dry_run_plan(package: bytes) -> DryRunPlan:
+    """Validate + simulate in memory; return the plan. Writes nothing."""
+    info = parse_fwsc(package)
+    simulate_install(package)  # in-memory NOR model only
+    app_end = APP_BASE + info.app_padded_size
+    blockers = [
+        "container is not the vendor UFW format; no real loader is "
+        "known to accept it",
+        "package head [0x0, 0x4000) is a FLIPSIDE manifest head, not "
+        "a boot head (no SPL/isd_config); installing it would "
+        "overwrite the unit's boot head",
+    ]
+    if info.encrypted:
+        blockers.append(
+            "SFC encoding follows the documented formula but has no "
+            "captured vendor vector proving it byte-for-byte")
+    else:
+        blockers.append(
+            "app area is plaintext; the real app area is "
+            "SFC-encrypted (chip key 0x980F)")
+    if app_end > PRESET_BANK[0]:
+        blockers.append(
+            f"padded app ends at 0x{app_end:X}, overlapping the "
+            f"preset bank [0x{PRESET_BANK[0]:X}, 0x{PRESET_BANK[1]:X}); "
+            "bank preservation is not implemented")
+    blockers.append(
+        f"install model reuses the staging sector at "
+        f"0x{OTA_STAGING:X} as a bounce buffer, erasing that VM "
+        "sector; real loader staging behaviour is unverified")
+    warnings = []
+    if info.product != DEFAULT_PRODUCT:
+        warnings.append(
+            f"product {info.product!r} != {DEFAULT_PRODUCT!r}")
+    if not info.version:
+        warnings.append("version string is empty")
+    return DryRunPlan(
+        info=info,
+        app_sectors=tuple(range(APP_BASE, len(package), SECTOR)),
+        head_sectors=tuple(range(0, HEAD_SIZE, SECTOR)),
+        staging_sector=OTA_STAGING,
+        blockers=tuple(blockers),
+        warnings=tuple(warnings),
+    )
+
+
 def _print_info(info: PackageInfo) -> None:
     print(f"  version={info.version} product={info.product}")
     print(f"  chip key=0x{info.chip_key:04X} encrypted={str(info.encrypted).lower()}")
@@ -544,28 +651,47 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--simulate-install", metavar="PACKAGE",
                     help="Simulate installing a .fwsc package into model "
                          "NOR flash and exit")
+    ap.add_argument("--dry-run", metavar="PACKAGE",
+                    help="Validate, simulate in memory, print the sector "
+                         "plan and flash blockers; writes nothing")
     args = ap.parse_args(argv)
 
+    read_mode = args.verify or args.simulate_install or args.dry_run
     modes = [bool(args.verify), bool(args.simulate_install),
-             bool(args.app_bin or args.output)]
+             bool(args.dry_run), bool(args.app_bin or args.output)]
     if sum(modes) != 1:
         ap.error("give exactly one mode: APP_BIN OUTPUT, --verify PACKAGE, "
-                 "or --simulate-install PACKAGE")
-    if (args.verify or args.simulate_install) and (
-            args.version is not None or args.product is not None
-            or args.encrypt):
+                 "--simulate-install PACKAGE, or --dry-run PACKAGE")
+    if read_mode and (args.version is not None
+                      or args.product is not None or args.encrypt):
         ap.error("--version/--product/--encrypt only apply to build mode")
-    if not (args.verify or args.simulate_install) and not (
-            args.app_bin and args.output):
+    if not read_mode and not (args.app_bin and args.output):
         ap.error("build mode needs both APP_BIN and OUTPUT")
 
     try:
-        if args.verify or args.simulate_install:
-            path = args.verify or args.simulate_install
+        if read_mode:
+            path = read_mode
             with open(path, "rb") as f:
                 package = f.read()
             info = verify_fwsc(package)
-            if args.verify:
+            if args.dry_run:
+                plan = dry_run_plan(package)
+                print(f"DRY RUN: {path} is a valid FLIPSIDE package "
+                      f"(this tool's format only); nothing written")
+                _print_info(info)
+                print(f"  plan: {len(plan.app_sectors)} app sectors "
+                      f"[0x{APP_BASE:X}, 0x{len(package):X}) first, then "
+                      f"{len(plan.head_sectors)} head sectors "
+                      f"[0x0, 0x{HEAD_SIZE:X}), staged sector by sector "
+                      f"through 0x{plan.staging_sector:X} (model NOR only)")
+                for warning in plan.warnings:
+                    print(f"  warning: {warning}")
+                print("  BLOCKED, not flashable:")
+                for blocker in plan.blockers:
+                    print(f"    - {blocker}")
+                print("  A computed dry-run plan is not permission to "
+                      "flash (docs/flash-safety.md).")
+            elif args.verify:
                 print(f"OK: {path} is a valid FLIPSIDE package "
                       f"(this tool's format only)")
                 _print_info(info)
@@ -581,12 +707,16 @@ def main(argv: list[str] | None = None) -> int:
             print(WARNING)
             return 0
 
+        # Never destroy the input binary by writing the package over it.
+        if os.path.realpath(args.app_bin) == os.path.realpath(args.output):
+            raise ValueError("output path is the input app binary; "
+                             "refusing to overwrite it")
         with open(args.app_bin, "rb") as f:
             app_bin = f.read()
         package = build_fwsc(
             app_bin,
             version=args.version if args.version is not None else "1.0.0",
-            product=args.product if args.product is not None else "Pocket AMP_900",
+            product=args.product if args.product is not None else DEFAULT_PRODUCT,
             encrypt=args.encrypt,
         )
         with open(args.output, "wb") as f:

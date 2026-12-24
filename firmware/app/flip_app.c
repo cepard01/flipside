@@ -7,6 +7,8 @@
 
 #include "flip_app.h"
 #include "flip_ble_midi.h"
+#include "flip_usb.h"
+#include "flip_battery.h"
 #include "flip_param.h"
 #include "flip_tools.h"
 #include "flip_keys.h"
@@ -50,6 +52,11 @@ static int32_t clamp_delta(int32_t d);
 #define FLIP_OVERLAY_MS 1200u
 static bool pot_seen = false;
 static uint32_t pot_gain = 1000;
+/* Battery sampling throttle (main_iter feeds the gauge at
+ * 4 Hz from flip_hal_read_adc(3), the ch9 slot). */
+static bool battery_seen = false;
+static uint32_t battery_last_ms = 0;
+static uint32_t last_render_ms = 0;
 static uint32_t pot_last = 1000;
 static bool overlay_visible = false;
 static uint32_t overlay_pct = 0;
@@ -161,11 +168,170 @@ static flip_fx_params_t base_params(void)
     return p;
 }
 
+/* Factory presets P05..P80: original names/voicings, generated
+ * varied (not copied stock presets). Each entry pins the amp,
+ * cab, drive pedal/model amount, modulation (or -1 = off),
+ * delay/reverb models and a "space" amount (0 dry, 1 normal,
+ * 2 wet); EQ, gate/comp and mix levels derive deterministically
+ * from the slot in make_factory_preset, so the table stays
+ * compact in flash and every preset still differs. Together
+ * with P01..P04 all 20 amp models and all 20 built-in cab
+ * models appear; factory presets never select the user IR. */
+typedef struct {
+    const char *name;
+    uint8_t amp, cab, drive_model, drive;
+    int8_t mod; /* FLIP_MOD_* or -1 */
+    uint8_t delay_model, reverb_model, space;
+} factory_entry_t;
+static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
+    /* P05..P12 clean / ambient */
+    { "GLASS LAKE",     FLIP_AMP_CHIME,    FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 20, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "WARM ROOM",      FLIP_AMP_WARM,     FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 25, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "JAZZ CLUB",      FLIP_AMP_JAZZ,     FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 18, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   1 },
+    { "SURF BREAK",     FLIP_AMP_SURF,     FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 30, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
+    { "ACOUSTIC AIR",   FLIP_AMP_ACOUSTIC, FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 15, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  2 },
+    { "PORCH LIGHT",    FLIP_AMP_TWEED,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    35, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_SPRING, 1 },
+    { "CLEAN STACK",    FLIP_AMP_CLEAN,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_BOOST, 35, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   0 },
+    { "MIDNIGHT CLEAN", FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 22, FLIP_MOD_PHASER,  FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
+    /* P13..P20 edge / blues */
+    { "EDGE OF TOWN",   FLIP_AMP_EDGE,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    45, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "BLUES PORCH",    FLIP_AMP_BLUES,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    50, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_SPRING, 1 },
+    { "SWAMP GRIT",     FLIP_AMP_GRIT,     FLIP_CAB_SMALL_1X8,     FLIP_DRIVE_OD,    55, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "TWEED SMOKE",    FLIP_AMP_TWEED,    FLIP_CAB_VINTAGE_4X12,  FLIP_DRIVE_OD,    48, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   1 },
+    { "CRUNCH TIME",    FLIP_AMP_CRUNCH,   FLIP_CAB_MID_2X12,      FLIP_DRIVE_OD,    55, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "BRIT BITE",      FLIP_AMP_BRIT,     FLIP_CAB_2X12,          FLIP_DRIVE_OD,    60, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
+    { "STACK ATTACK",   FLIP_AMP_STACK,    FLIP_CAB_4X12,          FLIP_DRIVE_OD,    62, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   1 },
+    { "GARAGE DOOR",    FLIP_AMP_GRIT,     FLIP_CAB_1X12,          FLIP_DRIVE_DIST,  50, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
+    /* P21..P30 rock / lead */
+    { "ARENA ROCK",     FLIP_AMP_STACK,    FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_OD,    68, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   2 },
+    { "LEAD SINGER",    FLIP_AMP_LEAD,     FLIP_CAB_MID_2X12,      FLIP_DRIVE_OD,    75, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
+    { "SOLO FLIGHT",    FLIP_AMP_SOLO,     FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_OD,    78, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    { "BRIT LEAD",      FLIP_AMP_BRIT,     FLIP_CAB_VINTAGE_4X12,  FLIP_DRIVE_OD,    72, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
+    { "CRUNCH LEAD",    FLIP_AMP_CRUNCH,   FLIP_CAB_4X12,          FLIP_DRIVE_DIST,  60, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   1 },
+    { "POWER CHORD",    FLIP_AMP_STACK,    FLIP_CAB_SCOOP_4X12,    FLIP_DRIVE_DIST,  65, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "HIGHWAY DRIVE",  FLIP_AMP_STACK,    FLIP_CAB_2X10,          FLIP_DRIVE_OD,    58, FLIP_MOD_PHASER,  FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "STADIUM",        FLIP_AMP_LEAD,     FLIP_CAB_4X12,          FLIP_DRIVE_OD,    80, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "FLYING SOLO",    FLIP_AMP_SOLO,     FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_OD,    82, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_PLATE,  2 },
+    { "ROCK BOTTOM",    FLIP_AMP_GRIT,     FLIP_CAB_4X10,          FLIP_DRIVE_OD,    65, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
+    /* P31..P40 metal */
+    { "THRASH CAN",     FLIP_AMP_THRASH,   FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  75, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "TIGHT ROPE",     FLIP_AMP_TIGHT,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_DIST,  70, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "RECTO RIOT",     FLIP_AMP_RECTO,    FLIP_CAB_SCOOP_4X12,    FLIP_DRIVE_DIST,  78, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   1 },
+    { "DOOM BELLS",     FLIP_AMP_DOOM,     FLIP_CAB_2X15,          FLIP_DRIVE_FUZZ,  65, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    { "SLUDGE POND",    FLIP_AMP_SLUDGE,   FLIP_CAB_1X15,          FLIP_DRIVE_FUZZ,  70, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "CORE BREAKER",   FLIP_AMP_TIGHT,    FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  82, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  1 },
+    { "SCOOPED",        FLIP_AMP_THRASH,   FLIP_CAB_SCOOP_4X12,    FLIP_DRIVE_DIST,  72, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "SUB DROP",       FLIP_AMP_DOOM,     FLIP_CAB_SUB_2X12,      FLIP_DRIVE_DIST,  68, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    { "RIFF MACHINE",   FLIP_AMP_RECTO,    FLIP_CAB_4X12,          FLIP_DRIVE_DIST,  74, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "WALL OF FUZZ",   FLIP_AMP_SLUDGE,   FLIP_CAB_4X10,          FLIP_DRIVE_FUZZ,  80, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_HALL,   1 },
+    /* P41..P50 ambient / modulation */
+    { "CLOUD CHORUS",   FLIP_AMP_CHIME,    FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 25, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "PHASE MOON",     FLIP_AMP_WARM,     FLIP_CAB_2X12,          FLIP_DRIVE_BOOST, 30, FLIP_MOD_PHASER,  FLIP_DELAY_TAPE,     FLIP_REVERB_PLATE,  2 },
+    { "TREMOLO BAY",    FLIP_AMP_SURF,     FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 28, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
+    { "FLANGE RIVER",   FLIP_AMP_CLEAN,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 32, FLIP_MOD_FLANGER, FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
+    { "ECHO CANYON",    FLIP_AMP_EDGE,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    42, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "TAPE GHOST",     FLIP_AMP_BLUES,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    45, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    { "GLASS ECHO",     FLIP_AMP_CHIME,    FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 24, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
+    { "SLOW SWELL",     FLIP_AMP_WARM,     FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 20, FLIP_MOD_CHORUS,  FLIP_DELAY_ANALOG,   FLIP_REVERB_HALL,   2 },
+    { "SPRING TANK",    FLIP_AMP_SURF,     FLIP_CAB_2X12,          FLIP_DRIVE_BOOST, 34, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
+    { "DREAM POP",      FLIP_AMP_CHIME,    FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 26, FLIP_MOD_CHORUS,  FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    /* P51..P60 bass / acoustic / jazz / funk */
+    { "DEEP POCKET",    FLIP_AMP_ACOUSTIC, FLIP_CAB_SUB_2X12,      FLIP_DRIVE_BOOST, 40, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "BASS CAB",       FLIP_AMP_WARM,     FLIP_CAB_1X15,          FLIP_DRIVE_BOOST, 45, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "SUB BASS",       FLIP_AMP_JAZZ,     FLIP_CAB_2X15,          FLIP_DRIVE_BOOST, 42, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
+    { "FUNK CHOP",      FLIP_AMP_CLEAN,    FLIP_CAB_2X10,          FLIP_DRIVE_BOOST, 38, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "JAZZ BOX",       FLIP_AMP_JAZZ,     FLIP_CAB_1X12,          FLIP_DRIVE_BOOST, 20, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "ACOUSTIC WARM",  FLIP_AMP_ACOUSTIC, FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 18, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
+    { "NYLON TOUCH",    FLIP_AMP_ACOUSTIC, FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 16, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
+    { "PICKIN PORCH",   FLIP_AMP_TWEED,    FLIP_CAB_2X10,          FLIP_DRIVE_OD,    40, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
+    { "CHICKEN PICK",   FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 36, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "LOW RIDER",      FLIP_AMP_BLUES,    FLIP_CAB_4X10,          FLIP_DRIVE_OD,    52, FLIP_MOD_TREMOLO, FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
+    /* P61..P70 experimental / heavy */
+    { "FUZZ BOX",       FLIP_AMP_GRIT,     FLIP_CAB_SMALL_1X8,     FLIP_DRIVE_FUZZ,  75, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
+    { "BROKEN RADIO",   FLIP_AMP_GRIT,     FLIP_CAB_SMALL_1X8,     FLIP_DRIVE_DIST,  60, FLIP_MOD_FLANGER, FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
+    { "LO FI LOOP",     FLIP_AMP_WARM,     FLIP_CAB_SMALL_1X8,     FLIP_DRIVE_BOOST, 45, FLIP_MOD_TREMOLO, FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   2 },
+    { "DOOM ROOM",      FLIP_AMP_DOOM,     FLIP_CAB_2X15,          FLIP_DRIVE_FUZZ,  72, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    { "SLUDGE HAMMER",  FLIP_AMP_SLUDGE,   FLIP_CAB_SUB_2X12,      FLIP_DRIVE_FUZZ,  78, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_HALL,   2 },
+    { "THRASH LEAD",    FLIP_AMP_THRASH,   FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  84, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
+    { "TIGHT SOLO",     FLIP_AMP_TIGHT,    FLIP_CAB_MID_2X12,      FLIP_DRIVE_OD,    80, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_PLATE,  2 },
+    { "RECTO LEAD",     FLIP_AMP_RECTO,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_DIST,  80, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   2 },
+    { "SOLO BURN",      FLIP_AMP_SOLO,     FLIP_CAB_4X12,          FLIP_DRIVE_OD,    85, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "STACK BURN",     FLIP_AMP_STACK,    FLIP_CAB_VINTAGE_4X12,  FLIP_DRIVE_OD,    76, FLIP_MOD_PHASER,  FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
+    /* P71..P80 finale */
+    { "FIRST LIGHT",    FLIP_AMP_CLEAN,    FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 22, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   2 },
+    { "LAST TRAIN",     FLIP_AMP_EDGE,     FLIP_CAB_2X12,          FLIP_DRIVE_OD,    52, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
+    { "BLUE HOUR",      FLIP_AMP_BLUES,    FLIP_CAB_DARK_2X12,     FLIP_DRIVE_OD,    48, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
+    { "GOLDEN HOUR",    FLIP_AMP_CHIME,    FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 28, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "MIDNIGHT RIFF",  FLIP_AMP_STACK,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_OD,    66, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "HEAVY WEATHER",  FLIP_AMP_DOOM,     FLIP_CAB_1X15,          FLIP_DRIVE_FUZZ,  68, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
+    { "CLEAR SKY",      FLIP_AMP_ACOUSTIC, FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 20, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  2 },
+    { "ROUGH EDGE",     FLIP_AMP_GRIT,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    60, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
+    { "FINAL SOLO",     FLIP_AMP_SOLO,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_OD,    83, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "FLIPSIDE",       FLIP_AMP_LEAD,     FLIP_CAB_4X12,          FLIP_DRIVE_OD,    77, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+};
+
+static const char *factory_preset_name(uint8_t slot)
+{
+    static const char *legacy[4] = { "CLEAN", "CRUNCH", "HIGH GAIN", "LEAD" };
+    if (slot < 4) return legacy[slot];
+    if (slot < FLIP_FACTORY_PRESET_COUNT)
+        return factory_table[slot - 4].name;
+    return legacy[0];
+}
+
 static void make_factory_preset(uint8_t slot)
 {
     flip_fx_params_t p = base_params(); /* default voicing */
-    const char *name = "CLEAN";
-    switch (slot % FLIP_FACTORY_PRESET_COUNT) {
+    const char *name = factory_preset_name(slot);
+    if (slot >= 4 && slot < FLIP_FACTORY_PRESET_COUNT) {
+        /* P05..P80 from the table; levels/EQ derive from the
+         * slot so neighbouring presets never share a setup. */
+        const factory_entry_t *e = &factory_table[slot - 4];
+        static const uint16_t delay_times[8] = {
+            280, 320, 360, 380, 420, 460, 500, 540
+        };
+        p.amp_model = e->amp;
+        p.cab_model = e->cab;
+        p.drive_model = e->drive_model;
+        p.drive = e->drive;
+        p.gate = (uint8_t)(e->drive >= 65 ? 42 + slot % 18 :
+                           e->drive >= 45 ? 26 + slot % 14 :
+                                            12 + slot % 12);
+        p.comp = (uint8_t)(e->drive_model == FLIP_DRIVE_BOOST
+                               ? 38 + slot % 22
+                               : e->drive >= 70 ? 10 + slot % 10
+                                                : 18 + slot % 16);
+        p.bass = (uint8_t)(44 + (slot * 7) % 17);
+        p.mid = (uint8_t)(46 + (slot * 11) % 19);
+        p.treble = (uint8_t)(48 + (slot * 5) % 17);
+        p.eq_low = (uint8_t)(46 + (slot * 3) % 11);
+        p.eq_mid = (uint8_t)(46 + (slot * 7) % 11);
+        p.eq_high = (uint8_t)(46 + (slot * 13) % 11);
+        p.delay_model = e->delay_model;
+        p.delay_ms = delay_times[slot % 8];
+        p.delay_fb = (uint8_t)(26 + (slot * 7) % 28);
+        p.delay_mix = (uint8_t)(e->space == 0 ? 6 + slot % 7 :
+                                e->space == 1 ? 14 + slot % 12 :
+                                                26 + slot % 16);
+        p.reverb_model = e->reverb_model;
+        p.reverb_mix = (uint8_t)(e->space == 0 ? 8 + slot % 8 :
+                                 e->space == 1 ? 20 + slot % 14 :
+                                                 34 + slot % 18);
+        p.reverb_decay = (uint8_t)(38 + (slot * 9) % 40);
+        if (e->mod >= 0) {
+            p.enabled |= FLIP_FX_MOD;
+            p.mod_model = (uint8_t)e->mod;
+            p.mod_rate = (uint8_t)(22 + (slot * 13) % 45);
+            p.mod_depth = (uint8_t)(35 + (slot * 7) % 40);
+            p.mod_mix = (uint8_t)(28 + (slot * 11) % 30);
+        }
+        p.master = (uint8_t)(e->drive >= 75 ? 74 + slot % 7
+                                            : 78 + slot % 8);
+        current_preset.fx = p;
+        snprintf(current_preset.name, FLIP_PRESET_NAME_LEN, "%s", name);
+        return;
+    }
+    switch (slot) {
     case 0:
 
     p = base_params();
@@ -214,11 +380,7 @@ static void make_factory_preset(uint8_t slot)
         break;
     }
     current_preset.fx = p;
-    if (slot < FLIP_FACTORY_PRESET_COUNT)
-        snprintf(current_preset.name, FLIP_PRESET_NAME_LEN, "%s", name);
-    else
-        snprintf(current_preset.name, FLIP_PRESET_NAME_LEN,
-                 "USER %02u", (unsigned)slot + 1u);
+    snprintf(current_preset.name, FLIP_PRESET_NAME_LEN, "%s", name);
 }
 
 uint8_t flip_app_preset_count(void) { return FLIP_USER_PRESET_COUNT; }
@@ -611,6 +773,13 @@ void flip_app_init(void)
     expr_seen = false; expr_permille = 0; ir_stage_len = 0;
     pot_seen = false;
     pot_gain = 1000;
+    /* Battery gauge back to the honest default (ch9 UNVERIFIED,
+     * percent unknown) and USB audio rings/streaming cleared;
+     * a verified calibration is a hardware bring-up decision,
+     * never something init invents. */
+    flip_battery_reset();
+    flip_usb_audio_reset();
+    battery_seen = false;
     pot_last = 1000;
     overlay_visible = false;
     overlay_pct = 0;
@@ -659,6 +828,12 @@ void flip_app_process_block(const int16_t *in_l, const int16_t *in_r,
      * so bypassing the chain never silences the keyboard; master
      * mute and pot trim still apply. */
     flip_keys_audio(out_l, out_r, nframes);
+    /* USB playback (UAC1 EP3 backing track) mixes here, before
+     * master mute and the pot trim, so both govern it like the
+     * guitar. No-op unless the host selected the playback alt
+     * setting; silence frames on underrun are counted in the
+     * USB audio stats, never invented samples. */
+    flip_usb_audio_playback_mix(out_l, out_r, nframes);
     if (master_mute && out_l && out_r) {
         for (uint32_t i = 0; i < nframes; i++) out_l[i] = out_r[i] = 0;
     }
@@ -676,6 +851,10 @@ void flip_app_process_block(const int16_t *in_l, const int16_t *in_r,
                                   (int32_t)pot_gain) / 1000);
         }
     }
+    /* USB capture (UAC1 EP2) taps the final processed output,
+     * exactly what the phones/amp hear, pot trim included.
+     * No-op unless the host selected the capture alt setting. */
+    flip_usb_audio_capture_push(out_l, out_r, nframes);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1407,14 +1586,22 @@ static const char *drive_model_name(uint8_t m)
 static const char *amp_model_name(uint8_t m)
 {
     static const char *names[FLIP_AMP_MODEL_COUNT] = {
-        "CLEAN", "CRUNCH", "LEAD", "BRIT", "TWEED", "RECTO"
+        "CLEAN", "CRUNCH", "LEAD", "BRIT", "TWEED", "RECTO",
+        "CHIME", "WARM", "JAZZ", "SURF", "EDGE", "BLUES",
+        "STACK", "GRIT", "SLUDGE", "THRASH", "TIGHT", "DOOM",
+        "SOLO", "ACOUSTIC"
     };
     return names[m < FLIP_AMP_MODEL_COUNT ? m : 0];
 }
 static const char *cab_model_name(uint8_t m)
 {
     static const char *names[FLIP_CAB_MODEL_COUNT] = {
-        "2X12", "1X12", "4X12", "IR CUSTOM"
+        "2X12", "1X12", "4X12", "IR CUSTOM",
+        "1X10", "2X10", "4X10", "1X15", "2X15",
+        "OPEN 1X12", "OPEN 2X12", "CLOSED 2X12",
+        "VINTAGE 4X12", "MODERN 4X12", "BRIGHT 1X12",
+        "DARK 2X12", "SCOOP 4X12", "MID 2X12",
+        "SMALL 1X8", "SUB 2X12", "AIR 2X12"
     };
     return names[m < FLIP_CAB_MODEL_COUNT ? m : 0];
 }
@@ -2403,12 +2590,50 @@ static const char *ui_mode_label(ui_mode_t m)
     return labels[m];
 }
 
+/* Battery percent for UI rows: "--%" while the gauge is
+ * UNKNOWN (the shipped state: ch9 UNVERIFIED), else "NN%". */
+static void battery_value(char *buf, uint32_t cap)
+{
+    const flip_battery_status_t *b = flip_battery_status();
+    if (b->percent < 0)
+        snprintf(buf, cap, "--%%");
+    else
+        snprintf(buf, cap, "%d%%", b->percent);
+}
+/* Battery sub-line: the honest reason while unknown (with the
+ * raw ch9 count, the bring-up diagnostic), the state name once
+ * a verified calibration exists. */
+static void battery_sub(char *buf, uint32_t cap)
+{
+    const flip_battery_status_t *b = flip_battery_status();
+    if (b->percent < 0)
+        snprintf(buf, cap, "ch9 unverified raw %u",
+                 (unsigned)b->raw_filtered);
+    else
+        snprintf(buf, cap, "%s", flip_battery_state_name(b->state));
+}
+
+/* USB row value: OFF (no host), WAIT (attached, unconfigured),
+ * MIDI (configured, editor live), AUDIO (a UAC direction is
+ * streaming right now). */
+static const char *usb_value(void)
+{
+    if (flip_usb_audio_capture_streaming() ||
+        flip_usb_audio_playback_streaming())
+        return "AUDIO";
+    return flip_hal_usb_state() == FLIP_USB_CONFIGURED ? "MIDI" :
+           flip_hal_usb_state() == FLIP_USB_ATTACHED ? "WAIT" :
+                                                       "OFF";
+}
+
 /* Status bar (mockup): BT/USB icons, center alerts, battery.
  * Honest states: no BT stack yet, so its icon renders OFF; the
  * USB icon follows the real device state (teal only once a host
- * configured the MIDI endpoints, slashed otherwise); battery
- * channel ch9 is UNVERIFIED, so the shell stays empty with
- * "--%" - never an invented percent. */
+ * configured the endpoints, slashed otherwise); battery channel
+ * ch9 is UNVERIFIED, so the shell stays empty with "--%" -
+ * never an invented percent. With a verified calibration
+ * (simulated in tests today) the shell fills to the percent:
+ * teal NORMAL/FULL, amber LOW/CRITICAL (palette has no red). */
 static void render_statusbar(void)
 {
     ui_icon_bt(12, 10, UI_COL_ICONOFF, true);
@@ -2432,13 +2657,30 @@ static void render_statusbar(void)
         ui_text((FB_W - w) / 2, ui_cap_baseline(&FONT_PLEX500_9, 8, 16),
                 &FONT_PLEX500_9, alerts, UI_COL_AMBER, 0);
     }
-    /* Battery: "--%" + empty shell + nub (mockup geometry). */
-    int shell_x = 228 - 4 - 3 - 22;
-    int pw = ui_text_w(&FONT_PLEX500_10, "--%", 0);
-    ui_text(shell_x - 4 - pw, ui_cap_baseline(&FONT_PLEX500_10, 8, 16),
-            &FONT_PLEX500_10, "--%", UI_COL_DIM, 0);
-    ui_rrect_outline(shell_x, 11, 22, 10, 2, UI_COL_DIM);
-    ui_rect(shell_x + 23, 14, 2, 4, UI_COL_DIM);
+    /* Battery: percent + shell + nub (mockup geometry). */
+    {
+        const flip_battery_status_t *b = flip_battery_status();
+        char pct[8];
+        battery_value(pct, sizeof(pct));
+        flip_color_t bc = UI_COL_DIM;
+        if (b->state == FLIP_BATTERY_LOW ||
+            b->state == FLIP_BATTERY_CRITICAL)
+            bc = UI_COL_AMBER;
+        else if (b->percent >= 0)
+            bc = UI_COL_TEAL;
+        int shell_x = 228 - 4 - 3 - 22;
+        int pw = ui_text_w(&FONT_PLEX500_10, pct, 0);
+        ui_text(shell_x - 4 - pw,
+                ui_cap_baseline(&FONT_PLEX500_10, 8, 16),
+                &FONT_PLEX500_10, pct, bc, 0);
+        ui_rrect_outline(shell_x, 11, 22, 10, 2, UI_COL_DIM);
+        ui_rect(shell_x + 23, 14, 2, 4, UI_COL_DIM);
+        if (b->percent > 0) {
+            int fill = (20 * b->percent) / 100;
+            if (fill < 2) fill = 2; /* visible sliver when low */
+            ui_rect(shell_x + 1, 12, fill, 8, bc);
+        }
+    }
     ui_rect(12, 23, FB_W - 24, 1, UI_COL_LINE); /* hairline */
 }
 
@@ -2840,14 +3082,11 @@ static void render_chain(void)
 }
 
 /* Preset slot name/sub without loading it: saved record name
- * from the bank, else the factory fallback the loader would
- * use (voicing name < P05, "USER NN" after). */
+ * from the bank, else the factory preset the loader would use
+ * (all 80 slots have a factory voicing). */
 static bool preset_slot_info(uint8_t slot, char *name, size_t cap,
                              const char **sub)
 {
-    static const char *voicing[FLIP_FACTORY_PRESET_COUNT] = {
-        "CLEAN", "CRUNCH", "HIGH GAIN", "LEAD"
-    };
     if (bank_open &&
         flip_bank_read(&bank, slot, serial_buf,
                        sizeof(serial_buf)) == FLIP_PRESET_SERIAL_SIZE &&
@@ -2857,17 +3096,8 @@ static bool preset_slot_info(uint8_t slot, char *name, size_t cap,
         *sub = "Saved";
         return true;
     }
-    if (slot < FLIP_FACTORY_PRESET_COUNT) {
-        snprintf(name, cap, "%s", voicing[slot]);
-        *sub = "Factory";
-    } else {
-        static const char *empty_sub[FLIP_FACTORY_PRESET_COUNT] = {
-            "Empty, clean voicing", "Empty, crunch voicing",
-            "Empty, high gain voicing", "Empty, lead voicing"
-        };
-        snprintf(name, cap, "USER %02u", (unsigned)slot + 1u);
-        *sub = empty_sub[slot % FLIP_FACTORY_PRESET_COUNT];
-    }
+    snprintf(name, cap, "%s", factory_preset_name(slot));
+    *sub = "Factory";
     return false;
 }
 
@@ -2922,7 +3152,14 @@ static void render_model(void)
     static const char *amp_desc[FLIP_AMP_MODEL_COUNT] = {
         "Clean headroom", "Edge-of-breakup crunch",
         "Forward-mid lead", "Upper-mid bite",
-        "Warm low-mid sag", "Scooped high gain"
+        "Warm low-mid sag", "Scooped high gain",
+        "Bright chime clean", "Round warm clean",
+        "Dark mellow clean", "Bright scooped clean",
+        "Touch-sensitive edge", "Loose low-mid blues",
+        "Classic rock stack", "Raw garage grit",
+        "Thick fuzzy sludge", "Tight scooped thrash",
+        "Modern tight gain", "Huge slow doom",
+        "Singing solo lead", "Flat bright acoustic"
     };
     static const char *mod_desc[FLIP_MOD_MODEL_COUNT] = {
         "Stereo detune sweep", "Allpass phase sweep",
@@ -2930,7 +3167,14 @@ static void render_model(void)
     };
     static const char *cab_desc[FLIP_CAB_MODEL_COUNT] = {
         "Balanced 2x12 FIR", "Dark tight 1x12 FIR",
-        "Bright deep 4x12 FIR", "User IR, editor loaded"
+        "Bright deep 4x12 FIR", "User IR, editor loaded",
+        "Boxy small 1x10", "Punchy 2x10", "Round 4x10",
+        "Deep dark 1x15", "Huge low 2x15",
+        "Airy open 1x12", "Wide open 2x12",
+        "Focused closed 2x12", "Warm vintage 4x12",
+        "Tight modern 4x12", "Bright 1x12",
+        "Dark 2x12", "Scooped 4x12", "Forward-mid 2x12",
+        "Lo-fi small 1x8", "Sub-heavy 2x12", "Airy bright 2x12"
     };
     static const char *block_desc[9] = {
         "Threshold noise gate", "Level compressor", "",
@@ -2951,9 +3195,16 @@ static void render_model(void)
     bool on = model_block >= 8 ||
               (preset->fx.enabled & block_info[model_block].bit) != 0;
     int row_h = n >= 6 ? 25 : n >= 4 ? 34 : n == 3 ? 44 : 64;
+    /* Long lists (20 amps, 21 cabs) scroll in a 5-row window
+     * that follows the selection; short lists show whole. */
+    int visible = n > 6 ? 5 : n;
+    int start = (int)ui_stub.model_sel - 2;
+    if (start > n - visible) start = n - visible;
+    if (start < 0) start = 0;
     ui_rect(12, LIST_TOP, FB_W - 24, 1, UI_COL_LINE);
-    for (int i = 0; i < n; i++) {
-        int y = LIST_TOP + i * row_h;
+    for (int row = 0; row < visible; row++) {
+        int i = start + row;
+        int y = LIST_TOP + row * row_h;
         bool sel = i == ui_stub.model_sel;
         bool active = i == model_current(model_block);
         ui_row_bg(y, row_h, sel);
@@ -2975,13 +3226,21 @@ static void render_model(void)
                           UI_COL_TEAL);
     }
     /* Params summary + block state, mockup .model-params. */
-    int y = LIST_TOP + n * row_h + 8;
+    int y = LIST_TOP + visible * row_h + 8;
     int8_t primary = model_block < 8
         ? block_info[model_block].primary : FLIP_PARAM_MASTER;
-    if (primary >= 0)
+    if (primary >= 0 && n > visible)
+        snprintf(buf, sizeof(buf), "%s %d  %d/%d",
+                 flip_app_param_name((uint8_t)primary),
+                 flip_app_param_value((uint8_t)primary),
+                 (int)ui_stub.model_sel + 1, n);
+    else if (primary >= 0)
         snprintf(buf, sizeof(buf), "%s %d",
                  flip_app_param_name((uint8_t)primary),
                  flip_app_param_value((uint8_t)primary));
+    else if (n > visible)
+        snprintf(buf, sizeof(buf), "Model %d/%d",
+                 (int)ui_stub.model_sel + 1, n);
     else
         snprintf(buf, sizeof(buf), "No editable parameter yet");
     ui_text(12, y + 9, &FONT_PLEX500_9, buf, UI_COL_DIM, 0);
@@ -3314,12 +3573,14 @@ static void render_settings(void)
         "Input gain, 50 = unity", "3-band EQ, 50 = flat",
         "3-band EQ, 50 = flat", "3-band EQ, 50 = flat",
         "Delay feedback amount", "Reverb decay amount",
-        "No BT stack yet", "USB-MIDI editor",
+        "No BT stack yet", "USB-MIDI + audio",
         "Channel ch9 unverified"
     };
     static const char *output_names[] = { "PHONES", "AMP", "MIXER" };
     const flip_fx_params_t *fx = &current_preset.fx;
     char value[24];
+    char batt_sub[32];
+    battery_sub(batt_sub, sizeof(batt_sub));
     int start = (int)ui_stub.settings_sel - 2;
     if (start > FLIP_SETTINGS_COUNT - 6)
         start = FLIP_SETTINGS_COUNT - 6;
@@ -3350,18 +3611,16 @@ static void render_settings(void)
         case 9: snprintf(value, sizeof(value), "%u",
                          fx->reverb_decay); break;
         case 11: snprintf(value, sizeof(value), "%s",
-                    flip_hal_usb_state() == FLIP_USB_CONFIGURED
-                        ? "MIDI" :
-                    flip_hal_usb_state() == FLIP_USB_ATTACHED
-                        ? "WAIT" : "OFF");
+                          usb_value());
             break;
-        case 12: snprintf(value, sizeof(value), "--%%"); break;
+        case 12: battery_value(value, sizeof(value)); break;
         default: snprintf(value, sizeof(value), "OFF"); break;
         }
         ui_row_bg(y, 27, sel);
         ui_text(18, y + 14, &FONT_ARCH500_11, names[i],
                 sel ? UI_COL_CYAN : UI_COL_INK, 0);
-        ui_text(18, y + 24, &FONT_ARCH400_9, subs[i], UI_COL_DIM, 0);
+        ui_text(18, y + 24, &FONT_ARCH400_9,
+                i == 12 ? batt_sub : subs[i], UI_COL_DIM, 0);
         int vw = ui_text_w(&FONT_PLEX500_12, value, 0);
         int vbase = ui_cap_baseline(&FONT_PLEX500_12, y, 27);
         ui_text(228 - vw, vbase, &FONT_PLEX500_12, value,
@@ -3614,9 +3873,7 @@ static void render_info_rows(const char *const *names,
 }
 static const char *usb_state_name(void)
 {
-    return flip_hal_usb_state() == FLIP_USB_CONFIGURED ? "MIDI" :
-           flip_hal_usb_state() == FLIP_USB_ATTACHED ? "WAIT" :
-                                                       "OFF";
+    return usb_value();
 }
 static void render_connect(void)
 {
@@ -3628,7 +3885,7 @@ static void render_connect(void)
         "No chip stack yet", "Decoder, virtual peer",
         "Chocolate Plus CC20", "Chocolate Plus CC21",
         "Chocolate Plus CC22", "Chocolate Plus CC23",
-        "Pedal to parameter", "USB-MIDI editor",
+        "Pedal to parameter", "USB-MIDI + audio",
         "Packets / malformed"
     };
     char values[FLIP_CONNECT_COUNT][20];
@@ -3661,9 +3918,11 @@ static void render_system(void)
     static const char *subs_fixed[FLIP_SYSTEM_COUNT] = {
         "FLIPSIDE build", "", "", "Channel ch9 unverified",
         "No chip write proven", "Editor chunked records",
-        "Decoder only, no stack", "USB-MIDI editor"
+        "Decoder only, no stack", "USB-MIDI + audio"
     };
     char bank_sub[32];
+    char batt_sub[32];
+    battery_sub(batt_sub, sizeof(batt_sub));
     const char *subs_p[FLIP_SYSTEM_COUNT];
     char values[FLIP_SYSTEM_COUNT][20];
     for (int i = 0; i < FLIP_SYSTEM_COUNT; i++)
@@ -3678,11 +3937,12 @@ static void render_system(void)
         snprintf(bank_sub, sizeof(bank_sub),
                  "Factory presets only");
     subs_p[2] = bank_sub;
+    subs_p[3] = batt_sub;
     snprintf(values[0], 20, "%s", FLIP_GIT_HASH);
     snprintf(values[1], 20, "P%02u/%02u", flip_preset_slot + 1,
              FLIP_USER_PRESET_COUNT);
     snprintf(values[2], 20, "%s", bank_open ? "OPEN" : "CLOSED");
-    snprintf(values[3], 20, "--%%");
+    battery_value(values[3], 20);
     snprintf(values[4], 20, "LOCKED");
     snprintf(values[5], 20, "READY");
     snprintf(values[6], 20, "UNVERIFIED");
@@ -3741,6 +4001,20 @@ int flip_app_main_iter(void)
      * samples update the stored reading silently; a move of more
      * than the deadband from the accepted gain updates the gain
      * and shows the overlay (percent = permille / 10). */
+    /* Battery gauge: sample the ch9 slot at 4 Hz. With the
+     * shipped unverified calibration this only tracks the raw
+     * count for the SYSTEM diagnostic; the percent stays
+     * unknown ("--%") until hardware confirms the channel and
+     * divider (flip_battery.h). */
+    {
+        uint32_t now = flip_hal_ms();
+        if (!battery_seen ||
+            (uint32_t)(now - battery_last_ms) >= 250u) {
+            battery_seen = true;
+            battery_last_ms = now;
+            flip_battery_feed((int32_t)flip_hal_read_adc(3));
+        }
+    }
     uint32_t pot = flip_hal_read_volume_pct();
     if (pot > 1000u) pot = 1000u;
     pot_last = pot;
@@ -3780,7 +4054,23 @@ int flip_app_main_iter(void)
             overlay_visible = false;
     }
 
-    flip_app_render_ui();
+    /* While USB audio streams, isochronous frames have a 1 ms
+     * deadline and no retry, but a full UI render blocks the
+     * main loop (and therefore the USB poll) far longer. Input
+     * above still runs every iteration; only the render is
+     * throttled to 5 fps while streaming, with an immediate
+     * render on any input activity so the panel stays honest.
+     * Not streaming: render every iteration, as before. */
+    {
+        bool streaming = flip_usb_audio_capture_streaming() ||
+                         flip_usb_audio_playback_streaming();
+        uint32_t now = flip_hal_ms();
+        if (!streaming || buttons != 0 || enc != 0 ||
+            (uint32_t)(now - last_render_ms) >= 200u) {
+            flip_app_render_ui();
+            last_render_ms = now;
+        }
+    }
     flip_hal_wdt_feed();
     return 0;
 }

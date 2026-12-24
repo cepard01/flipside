@@ -16,8 +16,14 @@
  * once a second, and the pull-up is asserted at first poll.
  *
  * Poll-driven from the HAL main loop (never the audio ISR):
- * EP0 standard requests, EP1 bulk MIDI both ways. Editor SysEx /
- * CC / PC dispatch lives in app/flip_usb_midi.c.
+ * EP0 standard requests, EP1 bulk MIDI both ways, EP2/EP3
+ * isochronous UAC1 audio (capture/playback, alt-setting gated).
+ * Editor SysEx / CC / PC dispatch lives in app/flip_usb_midi.c,
+ * the audio rings in app/flip_usb_audio.c. Isochronous packets
+ * arrive/leave every 1 ms frame with no handshake to retry, so
+ * while streaming the HAL also polls from the LCD blit (per row)
+ * and flip_hal_usb_needs_service() stays true; a missed frame
+ * is counted by the ring under/overrun stats, never hidden.
  *
  * License: GPL-3.0-only (see LICENSE); PA-MOD register facts as
  * above (pendel-bsp MPL-2.0, attribution in docs/hal-status.md).
@@ -31,8 +37,8 @@
 #define USB_CON1    REG32(0x11804u)
 #define USB_EP_CNT(n)  REG32(0x11808u + 4u * (n))   /* n = 0..3 */
 #define USB_EP0_ADR    REG32(0x11818u)
-#define USB_EP1_TADR   REG32(0x1181Cu)
-#define USB_EP1_RADR   REG32(0x11820u)
+#define USB_EP_TADR(n) REG32(0x1181Cu + 8u * ((n) - 1u)) /* n=1..3 */
+#define USB_EP_RADR(n) REG32(0x11820u + 8u * ((n) - 1u))
 #define USB_IO_CON0    REG32(0x51000u)
 #define USB_PULLUP     (1u << 6)
 
@@ -59,6 +65,8 @@ enum {
 #define RXCSR_RXRDY  0x01u
 #define RXCSR_FLUSH  0x10u
 #define RXCSR_STALL  0x20u
+/* TXCSR2 / RXCSR2 bit 6: isochronous endpoint (classic MUSB). */
+#define CSR2_ISO     0x40u
 /* INTRUSB bits */
 #define INTRUSB_SUSPEND 0x01u
 #define INTRUSB_RESUME  0x02u
@@ -67,11 +75,24 @@ enum {
 static uint8_t ep0_buf[64] __attribute__((aligned(32)));
 static uint8_t ep1_tx_buf[64] __attribute__((aligned(32)));
 static uint8_t ep1_rx_buf[64] __attribute__((aligned(32)));
+static uint8_t ep2_tx_buf[FLIP_USB_AUDIO_MAX_PACKET]
+    __attribute__((aligned(32)));
+static uint8_t ep3_rx_buf[FLIP_USB_AUDIO_MAX_PACKET]
+    __attribute__((aligned(32)));
 
 static bool regs_ready;       /* window/pull-up programmed once */
+/* SIE index register is shared state: the main-loop poll and
+ * the audio-ISR audio service must never interleave SIE
+ * accesses. The ISR preempts the poll, so a plain flag is
+ * enough: the poll sets it for its whole body, the ISR skips
+ * its service while it is set (the poll in progress services
+ * the audio endpoints itself), and while the ISR runs the poll
+ * cannot run at all. */
+static volatile bool sie_busy;
 static bool sie_present;      /* SIE answered the last access */
 static uint32_t next_probe_ms;
-static uint8_t configuration; /* 0 = unconfigured, 1 = MIDI live */
+static uint8_t configuration; /* 0 = unconfigured, 1 = live */
+static uint8_t alt_setting[FLIP_USB_INTERFACE_COUNT];
 static bool suspended;
 static uint32_t last_activity_ms;
 
@@ -83,8 +104,8 @@ static bool ep0_zlp;         /* owe a zero-length packet */
 static int16_t pending_addr;  /* SET_ADDRESS after status stage */
 static int16_t pending_config;
 
-/* EP1 state */
-static bool halt_in, halt_out;
+/* Endpoint halt bookkeeping (MIDI pair + audio pair) */
+static bool halt_in, halt_out, halt_audio_in, halt_audio_out;
 #define TX_QUEUE_PACKETS 64u
 static uint8_t tx_queue[TX_QUEUE_PACKETS][4];
 static uint8_t tx_head, tx_tail; /* ring, head = next to send */
@@ -140,6 +161,93 @@ static void ep1_tx_service(void)
     (void)sie_write(S_CSR0, TXCSR_TXRDY);
 }
 
+/* ---- EP2/EP3 isochronous audio ---------------------------------- */
+
+/* Program one endpoint's shape in the SIE. EP1 bulk MIDI 64 B,
+ * EP2 iso IN / EP3 iso OUT at the advertised audio maximum. */
+static void ep_program(uint8_t ep)
+{
+    (void)sie_index(ep);
+    if (ep == 1) {
+        (void)sie_write(S_TXMAXP, 64);
+        (void)sie_write(S_RXMAXP, 64);
+        (void)sie_write(S_TXCSR2, 0);    /* bulk */
+        (void)sie_write(S_RXCSR2, 0);
+    } else if (ep == 2) {
+        (void)sie_write(S_TXMAXP, FLIP_USB_AUDIO_MAX_PACKET);
+        (void)sie_write(S_TXCSR2, CSR2_ISO);
+    } else if (ep == 3) {
+        (void)sie_write(S_RXMAXP, FLIP_USB_AUDIO_MAX_PACKET);
+        (void)sie_write(S_RXCSR2, CSR2_ISO);
+    }
+    (void)sie_write(S_CSR0, TXCSR_FLUSH);
+    (void)sie_write(S_RXCSR1, RXCSR_FLUSH);
+}
+static void eps_program(void)
+{
+    ep_program(1);
+    ep_program(2);
+    ep_program(3);
+}
+
+/* Queue the next capture packet whenever EP2 is free. Called on
+ * every poll while streaming (main loop + LCD-blit rows): the
+ * host takes one packet per 1 ms frame and never retries, so a
+ * late queue is a zero-length frame at the host, accounted in
+ * the capture underrun stats on the next packet we do send. */
+static void ep2_tx_service(void)
+{
+    if (!configuration || halt_audio_in ||
+        alt_setting[FLIP_USB_IF_CAPTURE] != 1)
+        return;
+    uint8_t csr;
+    if (!sie_index(2) || !sie_read(S_CSR0, &csr)) return;
+    if (csr & TXCSR_TXRDY) return; /* host has not taken it yet */
+    uint16_t n = flip_usb_audio_capture_packet(
+        ep2_tx_buf, (uint16_t)sizeof(ep2_tx_buf));
+    if (n == 0) return;
+    USB_EP_CNT(2) = n;
+    (void)sie_write(S_CSR0, TXCSR_TXRDY);
+}
+
+/* Take the playback packet EP3 is holding, if any. Isochronous
+ * OUT has no handshake: if we are late the host's next packet
+ * overwrites/loses this one, which the playback underrun stats
+ * surface as silence frames in the mix. */
+static void ep3_rx_service(void)
+{
+    if (!configuration || halt_audio_out ||
+        alt_setting[FLIP_USB_IF_PLAYBACK] != 1)
+        return;
+    uint8_t csr;
+    if (!sie_index(3) || !sie_read(S_RXCSR1, &csr)) return;
+    if (!(csr & RXCSR_RXRDY)) return;
+    uint8_t lo, hi;
+    if (!sie_read(S_COUNT0, &lo) || !sie_read(S_RXCOUNT2, &hi))
+        return;
+    uint32_t n = (uint32_t)lo | ((uint32_t)hi << 8);
+    if (n > sizeof(ep3_rx_buf)) n = sizeof(ep3_rx_buf);
+    flip_usb_audio_playback_packet(ep3_rx_buf, (uint16_t)n);
+    (void)sie_write(S_RXCSR1, 0); /* packet taken */
+}
+
+/* Alt settings -> streaming state, one place. */
+static void apply_alt_settings(void)
+{
+    flip_usb_audio_set_streaming(
+        configuration &&
+            alt_setting[FLIP_USB_IF_CAPTURE] == 1,
+        configuration &&
+            alt_setting[FLIP_USB_IF_PLAYBACK] == 1);
+}
+static void reset_alt_settings(void)
+{
+    for (uint32_t i = 0; i < FLIP_USB_INTERFACE_COUNT; i++)
+        alt_setting[i] = 0;
+    halt_audio_in = halt_audio_out = false;
+    apply_alt_settings();
+}
+
 /* ---- EP0 standard requests -------------------------------------- */
 
 static void ep0_send_chunk(uint8_t serviced)
@@ -191,11 +299,11 @@ static void apply_pending(void)
         halt_in = halt_out = false;
         tx_head = tx_tail = 0;
         flip_usb_midi_reset();
-        if (configuration) {
-            (void)sie_index(1);
-            (void)sie_write(S_CSR0, TXCSR_FLUSH);
-            (void)sie_write(S_RXCSR1, RXCSR_FLUSH);
-        }
+        /* SET_CONFIGURATION resets every interface to alt 0:
+         * audio streaming stops until the host selects alt 1. */
+        reset_alt_settings();
+        if (configuration)
+            eps_program();
     }
 }
 
@@ -239,13 +347,29 @@ static void ep0_setup(const uint8_t s[8])
     }
     if (type == 0x81 && req == 10) {         /* GET_INTERFACE */
         static uint8_t alt;
-        if (index > 1u) { ep0_stall(); return; }
-        alt = 0;
+        if (index >= FLIP_USB_INTERFACE_COUNT) {
+            ep0_stall(); return;
+        }
+        alt = alt_setting[index];
         ep0_reply(&alt, 1, want);
         return;
     }
     if (type == 0x01 && req == 11 && want == 0) { /* SET_INTERFACE */
-        if (index > 1u || value != 0u) { ep0_stall(); return; }
+        /* Audio streaming interfaces have alt 0 (idle) and
+         * alt 1 (streaming); control/MIDI have alt 0 only. */
+        bool streaming_if = index == FLIP_USB_IF_CAPTURE ||
+                            index == FLIP_USB_IF_PLAYBACK;
+        if (index >= FLIP_USB_INTERFACE_COUNT ||
+            value > (streaming_if ? 1u : 0u) || !configuration) {
+            ep0_stall(); return;
+        }
+        alt_setting[index] = (uint8_t)value;
+        apply_alt_settings();
+        /* Fresh alt 1: flush any packet the SIE still holds
+         * from a previous stream so it cannot leak into this
+         * one; the rings were already cleared by the toggle. */
+        if (value == 1u)
+            ep_program(index == FLIP_USB_IF_CAPTURE ? 2 : 3);
         ep0_no_data();
         return;
     }
@@ -256,8 +380,13 @@ static void ep0_setup(const uint8_t s[8])
             if (index == FLIP_USB_EP_MIDI_IN) status[0] = halt_in ? 1 : 0;
             else if (index == FLIP_USB_EP_MIDI_OUT)
                 status[0] = halt_out ? 1 : 0;
+            else if (index == FLIP_USB_EP_AUDIO_IN)
+                status[0] = halt_audio_in ? 1 : 0;
+            else if (index == FLIP_USB_EP_AUDIO_OUT)
+                status[0] = halt_audio_out ? 1 : 0;
             else if (index != 0u) { ep0_stall(); return; }
-        } else if (type == 0x81 && index > 1u) {
+        } else if (type == 0x81 &&
+                   index >= FLIP_USB_INTERFACE_COUNT) {
             ep0_stall(); return;
         }
         ep0_reply(status, 2, want);
@@ -273,6 +402,14 @@ static void ep0_setup(const uint8_t s[8])
         } else if (index == FLIP_USB_EP_MIDI_OUT) {
             halt_out = set;
             (void)sie_index(1);
+            (void)sie_write(S_RXCSR1, set ? RXCSR_STALL : RXCSR_FLUSH);
+        } else if (index == FLIP_USB_EP_AUDIO_IN) {
+            halt_audio_in = set;
+            (void)sie_index(2);
+            (void)sie_write(S_CSR0, set ? TXCSR_STALL : TXCSR_FLUSH);
+        } else if (index == FLIP_USB_EP_AUDIO_OUT) {
+            halt_audio_out = set;
+            (void)sie_index(3);
             (void)sie_write(S_RXCSR1, set ? RXCSR_STALL : RXCSR_FLUSH);
         } else if (index != 0u) {
             ep0_stall(); return;
@@ -337,10 +474,14 @@ static void ep1_rx_service(uint8_t intrrx)
 static void usb_regs_init(void)
 {
     USB_EP0_ADR = (uint32_t)(uintptr_t)ep0_buf;
-    USB_EP1_TADR = (uint32_t)(uintptr_t)ep1_tx_buf;
-    USB_EP1_RADR = (uint32_t)(uintptr_t)ep1_rx_buf;
+    USB_EP_TADR(1) = (uint32_t)(uintptr_t)ep1_tx_buf;
+    USB_EP_RADR(1) = (uint32_t)(uintptr_t)ep1_rx_buf;
+    USB_EP_TADR(2) = (uint32_t)(uintptr_t)ep2_tx_buf;
+    USB_EP_RADR(3) = (uint32_t)(uintptr_t)ep3_rx_buf;
     USB_EP_CNT(0) = 0;
     USB_EP_CNT(1) = 0;
+    USB_EP_CNT(2) = 0;
+    USB_EP_CNT(3) = 0;
     USB_CON0 = 1u | 4u; /* on, SIE out of reset, endpoint DMA on */
     USB_IO_CON0 |= USB_PULLUP;
     regs_ready = true;
@@ -359,6 +500,7 @@ static bool usb_sie_init(void)
     halt_in = halt_out = false;
     tx_head = tx_tail = 0;
     flip_usb_midi_reset();
+    reset_alt_settings();
     (void)sie_write(S_FADDR, 0);
     (void)sie_write(S_POWER, 0);
     (void)sie_write(S_INTRTX1E, 0);  /* poll-driven, no USB IRQ */
@@ -366,13 +508,7 @@ static bool usb_sie_init(void)
     (void)sie_write(S_INTRUSBE, 0);
     (void)sie_index(0);
     (void)sie_write(S_CSR0, CSR0_SERVICED_RX | CSR0_SERVICED_SETUPEND);
-    (void)sie_index(1);
-    (void)sie_write(S_TXMAXP, 64);
-    (void)sie_write(S_RXMAXP, 64);
-    (void)sie_write(S_TXCSR2, 0);    /* bulk, not isochronous */
-    (void)sie_write(S_RXCSR2, 0);
-    (void)sie_write(S_CSR0, TXCSR_FLUSH);
-    (void)sie_write(S_RXCSR1, RXCSR_FLUSH);
+    eps_program();
     last_activity_ms = flip_hal_ms();
     return sie_present;
 }
@@ -389,6 +525,12 @@ bool flip_hal_usb_needs_service(void)
     if (tx_pending() || ep0_len > 0 || ep0_zlp ||
         pending_addr >= 0 || pending_config >= 0)
         return true;
+    /* Isochronous audio has a 1 ms deadline and no retry:
+     * while either direction streams, the service window (and
+     * the LCD-blit row polls) must keep the endpoints fed. */
+    if (flip_usb_audio_capture_streaming() ||
+        flip_usb_audio_playback_streaming())
+        return true;
     /* Keep servicing while the host is active (enumeration or an
      * editor session: control steps then take ~1 ms each instead
      * of one per UI render), but a dumb charger or an idle host
@@ -396,7 +538,7 @@ bool flip_hal_usb_needs_service(void)
     return (uint32_t)(flip_hal_ms() - last_activity_ms) < 2000u;
 }
 
-void flip_hal_usb_poll(void)
+static void usb_poll_inner(void)
 {
     if (!regs_ready) usb_regs_init();
     if (!sie_present) {
@@ -416,14 +558,12 @@ void flip_hal_usb_poll(void)
         halt_in = halt_out = false;
         tx_head = tx_tail = 0;
         flip_usb_midi_reset();
+        reset_alt_settings();
         last_activity_ms = flip_hal_ms();
         /* SIE reset cleared endpoint config in the model/hardware
-         * alike: reprogram EP1 shape before the host configures. */
-        (void)sie_index(1);
-        (void)sie_write(S_TXMAXP, 64);
-        (void)sie_write(S_RXMAXP, 64);
-        (void)sie_write(S_TXCSR2, 0);
-        (void)sie_write(S_RXCSR2, 0);
+         * alike: reprogram endpoint shapes before the host
+         * configures. */
+        eps_program();
     }
     if (intrusb & INTRUSB_SUSPEND) suspended = true;
     if (intrusb & INTRUSB_RESUME) suspended = false;
@@ -433,6 +573,41 @@ void flip_hal_usb_poll(void)
     ep0_service(intrtx);
     ep1_rx_service(intrrx);
     ep1_tx_service();
+    ep3_rx_service();
+    ep2_tx_service();
+}
+
+void flip_hal_usb_poll(void)
+{
+    if (sie_busy) return;
+    sie_busy = true;
+    usb_poll_inner();
+    sie_busy = false;
+}
+
+/* Audio-ISR service for the isochronous endpoints, called from
+ * hal_jieli.c at each 64-frame half before the DSP blocks run
+ * (fresh playback samples mix into this half; the capture
+ * packet queued here carries earlier blocks). The main loop
+ * alone cannot meet the 1 ms iso deadline: the DSP ISR leaves
+ * it only bursts between halves, and a UI render blocks it for
+ * tens of ms (measured in the emulator: ~1/3 of frames empty
+ * with main-loop-only service). Bounded work: two endpoint
+ * checks plus at most one packet copy each way. Skips while
+ * the main poll holds the SIE (that poll services EP2/EP3
+ * itself). Hardware SIE timing in ISR context is UNVERIFIED. */
+void flip_usb_jieli_audio_service(void);
+void flip_usb_jieli_audio_service(void)
+{
+    if (!sie_present || !configuration || suspended || sie_busy)
+        return;
+    if (!flip_usb_audio_capture_streaming() &&
+        !flip_usb_audio_playback_streaming())
+        return;
+    sie_busy = true;
+    ep3_rx_service();
+    ep2_tx_service();
+    sie_busy = false;
 }
 
 void flip_usb_jieli_stop(void);
@@ -446,4 +621,5 @@ void flip_usb_jieli_stop(void)
     regs_ready = false;
     sie_present = false;
     configuration = 0;
+    reset_alt_settings();
 }

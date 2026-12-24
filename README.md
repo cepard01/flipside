@@ -4,7 +4,7 @@
   <img alt="License GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-22D3EE">
   <img alt="Platform AC791N" src="https://img.shields.io/badge/platform-JieLi%20AC791N-2DD4BF">
   <img alt="Status emulator-proven" src="https://img.shields.io/badge/status-emulator--proven%2C%20not%20flashed-F59E0B">
-  <img alt="Stock coverage" src="https://img.shields.io/badge/stock%20coverage-~62%25-22D3EE">
+  <img alt="Stock coverage" src="https://img.shields.io/badge/stock%20coverage-~74%25-22D3EE">
 </p>
 
 # FLIPSIDE
@@ -27,20 +27,20 @@ not plans. Full detail: [`firmware/docs/parity-map.md`](firmware/docs/parity-map
 
 | Category | Stock | FLIPSIDE | Coverage |
 |---|---|---|---:|
-| Presets | 80 slots, 80 factory | 80 slots (P01–P80), 4 factory voicings, save/rename/backup | **70%** |
+| Presets | 80 slots, 80 factory | 80 slots (P01–P80), 80 original factory voicings, save/rename/backup | **95%** |
 | Blocks | 8 blocks, reorderable | GATE COMP DRIVE AMP MOD CAB DLY REV, pre-tails reorder | **90%** |
-| Amp models | 20 | 6 AMP + 4 DRIVE, original voicings | **40%** |
-| Cab sims / IR | 20 + user IR | 3 cabs + user IR ≤128 taps (RAM only) | **35%** |
+| Amp models | 20 | 20 AMP + 4 DRIVE, original voicings (not stock clones) | **75%** |
+| Cab sims / IR | 20 + user IR | 20 cabs + user IR ≤128 taps (RAM only) | **75%** |
 | MOD / DLY / REV | full sets | 4 + 4 + 4 models, stereo MOD | **80%** |
 | Tuner / metronome / looper | tuner | tuner + metronome + 3 s looper w/ overdub/reverse | **100%** |
 | UI | 240×240 panel UI | 16 screens, signal-chain HOME, dialogs, rename | **90%** |
-| USB | MIDI + audio + editor | USB-MIDI + editor SysEx; **no USB audio** | **60%** |
-| Bluetooth | BLE control + audio | BLE-MIDI decoder only; **radio UNVERIFIED, no BT audio** | **25%** |
+| USB | MIDI + audio + editor | USB-MIDI + editor SysEx + UAC1 audio (emulator ~84% iso frames) | **80%** |
+| Bluetooth | BLE control + audio | BLE-MIDI decoder + radio fact inventory; **radio UNVERIFIED, no BT audio** | **30%** |
 | Footswitch / expression | Chocolate Plus | CC20–23 assignable + CC11 expression (virtual peer) | **70%** |
 | Persistence | presets survive power | journal bank, atomic, power-cut tested (emulator) | **90%** |
-| Battery / power | gauge + states | `--%` honest placeholder, channel UNVERIFIED | **10%** |
-| Firmware update | `.fwsc` OTA | packager + dry-run planner; SFC/container unproven | **20%** |
-| **Overall vs stock** | | | **~62%** |
+| Battery / power | gauge + states | gauge logic + raw ADC; ch9 stock-traced (1690 vs pot 1688/4 s), divider UNVERIFIED, UI `--%` | **45%** |
+| Firmware update | `.fwsc` OTA | packager + dry-run + SFC vectors; stock container directory traced, vendor acceptance unproven | **40%** |
+| **Overall vs stock** | | | **~74%** |
 
 **Beyond stock:** global 5-band EQ, setlist, KEYS FM synth (16 voices),
 live pedalboard mode in the host emulator, backup/restore, NAM A2-Lite
@@ -52,8 +52,8 @@ original FLIPSIDE differentiator, until the base is hardware-proven.
 | Check | Result |
 |---|---|
 | `make test` (host suites, panel parity, fwsc, flash-plan, DI render, live-mock) | ✅ PASS |
-| Cross-compile pi32v2 | ✅ `flipside.bin` 151,228 B |
-| Chip emulator realtime, 4 factory presets | ✅ 3915 halves/6000 ms each, peaks 1455–7260 |
+| Cross-compile pi32v2 | ✅ `flipside.bin` 159,476 B |
+| Chip emulator realtime, 4 + sampled P05/P28/P41/P66/P80 | ✅ 3915 halves/6000 ms each, peaks 1417–7254 |
 | LCD frames in realtime run | ⚠️ CLEAN 29 vs floor 30 (known, audio exact) |
 | `make check` sanitizers | ⚠️ timed out on this VM, not a failure verdict |
 | Real hardware | ❌ never flashed — backup rule |

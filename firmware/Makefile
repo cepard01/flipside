@@ -56,6 +56,7 @@ HOST_SRCS := \
 	$(APPDIR)/flip_bank.c \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
+	$(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
 	$(APPDIR)/flip_ble_midi.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
@@ -102,6 +103,7 @@ CROSS_SRCS := \
 	$(APPDIR)/flip_bank.c \
 	$(APPDIR)/flip_control.c \
 	$(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
+	$(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
 	$(APPDIR)/flip_ble_midi.c \
 	$(DSPDIR)/flip_dsp.c \
 	$(DSPDIR)/flip_fx.c \
@@ -171,6 +173,7 @@ TEST_BIN := $(BUILDDIR)/flip_test
 TEST_SRCS := $(APPDIR)/flip_app.c $(APPDIR)/flip_store.c \
              $(APPDIR)/flip_store_hal.c $(APPDIR)/flip_bank.c \
              $(APPDIR)/flip_control.c $(APPDIR)/flip_proto.c $(APPDIR)/flip_usb_midi.c \
+             $(APPDIR)/flip_usb_audio.c $(APPDIR)/flip_battery.c \
 	$(APPDIR)/flip_ble_midi.c $(DSPDIR)/flip_dsp.c $(DSPDIR)/flip_fx.c \
              $(DSPDIR)/flip_param.c $(DSPDIR)/flip_tools.c $(DSPDIR)/flip_keys.c \
              tests/flip_test.c

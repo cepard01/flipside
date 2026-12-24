@@ -15,26 +15,35 @@ UI must stay alive too (>= 30 LCD frames; the starved build
 managed 3), and the WAV must be audible (peak > 500).
 
     FLIPSIDE_BIN=/path/flipside.bin python3 tools/realtime-check.py
+    REALTIME_SAMPLED=1 ...  # + sampled P05/P28/P41/P66/P80 (wet/MOD)
 """
 import os, re, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PRESETS = ["CLEAN", "CRUNCH", "HIGH GAIN", "LEAD"]
+# Sampled new factory presets (wet + MOD = worst case), selected
+# by USB-MIDI program change; USB enumeration costs LCD frames,
+# so their frame floor is lower -- halves/peak stay exact.
+SAMPLED = [(5, "GLASS LAKE"), (28, "STADIUM"), (41, "CLOUD CHORUS"),
+           (66, "THRASH LEAD"), (80, "FLIPSIDE")]
+SAMPLED_FRAMES_FLOOR = 25
 MS = 6000
 HALVES_FLOOR = 3814  # 2*2067 steady minus boot-offset allowance
 FRAMES_FLOOR = 30
 PEAK_FLOOR = 500
 
 
-def run_preset(emu, xip, index):
+def run_preset(emu, xip, index, program=None):
     taps = [f"{800 + 300 * i}:PA3" for i in range(index)]
     keys = ",".join(taps + ["1700:di:440"])
+    extra = (["--usb-midi", f"1000:c0{program - 1:02x}"]
+             if program else [])
     with tempfile.TemporaryDirectory(prefix="realtime-") as d:
         wav = os.path.join(d, "out.wav")
         r = subprocess.run(
             [emu, "--fast", "--ms", str(MS), "--keys", keys,
              "--wav", wav, "--bin", xip, "--board", "pocketamp",
-             "--entry", "02000120"],
+             "--entry", "02000120"] + extra,
             capture_output=True, timeout=600)
         report = (r.stdout + r.stderr).decode(errors="replace")
         data = open(wav, "rb").read()
@@ -65,6 +74,17 @@ def main():
             print(f"{'PASS' if good else 'FAIL'} preset {i + 1} {name}: "
                   f"{halves} halves/{MS} ms (floor {HALVES_FLOOR}), "
                   f"{frames} lcd frames, wav peak {peak}")
+        if os.environ.get("REALTIME_SAMPLED"):
+            for program, name in SAMPLED:
+                halves, frames, peak = run_preset(emu, xip, 0, program)
+                good = (halves >= HALVES_FLOOR
+                        and frames >= SAMPLED_FRAMES_FLOOR
+                        and peak >= PEAK_FLOOR)
+                ok &= good
+                print(f"{'PASS' if good else 'FAIL'} sampled "
+                      f"P{program:02d} {name}: {halves} halves/{MS} ms "
+                      f"(floor {HALVES_FLOOR}), {frames} lcd frames, "
+                      f"wav peak {peak}")
     finally:
         os.remove(xip)
     return 0 if ok else 1

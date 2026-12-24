@@ -155,13 +155,23 @@ until real-hardware flashing is explicitly cleared:
 ## Dry-run planner (exists today, writes nothing)
 
 `tools/flash_plan.py --backup1 A --backup2 B --image app.bin`
-machine-checks the plan before any future write: both backups
-exactly 1 MiB and byte-identical (SHA-256 printed), image inside
-the app area and ending before the preset bank (bank preservation
-is not implemented, so overlap is refused), no head/protected
-region touched, sector erase list printed. It has no write mode
-and no device access; a passing dry run is not permission to
-flash. Tests: `tools/test_flash_plan.py` (in `make test`).
+machine-checks the plan before any future write: three different
+input files, both backups exactly 1 MiB, byte-identical (SHA-256
+printed) and not uniformly blank, image a raw app binary at the app
+base `0x4000` (a `.fwsc` package or a relocated/partial write is
+refused) ending before the preset bank (bank preservation is not
+implemented, so overlap is refused), no head/protected region
+touched, sector erase list printed. It has no write mode and no
+device access; a passing dry run is not permission to flash.
+Tests: `tools/test_flash_plan.py` (in `make test`).
+
+For packages, `tools/make_fwsc.py --dry-run out.fwsc` validates the
+package, simulates the install in model NOR flash, and prints the
+sector plan with the blockers that keep it unflashable today
+(non-vendor container; the package head is a FLIPSIDE manifest
+head, not a boot head with SPL/isd_config, so installing it would
+overwrite the boot head; SFC unproven or plaintext app;
+preset-bank overlap; staging-sector reuse). Writes nothing.
 
 ## Checklist before any future real flash
 

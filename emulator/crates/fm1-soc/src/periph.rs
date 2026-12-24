@@ -247,6 +247,9 @@ pub struct Periph {
     // SARADC
     adc_con: u32,
     pub adc_value: [u16; 16],
+    /// Conversions started per SARADC channel (evidence for which
+    /// channels a firmware actually reads, e.g. stock battery ch9).
+    pub adc_counts: [u64; 16],
     // interrupt controller
     pub ilat: u32,
     /// The CPU exception (interrupt 1) is pending: a guard tripped (`Soc::guard_trip`); taken
@@ -471,6 +474,7 @@ impl Default for Periph {
             di_phase: 0.0,
             adc_con: 0,
             adc_value,
+            adc_counts: [0; 16],
             ilat: 0,
             exc_pending: false,
             icfg: [0; 32],
@@ -1322,6 +1326,7 @@ impl Periph {
                 // without bit 4 acknowledges (`CON = 0x40`).
                 if v & 0x40 != 0 {
                     if v & 0x10 != 0 {
+                        self.adc_counts[((v >> 8) & 0xf) as usize] += 1;
                         if self.board == crate::Board::Smk37 {
                             // SMK-37: sampled now, from the mux address latched now; done ~40 us
                             // later (the hardware map's SMK timing), IRQ 24 then if enabled

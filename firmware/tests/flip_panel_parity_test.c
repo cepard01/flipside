@@ -35,6 +35,7 @@
 #include "flip_hal.h"
 #include "flip_app.h"
 #include "../emu/flip_emu.h"
+#include "flip_battery.h"
 
 static int failures;
 #define CHECK(cond, msg) do { \
@@ -600,6 +601,39 @@ int main(void)
           replay_screen[0] == FLIP_SCREEN_CHAIN &&
           replay_mode[0] == FLIP_MODE_EDIT,
           "replay lands in MOD PARAM edit (block semantics)");
+
+    /* --- Battery UI states via simulated ADC (host emulator):
+     * shipped unverified calibration renders --% (percent
+     * unknown) whatever counts are injected; a simulated
+     * verified calibration lights the gauge through the real
+     * main-iter sampling path. Channel ch9 itself stays
+     * UNVERIFIED on hardware. */
+    boot();
+    flip_emu_inject_adc(3, 2000);
+    for (int i = 0; i < 20; i++) {
+        flip_emu_advance_ms(300); /* past the sample throttle */
+        step(0, 0);
+    }
+    CHECK(flip_battery_status()->percent == -1 &&
+          flip_battery_status()->raw_filtered == 2000,
+          "battery unverified in emulator: raw tracked, --%");
+    {
+        flip_battery_cal_t sim = {1000, 3000, true};
+        flip_battery_set_calibration(&sim);
+    }
+    flip_emu_advance_ms(300); /* past the 250 ms sample throttle */
+    step(0, 0);
+    CHECK(flip_battery_status()->percent == 50 &&
+          flip_battery_status()->state == FLIP_BATTERY_NORMAL,
+          "battery simulated ADC 2000 -> 50% NORMAL in emulator");
+    flip_emu_inject_adc(3, 1100);
+    for (int i = 0; i < 40; i++) {
+        flip_emu_advance_ms(300);
+        step(0, 0);
+    }
+    CHECK(flip_battery_status()->state == FLIP_BATTERY_CRITICAL,
+          "battery simulated ADC sag -> CRITICAL in emulator");
+    flip_hal_deinit();
 
     flip_emu_set_virtual_clock(false);
     printf(failures ? "RESULT: %d FAILURES\n"

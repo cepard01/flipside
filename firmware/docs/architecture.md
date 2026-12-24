@@ -39,7 +39,7 @@ never leak into `app/` or `dsp/`.
   Host emulator text ~42 KiB; framebuffer 115,200 B static.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
-  pi32v2 cross-build can measure the real thing): text <= 168 KiB
+  pi32v2 cross-build can measure the real thing): text <= 176 KiB
   (measured 85,482 B after faithful-UI stage 0+1: 2bpp Archivo/Plex
   bitmap fonts + HOME, docs/ui-foundation.md; budget bumped
   32 -> 36 -> 44 -> 46 -> 48 -> 50 KiB across the DSP/UI blocks,
@@ -57,13 +57,17 @@ never leak into `app/` or `dsp/`.
   BLE-MIDI decoder + footswitch assignment + editor
   backup/restore + CONNECT/SYSTEM screens, measured 164,170 B,
   docs/connect-backup.md; 164 -> 168 KiB for KEYS FM synth,
-  measured 167,722 B, cross bin 150,620 B),
-  data <= 4,608 B
-  (measured 4,408 B after CONNECT/SYSTEM row tables; rodata on
-  chip), BSS <= 358 KiB (real SRAM budget:
-  docs/memory-map.md) (measured 364,888 B host proxy after BLE
-  scratch + restore staging + USB backup-chunk reply scratch
-  biquads = framebuffer
+  measured 167,722 B, cross bin 150,620 B; 168 -> 176 KiB for
+  20 amp + 20 cab voicings / 80 factory presets + UAC1 audio +
+  battery gauge, measured 178,311 B, cross bin 159,476 B),
+  data <= 6,656 B
+  (measured 6,128 B after amp/cab/preset tables + UAC1
+  descriptors; rodata on chip), BSS <= 364 KiB (real SRAM budget:
+  docs/memory-map.md) (measured 369,998 B host proxy after
+  UAC1 capture/playback rings (~4.2 KiB) + battery gauge;
+  real cross .pool 352,452 B of 368 KiB, ~24 KiB headroom;
+  earlier 364,888 B after BLE scratch + restore staging +
+  USB backup-chunk reply scratch = framebuffer
   + chain + bank state + 132,354 B looper mu-law buffer + user
   IR state ~1.2 KiB; real cross .pool ~344 KiB of 368 KiB,
   ~21 KiB headroom left — morph state must trade against that). Headroom is small on

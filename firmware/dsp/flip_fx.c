@@ -160,39 +160,94 @@ static double knob_db(uint8_t v, double range_db)
     return ((double)v - 50.0) / 50.0 * range_db;
 }
 
+/* Amp voicings, indexed by FLIP_AMP_*: saturation gain/bias/
+ * post-LP/level multipliers for the shared drive stage plus
+ * tone-stack centres (Hz) and offsets (dB) added to the knobs.
+ * Rows 0..5 reproduce the original six voicings exactly; rows
+ * 6..19 are new original voicings (generic names, no cloned
+ * stock values). Table-driven so design_filters and
+ * precompute_coefs can never disagree about a model. */
+typedef struct {
+    double gain, bias, post_lp, level;
+    double bass_hz, bass_db, mid_hz, mid_db, treb_hz, treb_db;
+} amp_voicing_t;
+static const amp_voicing_t amp_voicing[FLIP_AMP_MODEL_COUNT] = {
+    /* CLEAN    */ { 1.00, 0.00, 1.00, 1.00, 180,  0.0,  650,  0.0, 3200,  0.0 },
+    /* CRUNCH   */ { 1.80, 0.04, 0.85, 0.90, 180,  0.0,  800,  1.5, 3200,  0.0 },
+    /* LEAD     */ { 2.60, 0.06, 0.80, 0.85, 180,  0.0,  900,  3.0, 3200,  1.0 },
+    /* BRIT     */ { 2.00, 0.05, 0.90, 0.90, 220,  0.0, 1100,  2.5, 3800,  1.5 },
+    /* TWEED    */ { 1.40, 0.08, 0.70, 0.95, 150,  2.0,  500,  0.0, 2400, -2.0 },
+    /* RECTO    */ { 3.40, 0.08, 0.75, 0.80, 140,  1.5,  550, -3.5, 3600,  2.0 },
+    /* CHIME    */ { 1.05, 0.01, 0.95, 0.98, 170, -1.0,  700, -1.0, 4200,  2.5 },
+    /* WARM     */ { 1.15, 0.03, 0.72, 0.97, 160,  2.5,  520,  1.0, 2600, -1.5 },
+    /* JAZZ     */ { 1.00, 0.02, 0.65, 1.00, 150,  1.5,  480,  2.0, 2100, -3.0 },
+    /* SURF     */ { 1.10, 0.01, 0.90, 0.97, 190, -0.5,  750, -2.0, 4000,  2.0 },
+    /* EDGE     */ { 1.55, 0.05, 0.82, 0.93, 175,  0.5,  720,  1.8, 3300,  0.5 },
+    /* BLUES    */ { 1.65, 0.09, 0.68, 0.92, 155,  2.0,  560,  2.2, 2500, -1.0 },
+    /* STACK    */ { 2.30, 0.05, 0.88, 0.88, 210,  0.0, 1000,  3.0, 3900,  1.8 },
+    /* GRIT     */ { 2.00, 0.12, 0.60, 0.90, 200, -1.0,  850,  1.0, 3000, -0.5 },
+    /* SLUDGE   */ { 3.00, 0.16, 0.50, 0.82, 130,  3.5,  420,  1.5, 2200, -2.5 },
+    /* THRASH   */ { 3.80, 0.04, 0.82, 0.78, 150,  1.0,  600, -4.0, 3800,  2.5 },
+    /* TIGHT    */ { 3.20, 0.03, 0.90, 0.80, 230, -2.0,  800, -1.0, 3600,  1.5 },
+    /* DOOM     */ { 2.80, 0.18, 0.45, 0.80, 120,  4.0,  380,  2.0, 1900, -3.0 },
+    /* SOLO     */ { 2.90, 0.07, 0.78, 0.84, 185,  0.0, 1050,  4.0, 3400,  1.2 },
+    /* ACOUSTIC */ { 0.90, 0.00, 0.98, 1.02, 140,  1.0,  900, -1.5, 5200,  2.0 },
+};
+
+/* Cab voicings, indexed by FLIP_CAB_*: high-pass corner, body
+ * resonance peak, presence peak and FIR low-pass cutoff. Rows
+ * 0..3 reproduce the original voicings exactly (body flat =
+ * bypassed; IR row is the no-IR-loaded fallback guard). Rows
+ * 4..20 are new original voicings. */
+typedef struct {
+    double hp_hz, body_hz, body_q, body_db;
+    double pres_hz, pres_db, fir_hz;
+} cab_voicing_t;
+static const cab_voicing_t cab_voicing[FLIP_CAB_MODEL_COUNT] = {
+    /* 2X12         */ {  85, 300, 1.0, 0.0, 2800, 3.0, 5600 },
+    /* 1X12         */ { 110, 300, 1.0, 0.0, 2400, 1.5, 4800 },
+    /* 4X12         */ {  70, 300, 1.0, 0.0, 3200, 4.0, 6200 },
+    /* IR CUSTOM    */ {  85, 300, 1.0, 0.0, 2800, 3.0, 5600 },
+    /* 1X10         */ { 130, 700, 1.2, 2.0, 2600, 1.0, 4400 },
+    /* 2X10         */ { 105, 550, 1.0, 1.0, 3000, 2.5, 5200 },
+    /* 4X10         */ {  80, 420, 0.9, 2.0, 2900, 2.0, 5000 },
+    /* 1X15         */ {  60, 180, 0.8, 2.5, 2100, 0.5, 4200 },
+    /* 2X15         */ {  55, 150, 0.8, 3.5, 2000, 0.0, 4000 },
+    /* OPEN 1X12    */ {  95, 350, 1.0,-1.5, 2700, 2.0, 5400 },
+    /* OPEN 2X12    */ {  80, 300, 0.9,-1.0, 3000, 3.0, 5800 },
+    /* CLOSED 2X12  */ {  90, 240, 1.1, 2.0, 2600, 2.0, 5200 },
+    /* VINTAGE 4X12 */ {  75, 220, 0.9, 1.5, 2500, 1.5, 4800 },
+    /* MODERN 4X12  */ {  65, 200, 1.0, 1.0, 3400, 4.5, 6400 },
+    /* BRIGHT 1X12  */ { 115, 600, 1.0, 0.0, 3600, 4.0, 6600 },
+    /* DARK 2X12    */ {  85, 260, 1.0, 2.0, 2200, 0.0, 4400 },
+    /* SCOOP 4X12   */ {  70, 180, 1.0, 3.0, 3300, 4.0, 6000 },
+    /* MID 2X12     */ {  95, 800, 1.1, 3.0, 2700, 2.0, 5200 },
+    /* SMALL 1X8    */ { 180, 900, 1.4, 3.0, 2400, 0.0, 3600 },
+    /* SUB 2X12     */ {  50, 120, 0.8, 4.0, 2400, 1.0, 4800 },
+    /* AIR 2X12     */ {  75, 320, 0.9,-0.5, 3800, 4.0, 7000 },
+};
+
 static void design_filters(flip_fx_chain_t *fx)
 {
     const flip_fx_params_t *p = &fx->params;
     for (int c = 0; c < 2; c++) {
         /* Preserve filter state across redesigns to avoid clicks. */
-        int32_t st[8][2];
-        flip_biquad_t *all[8] = { &fx->ch[c].tone[0], &fx->ch[c].tone[1],
+        int32_t st[9][2];
+        flip_biquad_t *all[9] = { &fx->ch[c].tone[0], &fx->ch[c].tone[1],
             &fx->ch[c].tone[2], &fx->ch[c].eq[0], &fx->ch[c].eq[1],
-            &fx->ch[c].eq[2], &fx->ch[c].cab_hp, &fx->ch[c].cab_pres };
-        for (int i = 0; i < 8; i++) { st[i][0] = all[i]->s1; st[i][1] = all[i]->s2; }
+            &fx->ch[c].eq[2], &fx->ch[c].cab_hp, &fx->ch[c].cab_body,
+            &fx->ch[c].cab_pres };
+        for (int i = 0; i < 9; i++) { st[i][0] = all[i]->s1; st[i][1] = all[i]->s2; }
 
-        /* Amp model voicing: tone-stack centres + offsets.
-         * TWEED warm/low-mid, BRIT upper-mid bite, RECTO scooped
-         * with tight lows, LEAD forward mids. */
-        double bf = 180.0, mf = 650.0, tf = 3200.0;
-        double bo = 0.0, mo = 0.0, to = 0.0;
-        switch (p->amp_model) {
-        case FLIP_AMP_CRUNCH: mf = 800.0; mo = 1.5; break;
-        case FLIP_AMP_LEAD:   mf = 900.0; mo = 3.0; to = 1.0; break;
-        case FLIP_AMP_BRIT:   bf = 220.0; mf = 1100.0; mo = 2.5;
-                              tf = 3800.0; to = 1.5; break;
-        case FLIP_AMP_TWEED:  bf = 150.0; bo = 2.0; mf = 500.0;
-                              tf = 2400.0; to = -2.0; break;
-        case FLIP_AMP_RECTO:  bf = 140.0; bo = 1.5; mf = 550.0;
-                              mo = -3.5; tf = 3600.0; to = 2.0; break;
-        default: break; /* CLEAN flat-ish */
-        }
-        biquad_design(&fx->ch[c].tone[0], BQ_LOWSHELF, bf, 0.7,
-                      knob_db(p->bass, 12.0) + bo);
-        biquad_design(&fx->ch[c].tone[1], BQ_PEAKING, mf, 0.8,
-                      knob_db(p->mid, 12.0) + mo);
-        biquad_design(&fx->ch[c].tone[2], BQ_HIGHSHELF, tf, 0.7,
-                      knob_db(p->treble, 12.0) + to);
+        /* Amp model voicing from the table (clamped in
+         * set_params, so the index is always in range). */
+        const amp_voicing_t *av = &amp_voicing[p->amp_model];
+        biquad_design(&fx->ch[c].tone[0], BQ_LOWSHELF, av->bass_hz, 0.7,
+                      knob_db(p->bass, 12.0) + av->bass_db);
+        biquad_design(&fx->ch[c].tone[1], BQ_PEAKING, av->mid_hz, 0.8,
+                      knob_db(p->mid, 12.0) + av->mid_db);
+        biquad_design(&fx->ch[c].tone[2], BQ_HIGHSHELF, av->treb_hz, 0.7,
+                      knob_db(p->treble, 12.0) + av->treb_db);
         biquad_design(&fx->ch[c].eq[0], BQ_LOWSHELF, 120.0, 0.9,
                       knob_db(p->eq_low, 15.0));
         biquad_design(&fx->ch[c].eq[1], BQ_PEAKING, 1000.0, 1.0,
@@ -203,25 +258,24 @@ static void design_filters(flip_fx_chain_t *fx)
                          (p->output_profile == 2) ? 2.0 : 0.0;
         biquad_design(&fx->ch[c].eq[2], BQ_HIGHSHELF, 6000.0, 0.9,
                       knob_db(p->eq_high, 15.0) + prof_db);
-        /* Cab model voicing: 1X12 darker/tighter, 4X12 brighter/
-         * deeper, 2X12 (and IR fallback) the original voicing.
-         * User IR replaces the FIR; hp/presence stay as guard. */
-        double cab_hp = 85.0, cab_pf = 2800.0, cab_pg = 3.0;
-        if (p->cab_model == FLIP_CAB_1X12) {
-            cab_hp = 110.0; cab_pf = 2400.0; cab_pg = 1.5;
-        } else if (p->cab_model == FLIP_CAB_4X12) {
-            cab_hp = 70.0; cab_pf = 3200.0; cab_pg = 4.0;
-        }
-        biquad_design(&fx->ch[c].cab_hp, BQ_HIGHPASS, cab_hp, 0.707, 0.0);
-        biquad_design(&fx->ch[c].cab_pres, BQ_PEAKING, cab_pf, 1.1, cab_pg);
+        /* Cab model voicing from the table. User IR replaces
+         * the FIR; hp/body/presence stay as guard (body flat
+         * for the legacy rows and the IR fallback). */
+        const cab_voicing_t *cv = &cab_voicing[p->cab_model];
+        fx->cab_body_active = cv->body_db != 0.0;
+        biquad_design(&fx->ch[c].cab_hp, BQ_HIGHPASS, cv->hp_hz, 0.707, 0.0);
+        biquad_design(&fx->ch[c].cab_body, BQ_PEAKING, cv->body_hz,
+                      cv->body_q, cv->body_db);
+        biquad_design(&fx->ch[c].cab_pres, BQ_PEAKING, cv->pres_hz, 1.1,
+                      cv->pres_db);
 
-        for (int i = 0; i < 8; i++) { all[i]->s1 = st[i][0]; all[i]->s2 = st[i][1]; }
+        for (int i = 0; i < 9; i++) { all[i]->s1 = st[i][0]; all[i]->s2 = st[i][1]; }
     }
 }
 
 /* Cab FIR: Hamming-windowed sinc low-pass — the classic guitar
  * speaker roll-off — normalized to unity DC gain. Cutoff follows
- * the cab model (1X12 4.8 kHz, 2X12/IR 5.6 kHz, 4X12 6.2 kHz). */
+ * the cab voicing table (3.6 kHz small 1x8 .. 7 kHz air 2x12). */
 const uint16_t flip_geq_freq_hz[FLIP_GEQ_BANDS] = {
     80, 250, 800, 2500, 8000
 };
@@ -265,9 +319,7 @@ const flip_global_eq_t *flip_fx_global_eq(const flip_fx_chain_t *fx)
 
 static void design_cab(flip_fx_chain_t *fx)
 {
-    double fc_hz = 5600.0;
-    if (fx->params.cab_model == FLIP_CAB_1X12) fc_hz = 4800.0;
-    else if (fx->params.cab_model == FLIP_CAB_4X12) fc_hz = 6200.0;
+    double fc_hz = cab_voicing[fx->params.cab_model].fir_hz;
     const double fc = fc_hz / FS;
     double sum = 0.0;
     double taps[CAB_TAPS];
@@ -317,18 +369,10 @@ static void precompute_coefs(flip_fx_chain_t *fx)
         gain = 0.8 * pow(3.75, t); bias = 0.0; post_lp = 0.8; level = 1.0;
         break;
     }
-    switch (p->amp_model) {
-    case FLIP_AMP_CRUNCH: gain *= 1.8; bias += 0.04; post_lp *= 0.85;
-                          level *= 0.9; break;
-    case FLIP_AMP_LEAD:   gain *= 2.6; bias += 0.06; post_lp *= 0.8;
-                          level *= 0.85; break;
-    case FLIP_AMP_BRIT:   gain *= 2.0; bias += 0.05; post_lp *= 0.9;
-                          level *= 0.9; break;
-    case FLIP_AMP_TWEED:  gain *= 1.4; bias += 0.08; post_lp *= 0.7;
-                          level *= 0.95; break;
-    case FLIP_AMP_RECTO:  gain *= 3.4; bias += 0.08; post_lp *= 0.75;
-                          level *= 0.8; break;
-    default: break; /* CLEAN */
+    {
+        const amp_voicing_t *av = &amp_voicing[p->amp_model];
+        gain *= av->gain; bias += av->bias;
+        post_lp *= av->post_lp; level *= av->level;
     }
     if (post_lp > 0.9) post_lp = 0.9;
     fx->coef_drive_gain = q21_of(gain);
@@ -656,6 +700,8 @@ static inline int32_t mod_process(flip_fx_chain_t *fx, int c,
 static inline int32_t cab_process(flip_fx_chain_t *fx, int c, int32_t x)
 {
     x = biquad_wide(&fx->ch[c].cab_hp, x);
+    if (fx->cab_body_active)
+        x = biquad_wide(&fx->ch[c].cab_body, x);
     if (fx->params.cab_model == FLIP_CAB_IR && fx->ir_len > 0) {
         /* User short IR: direct convolution, Q21 x Q15 >> 15.
          * <=128 taps; realtime-check gates the worst case. */

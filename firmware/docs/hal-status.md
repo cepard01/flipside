@@ -33,11 +33,13 @@ register protocols marked PA-MOD are adapted from pendel-bsp
 - SARADC (PA-MOD `fm1_adc.h`): CON 0x13100 / RES 0x13104 — note
   0x13E00 is the P33 mailbox, not the ADC. Volume PA10 ch2
   (confirmed vs stock: ch2 sweep moved the stock volume overlay),
-  battery PC10 ch9 **UNVERIFIED** (RE notes only; driving ch9 in
-  the stock spike changed nothing visible — cached/thresholded or
-  wrong channel), SDK divider/delay, 10-bit, timeout keeps the
-  last value, analog pins with DIE/pulls off. Battery channel and
-  scaling are provisional until hardware confirms them.
+  battery PC10 ch9 (channel now traced: stock firmware in the
+  chip emulator starts ch9 conversions at the pot's rate --
+  1690 vs ch2 1688 in 4 s, plus ch15 bandgap 114; report line
+  `saradc conversions:`), SDK divider/delay, 10-bit, timeout
+  keeps the last value, analog pins with DIE/pulls off. The
+  channel is stock-confirmed; divider/scaling remain
+  UNVERIFIED until hardware confirms them.
 - SPI1 hardware + DMA LCD (PA-MOD `pa_lcd_hw.h`, verified on unit
   there): CON 0x4021, BAUD 1, cmd via BUF, data via ADR/CNT DMA,
   done bit15 / clear bit14, timeout counter, RGB565 byte-swapped
@@ -65,7 +67,7 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   fixed: ALNK LEN 128 words/half with 64-frame half buffers (ISR
   runs 2x 32-frame app blocks), RX conversion sign-extends bit 23,
   PC5/PC9 default to stock levels (PC OUT 0x1C0). Battery SARADC
-  ch9 remains UNVERIFIED (stock UI did not confirm it).
+  ch9 is stock-traced (see SARADC above); its scaling is not.
 - `flip_hal_ms/us` from TIMER4 (24 MHz) with a 64-bit epoch
   accumulated in `flip_hal_run` and on every read, so the raw
   ~179 s counter wrap never reaches callers (only the documented
@@ -92,22 +94,47 @@ register protocols marked PA-MOD are adapted from pendel-bsp
   UNVERIFIED; flashing stays blocked below.
 - **USB device**: original FLIPSIDE stack (`hal/flip_usb_jieli.c`)
   over the JieLi/MUSB register window (PA-MOD register facts from
-  pendel-bsp MPL-2.0; no Pendel/Onyx/stock app code). USB-MIDI
-  only: audio-control + MIDI-streaming interfaces, bulk EP1
-  OUT/IN, VID/PID 1209:4653 (provisional pid.codes PID, NOT
-  registered yet), product "FLIPSIDE Pocket AMP". EP0 standard
-  requests (descriptors, address/config/interface, status,
+  pendel-bsp MPL-2.0; no Pendel/Onyx/stock app code). Composite
+  UAC1 + USB-MIDI: IF0 audio control, IF1 capture streaming
+  (alt 1: isochronous IN EP2), IF2 playback streaming (alt 1:
+  isochronous OUT EP3), IF3 MIDI streaming (bulk EP1 pair);
+  stereo 16-bit PCM at a fixed 44.1 kHz both ways, no
+  sampling-frequency control advertised (SET_CUR stalls
+  honestly). Capture taps the final processed output (pot trim
+  included); playback mixes post-chain before master mute/pot
+  trim. The chip audio clock is 44118 Hz against the 44100 Hz
+  USB rate: rings absorb the 0.04% drift and over/underrun
+  counters account for dropped/silence frames. VID/PID
+  1209:4653 (provisional pid.codes PID, NOT registered yet),
+  product "FLIPSIDE Pocket AMP". EP0 standard requests
+  (descriptors, address/config/interface alt settings, status,
   endpoint halt), bus reset/suspend/resume, editor SysEx
   (flip_proto 7-bit packed) + CC/PC into the app handlers,
   replies out bulk IN. Poll-driven from the HAL main loop with a
-  bounded 25 ms service window while the host is active; a silent
-  SIE (no cable) is probed once a second with bounded waits.
-  Proven in the Pocket AMP emulator only
-  (`emulator/tools/flipside-usb-check.py`, usb-scenario flipside):
-  enumeration, identity, editor round-trips. UNVERIFIED on
+  bounded 25 ms service window while the host is active, plus
+  EP2/EP3 service from the audio ISR and LCD-blit row polls
+  while streaming (the 1 ms isochronous deadline cannot wait
+  for main-loop bursts; render throttles to 5 fps while
+  streaming); a silent SIE (no cable) is probed once a second
+  with bounded waits. Proven in the Pocket AMP emulator only
+  (`emulator/tools/flipside-usb-check.py` enumeration/identity/
+  editor round-trips; `flipside-usb-audio-check.py` UAC data
+  probe: 7300 capture packets, 1175 empty (~16%, DSP-ISR CPU
+  bound in the emulator model), playback 6132/7299 acked,
+  host sine peak visible in the capture tap). UNVERIFIED on
   hardware: VBUS sensing (none wired; presence = SIE answers),
-  pull-up drive, USB clock domain, real-host enumeration. No CDC
-  or USB-audio (UAC) endpoints yet.
+  pull-up drive, USB clock domain, real-host enumeration, SIE
+  timing in ISR context. No CDC endpoints.
+- **Battery gauge**: logic real (`app/flip_battery.c`: EMA
+  filter, percent mapping, LOW/CRITICAL/FULL hysteresis,
+  invalid/rail sample handling, simulated-ADC host tests, UI
+  states in status bar/SETTINGS/SYSTEM), but the divider/scaling
+  on the stock-traced SARADC ch9/PC10 are UNVERIFIED, so the shipped
+  calibration is explicitly unverified and the UI shows `--%`
+  with the raw ch9 count as a bring-up diagnostic, never an
+  invented percent. A verified calibration
+  (`flip_battery_set_calibration`) is the only change needed
+  once hardware confirms channel + divider.
 - **Clock reprogramming** (320 MHz m-bootloader case), power
   rails (VDC14/SYSVDD raise), Bluetooth/Wi-Fi: untouched.
 - **Flashing**: blocked — see `sfc-research-notes.md` (container

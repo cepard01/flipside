@@ -23,18 +23,60 @@ static const uint8_t device_desc[18] = {
     1                   /* bNumConfigurations */
 };
 
-/* Configuration: IF0 audio control, IF1 MIDI streaming with an
- * embedded IN jack (bulk OUT -> device) and embedded OUT jack
- * (device -> bulk IN). Total 86 bytes. */
+/* Configuration (234 bytes): IF0 audio control, IF1 audio
+ * streaming capture (alt 1: isochronous IN EP2, processed
+ * stereo out to the host), IF2 audio streaming playback
+ * (alt 1: isochronous OUT EP3, host backing track in), IF3
+ * MIDI streaming (bulk EP1 pair). UAC1, fixed 44.1 kHz stereo
+ * 16-bit both ways, no sampling-frequency control advertised.
+ * Terminal topology: IT1 (microphone-type source, the guitar
+ * chain output) -> OT2 (USB streaming) for capture; IT3 (USB
+ * streaming) -> OT4 (speaker) for playback. Descriptor shapes
+ * follow the public USB Audio Class 1.0 spec; the layout and
+ * strings are original FLIPSIDE work (clean-room). */
 static const uint8_t config_desc[] = {
-    /* CONFIGURATION */
-    9, 2, 86, 0, 2, 1, 0, 0x80, 50,
+    /* CONFIGURATION: 4 interfaces, bus-powered 100 mA */
+    9, 2, 234, 0, 4, 1, 0, 0x80, 50,
     /* IF0: audio control */
     9, 4, 0, 0, 0, 1, 1, 0, 0,
-    /* CS audio-control header: bcdADC 1.00, collection = IF1 */
-    9, 0x24, 1, 0x00, 0x01, 9, 0, 1, 1,
-    /* IF1: MIDI streaming, 2 bulk endpoints */
-    9, 4, 1, 0, 2, 1, 3, 0, 0,
+    /* CS AC header: bcdADC 1.00, class total 53, collection
+     * IF1+IF2+IF3 */
+    11, 0x24, 1, 0x00, 0x01, 53, 0, 3, 1, 2, 3,
+    /* IT1: capture source (microphone type), 2ch L/R */
+    12, 0x24, 2, 1, 0x01, 0x02, 0, 2, 0x03, 0x00, 0, 0,
+    /* OT2: USB streaming, source IT1 */
+    9, 0x24, 3, 2, 0x01, 0x01, 0, 1, 0,
+    /* IT3: USB streaming (playback in), 2ch L/R */
+    12, 0x24, 2, 3, 0x01, 0x01, 0, 2, 0x03, 0x00, 0, 0,
+    /* OT4: speaker, source IT3 */
+    9, 0x24, 3, 4, 0x01, 0x03, 0, 3, 0,
+    /* IF1 alt 0: capture idle, no endpoints */
+    9, 4, 1, 0, 0, 1, 2, 0, 0,
+    /* IF1 alt 1: capture streaming, 1 isochronous IN endpoint */
+    9, 4, 1, 1, 1, 1, 2, 0, 0,
+    /* CS AS general: terminal OT2, delay 1, PCM format tag */
+    7, 0x24, 1, 2, 1, 0x01, 0x00,
+    /* CS format type I: 2ch, 2-byte subframes, 16-bit, one
+     * discrete rate 44100 Hz */
+    11, 0x24, 2, 1, 2, 2, 16, 1, 0x44, 0xAC, 0x00,
+    /* EP2 IN isochronous asynchronous, max 192 B, 1 ms */
+    9, 5, FLIP_USB_EP_AUDIO_IN, 0x05, 192, 0, 1, 0, 0,
+    /* CS EP general: no sampling-frequency control */
+    7, 0x25, 1, 0, 0, 0, 0,
+    /* IF2 alt 0: playback idle, no endpoints */
+    9, 4, 2, 0, 0, 1, 2, 0, 0,
+    /* IF2 alt 1: playback streaming, 1 isochronous OUT endpoint */
+    9, 4, 2, 1, 1, 1, 2, 0, 0,
+    /* CS AS general: terminal IT3, delay 1, PCM format tag */
+    7, 0x24, 1, 3, 1, 0x01, 0x00,
+    /* CS format type I: as capture */
+    11, 0x24, 2, 1, 2, 2, 16, 1, 0x44, 0xAC, 0x00,
+    /* EP3 OUT isochronous asynchronous, max 192 B, 1 ms */
+    9, 5, FLIP_USB_EP_AUDIO_OUT, 0x05, 192, 0, 1, 0, 0,
+    /* CS EP general: no sampling-frequency control */
+    7, 0x25, 1, 0, 0, 0, 0,
+    /* IF3: MIDI streaming, 2 bulk endpoints */
+    9, 4, 3, 0, 2, 1, 3, 0, 0,
     /* CS MIDI-streaming header: bcdMSC 1.00, class total 50 */
     7, 0x24, 1, 0x00, 0x01, 50, 0,
     /* MIDI IN jack (embedded, id 1): host -> device */
@@ -48,7 +90,7 @@ static const uint8_t config_desc[] = {
     9, 5, FLIP_USB_EP_MIDI_IN, 2, 64, 0, 0, 0, 0,
     5, 0x25, 1, 1, 2
 };
-_Static_assert(sizeof(config_desc) == 86, "config wTotalLength");
+_Static_assert(sizeof(config_desc) == 234, "config wTotalLength");
 
 static const uint8_t string_lang[] = { 4, 3, 0x09, 0x04 }; /* en-US */
 static const uint8_t string_manufacturer[] = {

@@ -41,11 +41,18 @@ enum {
     FLIP_DRIVE_HIGH_GAIN = FLIP_DRIVE_DIST
 };
 /* Amp models (mockup AMP block): gain structure + tone-stack
- * voicing. Original voicings, generic names only. */
+ * voicing. 20 original voicings, generic names only. IDs 0..5
+ * are the original six and never renumber (stored presets and
+ * editor values keep their meaning); new models append. */
 enum {
     FLIP_AMP_CLEAN = 0, FLIP_AMP_CRUNCH = 1, FLIP_AMP_LEAD = 2,
     FLIP_AMP_BRIT = 3, FLIP_AMP_TWEED = 4, FLIP_AMP_RECTO = 5,
-    FLIP_AMP_MODEL_COUNT = 6
+    FLIP_AMP_CHIME = 6, FLIP_AMP_WARM = 7, FLIP_AMP_JAZZ = 8,
+    FLIP_AMP_SURF = 9, FLIP_AMP_EDGE = 10, FLIP_AMP_BLUES = 11,
+    FLIP_AMP_STACK = 12, FLIP_AMP_GRIT = 13, FLIP_AMP_SLUDGE = 14,
+    FLIP_AMP_THRASH = 15, FLIP_AMP_TIGHT = 16, FLIP_AMP_DOOM = 17,
+    FLIP_AMP_SOLO = 18, FLIP_AMP_ACOUSTIC = 19,
+    FLIP_AMP_MODEL_COUNT = 20
 };
 /* Modulation models (mockup MOD block). */
 enum {
@@ -60,13 +67,27 @@ enum {
     FLIP_DELAY_TAPE = 2, FLIP_DELAY_PINGPONG = 3,
     FLIP_DELAY_MODEL_COUNT = 4
 };
-/* Cab models: original FIR voicings + user short IR (<=128 taps,
- * loaded via flip_fx_load_ir / editor protocol; RAM only until a
- * flash IR region exists -- selecting IR with none loaded falls
- * back to 2X12, never silence). Default 2X12 = original voicing. */
+/* Cab models: 20 original FIR voicings + user short IR
+ * (<=128 taps, loaded via flip_fx_load_ir / editor protocol;
+ * RAM only until a flash IR region exists -- selecting IR with
+ * none loaded falls back to 2X12, never silence). Default 2X12
+ * = original voicing. IDs 0..3 are the original four (IR stays
+ * at 3 so stored presets keep their meaning); the other 17
+ * built-in voicings append at 4..20, so FLIP_CAB_MODEL_COUNT
+ * (21 selectable) = FLIP_CAB_BUILTIN_COUNT (20) + user IR. */
 enum {
     FLIP_CAB_2X12 = 0, FLIP_CAB_1X12 = 1, FLIP_CAB_4X12 = 2,
-    FLIP_CAB_IR = 3, FLIP_CAB_MODEL_COUNT = 4
+    FLIP_CAB_IR = 3,
+    FLIP_CAB_1X10 = 4, FLIP_CAB_2X10 = 5, FLIP_CAB_4X10 = 6,
+    FLIP_CAB_1X15 = 7, FLIP_CAB_2X15 = 8,
+    FLIP_CAB_OPEN_1X12 = 9, FLIP_CAB_OPEN_2X12 = 10,
+    FLIP_CAB_CLOSED_2X12 = 11, FLIP_CAB_VINTAGE_4X12 = 12,
+    FLIP_CAB_MODERN_4X12 = 13, FLIP_CAB_BRIGHT_1X12 = 14,
+    FLIP_CAB_DARK_2X12 = 15, FLIP_CAB_SCOOP_4X12 = 16,
+    FLIP_CAB_MID_2X12 = 17, FLIP_CAB_SMALL_1X8 = 18,
+    FLIP_CAB_SUB_2X12 = 19, FLIP_CAB_AIR_2X12 = 20,
+    FLIP_CAB_MODEL_COUNT = 21,
+    FLIP_CAB_BUILTIN_COUNT = 20
 };
 #define FLIP_IR_MAX_TAPS 128
 /* Reverb models: HALL long, ROOM short, PLATE bright, SPRING boingy. */
@@ -161,6 +182,7 @@ struct flip_fx_chain {
         flip_biquad_t tone[3];         /* bass shelf, mid peak, treble shelf */
         flip_biquad_t eq[3];           /* low shelf, mid peak, high shelf */
         flip_biquad_t cab_hp;          /* cab high-pass */
+        flip_biquad_t cab_body;        /* cab body resonance peak */
         flip_biquad_t cab_pres;        /* cab presence peak */
         int32_t cab_hist[FLIP_IR_MAX_TAPS]; /* cab/IR history ring */
         uint32_t cab_pos;
@@ -169,6 +191,8 @@ struct flip_fx_chain {
     int32_t cab_taps[48];              /* cab FIR coefficients (Q21) */
     int16_t ir_taps[FLIP_IR_MAX_TAPS]; /* user IR, Q15, RAM only */
     uint16_t ir_len;                   /* 0 = none loaded */
+    bool cab_body_active; /* body peak non-flat (legacy cabs: off,
+                           * bit-identical, zero realtime cost) */
 
     /* Mono delay line (int16 storage) with stereo ping-pong taps. */
     int16_t delay_buf[FLIP_FX_DELAY_SAMPLES];

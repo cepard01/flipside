@@ -956,6 +956,11 @@ fn main() -> ExitCode {
                 "lcd frames={} inverted={} display_on={}",
                 soc.lcd.frames, soc.lcd.inverted, soc.lcd.display_on,
             );
+            let adc: Vec<String> = soc.periph.adc_counts.iter().enumerate()
+                .filter(|(_, n)| **n > 0).map(|(ch, n)| format!("ch{ch}={n}")).collect();
+            if !adc.is_empty() {
+                println!("saradc conversions: {}", adc.join(" "));
+            }
             println!(
                 "ble state={} advertising_since_ms={} events={}",
                 soc.ble.state().name(),

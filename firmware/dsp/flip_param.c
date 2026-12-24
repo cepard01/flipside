@@ -27,12 +27,12 @@ static const flip_param_meta_t param_table[FLIP_PID_COUNT] = {
     { FLIP_PID_OUTPUT_PROFILE, FLIP_MOD_MASTER, "output_profile", 0, 2, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
     { FLIP_PID_DELAY_MODEL, FLIP_MOD_DELAY, "delay_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
     { FLIP_PID_REVERB_MODEL, FLIP_MOD_REVERB, "reverb_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
-    { FLIP_PID_AMP_MODEL, FLIP_MOD_TONE, "amp_model", 0, 5, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_AMP_MODEL, FLIP_MOD_TONE, "amp_model", 0, FLIP_AMP_MODEL_COUNT - 1, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
     { FLIP_PID_MOD_MODEL, FLIP_MOD_MOD, "mod_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
     { FLIP_PID_MOD_RATE, FLIP_MOD_MOD, "mod_rate", 0, 100, 35, FLIP_CURVE_LOG, 20, 0xFF, true },
     { FLIP_PID_MOD_DEPTH, FLIP_MOD_MOD, "mod_depth", 0, 100, 50, FLIP_CURVE_LINEAR, 20, 0xFF, true },
     { FLIP_PID_MOD_MIX, FLIP_MOD_MOD, "mod_mix", 0, 100, 40, FLIP_CURVE_LINEAR, 20, 23, true },
-    { FLIP_PID_CAB_MODEL, FLIP_MOD_CAB, "cab_model", 0, 3, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_CAB_MODEL, FLIP_MOD_CAB, "cab_model", 0, FLIP_CAB_MODEL_COUNT - 1, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
 };
 
 const flip_param_meta_t *flip_param_meta(uint16_t id)

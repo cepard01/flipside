@@ -16,6 +16,7 @@ flash); exit 2 = a hard rule failed.
 """
 import argparse
 import hashlib
+import os
 import sys
 
 FLASH_SIZE = 0x100000
@@ -41,9 +42,22 @@ def main(argv=None):
     ap.add_argument("--base", type=lambda x: int(x, 0), default=APP[0])
     args = ap.parse_args(argv)
 
-    b1 = open(args.backup1, "rb").read()
-    b2 = open(args.backup2, "rb").read()
-    img = open(args.image, "rb").read()
+    # Two reads of the same file prove nothing about the read path,
+    # and the image must not be one of the backups.
+    paths = [os.path.realpath(p) for p in
+             (args.backup1, args.backup2, args.image)]
+    if len(set(paths)) != 3:
+        return fail("backup1, backup2 and image must be three "
+                    "different files")
+    try:
+        with open(args.backup1, "rb") as f:
+            b1 = f.read()
+        with open(args.backup2, "rb") as f:
+            b2 = f.read()
+        with open(args.image, "rb") as f:
+            img = f.read()
+    except OSError as exc:
+        return fail(f"cannot read input: {exc}")
 
     for name, data in (("backup1", b1), ("backup2", b2)):
         if len(data) != FLASH_SIZE:
@@ -51,11 +65,26 @@ def main(argv=None):
     if b1 != b2:
         diff = next(i for i in range(FLASH_SIZE) if b1[i] != b2[i])
         return fail(f"backups differ at 0x{diff:06X}; read path unreliable")
+    if b1 in (b"\xFF" * FLASH_SIZE, b"\x00" * FLASH_SIZE):
+        return fail("backup is uniformly blank; that is not a dump "
+                    "of a real unit (head/key_mac would be present)")
     sha = hashlib.sha256(b1).hexdigest()
     print(f"backup: 1 MiB x2 identical, sha256 {sha}")
 
     if not img:
         return fail("image is empty")
+    if img == b"\xFF" * len(img):
+        return fail("image is all 0xFF (erased state, not an app)")
+    # A FLIPSIDE .fwsc package is not a raw app binary: its manifest
+    # sits at head offset 0x3F00 (tools/make_fwsc.py). Point at the
+    # package dry-run instead of planning to write head+app raw.
+    if len(img) > 0x3F08 and img[0x3F00:0x3F08] == b"FLIPFWSC":
+        return fail("image is a FLIPSIDE .fwsc package, not a raw app "
+                    "binary; use make_fwsc.py --dry-run for packages")
+    if args.base != APP[0]:
+        return fail(f"base 0x{args.base:X} is not the app base "
+                    f"0x{APP[0]:X}; partial/relocated app writes are "
+                    "not supported (the app executes from 0x4000)")
     start, end = args.base, args.base + len(img)
     if start < APP[0] or end > APP[1]:
         return fail(f"image [0x{start:06X},0x{end:06X}) outside app "

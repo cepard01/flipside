@@ -111,15 +111,17 @@
  * loads the stored record, falling back to the factory preset when
  * the slot is empty or corrupt. Edits are explicit-save only: an
  * unsaved edit (UI shows UNSAVED) guards navigation via dialog.
- * 80 user slots are exposed (P01..P80, stock preset-count parity);
- * only 4 factory voicings exist, so an empty/corrupt slot N falls
- * back to voicing N mod 4 (P01/P05/... CLEAN, P02/P06/... CRUNCH,
- * P03/P07/... HIGH GAIN, P04/P08/... LEAD). Slots past P04 are
- * named "USER NN" until saved; no 80-preset factory table is
- * invented. The bank journal holds 128 slots: presets 0..79,
+ * 80 user slots are exposed (P01..P80, stock preset-count parity),
+ * each with an original factory voicing: P01..P04 are the
+ * original CLEAN/CRUNCH/HIGH GAIN/LEAD, P05..P80 are generated
+ * varied factory presets covering all 20 amp models and all
+ * 20 built-in cab models. An empty/corrupt slot falls back to
+ * its factory preset; a saved record always wins. The bank
+ * journal holds 128 slots: presets 0..79,
  * spare 80..124, reserved global records 125..127. A bank written
  * by the 40-preset build opens unchanged (same region, record
- * format and slot numbering); P41..P80 simply start empty.
+ * format and slot numbering); P41..P80 start at their factory
+ * presets until saved.
  *
  * License: GPL-3.0-only (see LICENSE)
  */
@@ -136,7 +138,7 @@ extern "C" {
 #endif
 
 #define FLIP_PRESET_NAME_LEN 16
-#define FLIP_FACTORY_PRESET_COUNT 4
+#define FLIP_FACTORY_PRESET_COUNT 80
 #define FLIP_USER_PRESET_COUNT 80
 
 typedef struct {

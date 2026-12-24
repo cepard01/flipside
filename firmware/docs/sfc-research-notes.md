@@ -22,8 +22,24 @@ committed in this repo, so it is not reproducible from the repo alone.
 
 `tools/make_fwsc.py` implements this as original code (`sfc_crypt`,
 opt-in `--encrypt`, manifest `encrypted=true`, parser decrypts and
-validates CRC/SHA/padding). Tests pin the documented formula
-(hand-computed keystream) and round-trips only.
+validates CRC/SHA/padding, canonical manifest strings and reserved
+field). Tests pin the documented formula with full 32-byte keystream
+vectors (first/second block, last block below the stock plain
+window `0xB5000`, 16-bit seed wrap at `0x44000`, a known
+plaintext/ciphertext pair at `0x5000`, partial final block),
+cross-pinned with the emulator's independent implementation
+(`emulator/crates/fm1-soc/src/fwsc.rs`). These vectors are computed
+from the documented formula alone — still **not** a captured vendor
+vector. `sfc_crypt` refuses undefined bases (mid-block, before the
+app base, past the 1 MiB flash) instead of guessing a keystream
+offset.
+
+`tools/make_fwsc.py --dry-run PACKAGE` validates a package, runs
+the NOR install simulation in memory, and prints the sector plan
+plus every flash blocker (non-vendor container, package head is not
+a boot head, SFC unproven or plaintext app, preset-bank overlap,
+staging-sector reuse). It writes nothing; exit 0 means the plan was
+computed, never permission to flash.
 
 ## What still blocks flashing
 
@@ -43,3 +59,16 @@ validates CRC/SHA/padding). Tests pin the documented formula
 
 Until all of that closes, the packager's job is container correctness
 plus a documented-algorithm SFC codec. Do not flash its output.
+
+## Stock container directory (traced 2026-12-23, emulator)
+
+`FM1_FWSC_DIR=1 fm1-emu --fwsc <stock package>` unpacks the
+official package (study only; nothing extracted is committed):
+app area at `0x4000`, 724,992 B visible through XIP, directory
+`app.bin` offset `0x120` size `0xb0874`, `cfg_tool.bin` at
+`0xb0994` size `0x17f`, `VM` at `0xb5000` size `0x8000`, `PRCT`
+size `0xb5000`, `BTIF` at `0xbd000` size `0x1000`. So the stock
+app area ends at `0xb5000` (not FLIPSIDE's `0xa5000` bank end),
+and VM/BTIF sit past it -- a FLIPSIDE package must not claim
+that space. This proves container *reading*; vendor-loader
+acceptance of a FLIPSIDE-built package remains unproven.

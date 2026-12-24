@@ -50,7 +50,11 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 168 * 1024  # 164 -> 168 KiB 2026-12-23:
+TEXT_BUDGET_BYTES = 176 * 1024  # 168 -> 176 KiB 2026-12-23:
+# 20 amp + 20 cab voicings / 80 factory presets (9370db0) +
+# UAC1 audio rings/descriptors + battery gauge (measured
+# 178,311 B host; cross bin 159,476 B vs the 397,312 B gate).
+# 164 -> 168 KiB earlier:
 # KEYS FM synth (dsp/flip_keys.c: 16 voices, phase/sine tables,
 # BLE/USB note dispatch; measured 167,722 B, cross bin 150,620 B
 # vs the 397,312 B load gate). 152 -> 164 KiB earlier:
@@ -77,7 +81,9 @@ TEXT_BUDGET_BYTES = 168 * 1024  # 164 -> 168 KiB 2026-12-23:
 # measured 49,198 B). 46 -> 48 KiB earlier: looper
 # DSP (dsp/flip_tools.c, measured portable text 47,637 B);
 # flash gate remains 397312 B, >88% headroom.
-DATA_BUDGET_BYTES = 4608  # 4096 -> 4608 2026-12-23:
+DATA_BUDGET_BYTES = 6656  # 4608 -> 6656 2026-12-23:
+# amp/cab/preset tables (9370db0) + UAC1 descriptor growth
+# (measured 6,128 B host; rodata on chip). 4096 -> 4608 earlier:
 # CONNECT/SYSTEM row tables + footswitch action names (measured
 # 4,408 B host; rodata on chip). 3584 -> 4096 earlier: AMP/MOD tables
 # (measured 3,836 B host; rodata on chip). 3072 -> 3584 earlier:
@@ -91,7 +97,12 @@ DATA_BUDGET_BYTES = 4608  # 4096 -> 4608 2026-12-23:
 # real cross .pool 214 KiB + 129 KiB loop = ~343 KiB of 368 KiB,
 # leaving ~22 KiB POOL headroom -- IR/morph state must trade
 # against that or shrink the loop, documented in architecture.md).
-BSS_BUDGET_BYTES = 358 * 1024  # 355 -> 358 KiB 2026-12-23:
+BSS_BUDGET_BYTES = 364 * 1024  # 358 -> 364 KiB 2026-12-23:
+# UAC1 capture+playback rings (2x512 stereo frames, ~4.2 KiB)
+# + battery gauge state (measured portable BSS 369,998 B host
+# proxy; real cross .pool 352,452 B of 368 KiB, ~24 KiB
+# headroom, .bss 21,520 B; linker ASSERTs are authoritative).
+# 355 -> 358 KiB earlier:
 # BLE SysEx/editor scratch (~0.75 KiB) + restore staging record
 # 768 B + session + larger USB editor reply scratch for backup
 # chunks (measured portable BSS 364,888 B, POOL headroom ~19 KiB).

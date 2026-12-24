@@ -17,6 +17,8 @@
 #include "flip_control.h"
 #include "flip_proto.h"
 #include "flip_usb.h"
+#include "flip_battery.h"
+#include "flip_ui.h"
 #include "flip_ble_midi.h"
 #include "../hal/flip_lcd_init.h"
 #include <stdio.h>
@@ -61,7 +63,11 @@ int32_t flip_hal_read_encoder_delta(void)
     stub_encoder = 0;
     return d;
 }
-uint32_t flip_hal_read_adc(uint32_t channel) { (void)channel; return 2048; }
+static uint32_t stub_adc[4] = {2048, 2048, 2048, 2048};
+uint32_t flip_hal_read_adc(uint32_t channel)
+{
+    return channel < 4 ? stub_adc[channel] : 0;
+}
 static uint32_t stub_volume = 800;
 static uint32_t stub_ms = 0;
 uint32_t flip_hal_read_volume_pct(void) { return stub_volume; }
@@ -353,8 +359,15 @@ int main(void)
           "80 user preset slots exposed");
 
     double rms_by_preset[FLIP_FACTORY_PRESET_COUNT];
+    bool amp_seen[FLIP_AMP_MODEL_COUNT] = { false };
+    bool cab_seen[FLIP_CAB_MODEL_COUNT] = { false };
+    char factory_names[FLIP_FACTORY_PRESET_COUNT][FLIP_PRESET_NAME_LEN];
     for (uint8_t s = 0; s < FLIP_FACTORY_PRESET_COUNT; s++) {
         flip_app_load_preset(s);
+        memcpy(factory_names[s], flip_app_current_preset()->name,
+               FLIP_PRESET_NAME_LEN);
+        amp_seen[flip_app_current_preset()->fx.amp_model] = true;
+        cab_seen[flip_app_current_preset()->fx.cab_model] = true;
         flip_fx_reset_tails(&flip_fx);
         double rms, dc;
         int peak;
@@ -372,6 +385,26 @@ int main(void)
     }
     CHECK(rms_by_preset[2] != rms_by_preset[0],
           "high-gain preset differs from clean preset");
+    {
+        bool names_unique = true, amps_covered = true,
+             cabs_covered = true;
+        for (int a = 0; a < FLIP_FACTORY_PRESET_COUNT; a++)
+            for (int b = a + 1; b < FLIP_FACTORY_PRESET_COUNT; b++)
+                if (strcmp(factory_names[a], factory_names[b]) == 0)
+                    names_unique = false;
+        for (int m = 0; m < FLIP_AMP_MODEL_COUNT; m++)
+            if (!amp_seen[m]) amps_covered = false;
+        for (int m = 0; m < FLIP_CAB_MODEL_COUNT; m++)
+            if (m != FLIP_CAB_IR && !cab_seen[m]) cabs_covered = false;
+        CHECK(names_unique, "80 factory preset names unique");
+        CHECK(amps_covered, "factory presets cover all 20 amp models");
+        CHECK(cabs_covered && !cab_seen[FLIP_CAB_IR],
+              "factory presets cover 20 built-in cabs, never user IR");
+        CHECK(FLIP_AMP_MODEL_COUNT == 20 &&
+              FLIP_CAB_BUILTIN_COUNT == 20 &&
+              FLIP_CAB_MODEL_COUNT == FLIP_CAB_BUILTIN_COUNT + 1,
+              "20 amp models, 20 built-in cabs + user IR");
+    }
 
     /* Silence in -> (near) silence out once tails decay. */
     flip_app_load_preset(0);
@@ -1020,6 +1053,41 @@ int main(void)
         for (int i = 256; i < 512; i++)
             if (abs(ol[i]) > fb_peak) fb_peak = abs(ol[i]);
         CHECK(fb_peak > 0, "IR model without IR falls back, not silent");
+        /* Broadband energy signature per cab model: all 21
+         * (20 built-in + user IR) must sound distinct. */
+        int16_t mix_in[FLIP_BLOCK_SIZE], mix_l[FLIP_BLOCK_SIZE],
+                mix_r[FLIP_BLOCK_SIZE];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+            mix_in[i] = (int16_t)(6000.0 * sin(2.0 * 3.14159265 * 110.0 *
+                                               (double)i / 44118.0) +
+                                  4000.0 * sin(2.0 * 3.14159265 * 880.0 *
+                                               (double)i / 44118.0) +
+                                  2500.0 * sin(2.0 * 3.14159265 * 3520.0 *
+                                               (double)i / 44118.0));
+        int64_t cab_sig[FLIP_CAB_MODEL_COUNT];
+        for (int m = 0; m < FLIP_CAB_MODEL_COUNT; m++) {
+            cp.cab_model = (uint8_t)m;
+            flip_fx_init(&cabfx, &cp);
+            if (m == FLIP_CAB_IR) {
+                static const int16_t ir[4] = {16384, 8192, 4096, 2048};
+                (void)flip_fx_load_ir(&cabfx, ir, 4);
+            }
+            int64_t e = 0;
+            for (int blk = 0; blk < 200; blk++) {
+                flip_fx_process(&cabfx, mix_in, mix_in, mix_l, mix_r,
+                                FLIP_BLOCK_SIZE);
+                if (blk >= 50)
+                    for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+                        e += (int64_t)mix_l[i] * mix_l[i] + mix_l[i];
+            }
+            cab_sig[m] = e;
+            CHECK(e > 1000000, "cab model audible (broadband)");
+        }
+        bool cab_distinct = true;
+        for (int a = 0; a < FLIP_CAB_MODEL_COUNT; a++)
+            for (int b = a + 1; b < FLIP_CAB_MODEL_COUNT; b++)
+                if (cab_sig[a] == cab_sig[b]) cab_distinct = false;
+        CHECK(cab_distinct, "all cab models sound distinct");
     }
 
     /* ---- Storage base: atomic NOR records + fault injection ---- */
@@ -1218,26 +1286,58 @@ int main(void)
               (dev[10] | (dev[11] << 8)) == (int)FLIP_USB_PID,
               "usb device descriptor VID/PID/EP0");
         const uint8_t *cfg = flip_usb_config_descriptor(&len);
-        CHECK(len == 86 && cfg[1] == 2 &&
-              (cfg[2] | (cfg[3] << 8)) == len && cfg[4] == 2,
+        CHECK(len == 234 && cfg[1] == 2 &&
+              (cfg[2] | (cfg[3] << 8)) == len && cfg[4] == 4,
               "usb config descriptor total/interfaces");
-        /* Walk the config: every descriptor length must tile it,
-         * and the MIDI streaming interface must carry bulk EP1
-         * OUT + 0x81 IN. */
-        int pos = 0, midi_eps = 0; bool midi_if = false, tiles = true;
+        /* Walk the config: every descriptor length must tile it.
+         * Composite UAC1+MIDI: IF0 control, IF1 capture alt1 iso
+         * IN EP2, IF2 playback alt1 iso OUT EP3 (both 192 B,
+         * 44.1 kHz stereo 16-bit format, no rate control), IF3
+         * MIDI bulk EP1 both ways; alt 0 of IF1/IF2 endpointless. */
+        int pos = 0, midi_eps = 0, cap_ep = 0, play_ep = 0;
+        int formats = 0, cs_eps = 0, alt0_eps = 0;
+        int cur_if = -1, cur_alt = -1, cur_sub = -1;
+        bool tiles = true;
         while (pos < len) {
             int dl = cfg[pos];
             if (dl < 2 || pos + dl > len) { tiles = false; break; }
-            if (cfg[pos + 1] == 4 && dl >= 9)
-                midi_if = cfg[pos + 5] == 1 && cfg[pos + 6] == 3;
-            if (cfg[pos + 1] == 5 && midi_if && (cfg[pos + 3] & 3) == 2 &&
-                (cfg[pos + 2] == FLIP_USB_EP_MIDI_OUT ||
-                 cfg[pos + 2] == FLIP_USB_EP_MIDI_IN))
-                midi_eps++;
+            const uint8_t *d = cfg + pos;
+            if (d[1] == 4 && dl >= 9) {
+                cur_if = d[2]; cur_alt = d[3]; cur_sub = d[6];
+                CHECK(d[5] == 1, "usb interface class audio");
+            } else if (d[1] == 5 && dl >= 9) {
+                int maxp = d[4] | (d[5] << 8);
+                if (cur_sub == 3 && (d[3] & 3) == 2 &&
+                    (d[2] == FLIP_USB_EP_MIDI_OUT ||
+                     d[2] == FLIP_USB_EP_MIDI_IN))
+                    midi_eps++;
+                if (cur_if == 1 && cur_alt == 1 &&
+                    d[2] == FLIP_USB_EP_AUDIO_IN &&
+                    (d[3] & 3) == 1 && maxp == 192 && d[6] == 1)
+                    cap_ep++;
+                if (cur_if == 2 && cur_alt == 1 &&
+                    d[2] == FLIP_USB_EP_AUDIO_OUT &&
+                    (d[3] & 3) == 1 && maxp == 192 && d[6] == 1)
+                    play_ep++;
+                if ((cur_if == 1 || cur_if == 2) && cur_alt == 0)
+                    alt0_eps++;
+            } else if (d[1] == 0x24 && dl >= 11 && d[2] == 2 &&
+                       d[3] == 1) {
+                /* Type I format: 2ch, 2B subframe, 16-bit, 44100 */
+                if (d[4] == 2 && d[5] == 2 && d[6] == 16 &&
+                    d[7] == 1 &&
+                    (d[8] | (d[9] << 8) | (d[10] << 16)) == 44100)
+                    formats++;
+            } else if (d[1] == 0x25 && dl >= 7 && d[2] == 1) {
+                if (d[3] == 0) cs_eps++; /* no rate control */
+            }
             pos += dl;
         }
         CHECK(tiles && pos == len && midi_eps == 2,
               "usb config tiles, MIDI bulk EP1 both ways");
+        CHECK(cap_ep == 1 && play_ep == 1 && alt0_eps == 0 &&
+              formats == 2 && cs_eps == 2,
+              "usb UAC1 capture/playback iso EP2/EP3 44.1k stereo");
         const uint8_t *prod = flip_usb_string_descriptor(2, &len);
         CHECK(prod && prod[1] == 3 && prod[0] == len && len == 40,
               "usb product string descriptor");
@@ -1297,6 +1397,201 @@ int main(void)
         CHECK(flip_usb_midi_stats()->sysex_bad == bad_before + 1,
               "usb-midi garbage SysEx dropped");
         flip_app_load_preset(0);
+    }
+
+    /* ---- UAC1 audio data path: rings, packets, app tap/mix ---- */
+    {
+        static int16_t l[600], r[600];
+        static uint8_t pkt[FLIP_USB_AUDIO_MAX_PACKET];
+        for (int i = 0; i < 600; i++) {
+            l[i] = (int16_t)i;
+            r[i] = (int16_t)-i;
+        }
+        flip_usb_audio_reset();
+        /* Not streaming (alt 0): everything is a counted no-op. */
+        flip_usb_audio_capture_push(l, r, 32);
+        CHECK(flip_usb_audio_capture_packet(pkt, sizeof(pkt)) == 0 &&
+              flip_usb_audio_stats()->capture_packets == 0,
+              "uac capture idle at alt 0");
+        /* Capture: 44/44/44/44/45 frame pattern, LE stereo. */
+        flip_usb_audio_set_streaming(true, false);
+        CHECK(flip_usb_audio_capture_streaming() &&
+              !flip_usb_audio_playback_streaming(),
+              "uac capture streaming after alt 1");
+        flip_usb_audio_capture_push(l, r, 600);
+        int total = 0, last = 0;
+        for (int i = 0; i < 10; i++) {
+            last = flip_usb_audio_capture_packet(pkt, sizeof(pkt));
+            total += last;
+        }
+        /* 44.1 frames/ms: nine 44-frame packets, one 45. */
+        CHECK(total == 441 * 4 && last == 180,
+              "uac capture packet sizes 44.1 frames/ms pattern");
+        /* First packet held frames 0..43; check a fresh stream's
+         * sample order/endianness exactly. */
+        flip_usb_audio_set_streaming(false, false);
+        flip_usb_audio_set_streaming(true, false);
+        flip_usb_audio_capture_push(l + 10, r + 10, 50);
+        CHECK(flip_usb_audio_capture_packet(pkt, sizeof(pkt)) == 176 &&
+              pkt[0] == 10 && pkt[1] == 0 &&
+              (int16_t)(pkt[2] | (pkt[3] << 8)) == -10 &&
+              pkt[4] == 11,
+              "uac capture packet LE stereo sample order");
+        /* Short ring: silence-padded, underrun counted (50-44=6
+         * left, next packet needs 44: 38 silence frames). */
+        uint32_t und = flip_usb_audio_stats()->capture_underrun_frames;
+        CHECK(flip_usb_audio_capture_packet(pkt, sizeof(pkt)) == 176 &&
+              flip_usb_audio_stats()->capture_underrun_frames ==
+                  und + 38 &&
+              pkt[6 * 4] == 0 && pkt[100] == 0,
+              "uac capture underrun silence-padded + counted");
+        /* Overflow drops incoming, counted (512 ring). */
+        flip_usb_audio_set_streaming(false, false);
+        flip_usb_audio_set_streaming(true, false);
+        uint32_t ovr = flip_usb_audio_stats()->capture_overrun_frames;
+        flip_usb_audio_capture_push(l, r, 600);
+        CHECK(flip_usb_audio_stats()->capture_overrun_frames ==
+                  ovr + 88,
+              "uac capture overrun drops incoming + counted");
+        /* Playback: bad lengths dropped, mix + saturation +
+         * underrun silence. */
+        flip_usb_audio_set_streaming(false, true);
+        uint8_t bad_pkt[6] = {0};
+        flip_usb_audio_playback_packet(bad_pkt, sizeof(bad_pkt));
+        CHECK(flip_usb_audio_stats()->playback_bad_packets == 1,
+              "uac playback partial-frame packet dropped");
+        static uint8_t play_pkt[176];
+        for (int i = 0; i < 44; i++) {
+            play_pkt[i * 4] = 0xE8; play_pkt[i * 4 + 1] = 0x03;
+            play_pkt[i * 4 + 2] = 0x18; play_pkt[i * 4 + 3] = 0xFC;
+        } /* L=+1000, R=-1000 */
+        flip_usb_audio_playback_packet(play_pkt, sizeof(play_pkt));
+        int16_t ol[32] = {0}, orr[32] = {0};
+        flip_usb_audio_playback_mix(ol, orr, 32);
+        CHECK(ol[0] == 1000 && orr[0] == -1000 && ol[31] == 1000,
+              "uac playback mixes host samples");
+        memset(ol, 0, sizeof(ol)); memset(orr, 0, sizeof(orr));
+        uint32_t pund = flip_usb_audio_stats()->playback_underrun_frames;
+        flip_usb_audio_playback_mix(ol, orr, 32);
+        CHECK(ol[11] == 1000 && ol[12] == 0 &&
+              flip_usb_audio_stats()->playback_underrun_frames ==
+                  pund + 20,
+              "uac playback underrun silence + counted");
+        for (int i = 0; i < 44; i++) {
+            play_pkt[i * 4] = 0x30; play_pkt[i * 4 + 1] = 0x75;
+            play_pkt[i * 4 + 2] = 0x30; play_pkt[i * 4 + 3] = 0x75;
+        } /* +30000 both */
+        flip_usb_audio_playback_packet(play_pkt, sizeof(play_pkt));
+        for (int i = 0; i < 32; i++) ol[i] = orr[i] = 30000;
+        flip_usb_audio_playback_mix(ol, orr, 32);
+        CHECK(ol[0] == 32767 && orr[0] == 32767,
+              "uac playback mix saturates, never wraps");
+        /* App integration: playback mixes post-chain, capture
+         * taps the final output. Silence in + loud host packet
+         * must reach the output and the capture ring. */
+        flip_usb_audio_reset();
+        flip_usb_audio_set_streaming(true, true);
+        flip_app_load_preset(0);
+        flip_usb_audio_playback_packet(play_pkt, sizeof(play_pkt));
+        int16_t zil[32] = {0}, zol[32], zor[32];
+        flip_app_process_block(zil, zil, zol, zor, 32);
+        int peak = 0;
+        for (int i = 0; i < 32; i++)
+            if (abs(zol[i]) > peak) peak = abs(zol[i]);
+        CHECK(peak > 1000, "uac playback audible through app block");
+        CHECK(flip_usb_audio_capture_packet(pkt, sizeof(pkt)) == 176 &&
+              flip_usb_audio_stats()->capture_packets == 1,
+              "uac capture taps processed app output");
+        flip_usb_audio_reset();
+    }
+
+    /* ---- Battery gauge: honest UNVERIFIED + simulated ADC ---- */
+    {
+        /* Shipped default: ch9 unverified, no percent ever, but
+         * the raw count is tracked for bring-up diagnostics. */
+        flip_battery_reset();
+        for (int i = 0; i < 10; i++) flip_battery_feed(2048);
+        const flip_battery_status_t *b = flip_battery_status();
+        CHECK(b->state == FLIP_BATTERY_UNKNOWN && b->percent == -1 &&
+              !b->verified && b->raw_filtered == 2048 &&
+              b->samples == 10,
+              "battery unverified: unknown percent, raw tracked");
+        /* Degenerate calibration refused. */
+        flip_battery_cal_t bad = {3000, 1000, true};
+        flip_battery_set_calibration(&bad);
+        flip_battery_feed(2000);
+        CHECK(flip_battery_status()->percent == -1,
+              "battery degenerate calibration refused");
+        /* Simulated verified calibration (empty 1000, full
+         * 3000 counts): the logic the UI will use once hardware
+         * confirms ch9 + divider. */
+        flip_battery_cal_t sim = {1000, 3000, true};
+        flip_battery_set_calibration(&sim);
+        flip_battery_feed(2000); /* seeds EMA: exactly 50% */
+        b = flip_battery_status();
+        CHECK(b->percent == 50 && b->state == FLIP_BATTERY_NORMAL,
+              "battery simulated 50% NORMAL");
+        for (int i = 0; i < 60; i++) flip_battery_feed(1300);
+        b = flip_battery_status();
+        CHECK(b->percent >= 14 && b->percent <= 16 &&
+              b->state == FLIP_BATTERY_LOW,
+              "battery simulated ~15% LOW");
+        /* Hysteresis: 22% does not exit LOW, 30% does. */
+        for (int i = 0; i < 60; i++) flip_battery_feed(1440);
+        CHECK(flip_battery_status()->state == FLIP_BATTERY_LOW,
+              "battery LOW hysteresis holds at 22%");
+        for (int i = 0; i < 60; i++) flip_battery_feed(1600);
+        CHECK(flip_battery_status()->state == FLIP_BATTERY_NORMAL,
+              "battery LOW exits at 30%");
+        for (int i = 0; i < 60; i++) flip_battery_feed(1100);
+        b = flip_battery_status();
+        CHECK(b->percent <= 6 && b->state == FLIP_BATTERY_CRITICAL,
+              "battery simulated ~5% CRITICAL");
+        for (int i = 0; i < 60; i++) flip_battery_feed(2980);
+        b = flip_battery_status();
+        CHECK(b->percent >= 98 && b->state == FLIP_BATTERY_FULL,
+              "battery simulated ~99% FULL");
+        /* Clamps at both ends of the calibration span. */
+        for (int i = 0; i < 60; i++) flip_battery_feed(3500);
+        CHECK(flip_battery_status()->percent == 100,
+              "battery percent clamps at 100");
+        for (int i = 0; i < 60; i++) flip_battery_feed(500);
+        CHECK(flip_battery_status()->percent == 0 &&
+              flip_battery_status()->state == FLIP_BATTERY_CRITICAL,
+              "battery percent clamps at 0");
+        /* Rails/out-of-range are invalid; 3 in a row drops the
+         * reading to UNKNOWN, next valid sample reseeds. */
+        flip_battery_feed(0);
+        flip_battery_feed(4095);
+        CHECK(flip_battery_status()->percent == 0,
+              "battery two invalid samples keep last reading");
+        flip_battery_feed(-1);
+        b = flip_battery_status();
+        CHECK(b->state == FLIP_BATTERY_UNKNOWN && b->percent == -1 &&
+              b->invalid >= 3,
+              "battery sustained invalid -> UNKNOWN");
+        flip_battery_feed(2000);
+        CHECK(flip_battery_status()->percent == 50,
+              "battery reseeds on next valid sample");
+        /* UI state: simulated ADC through the real app path
+         * (main_iter samples adc[3], status bar fills teal at
+         * 50%); the shipped unverified default renders empty. */
+        flip_app_init(); /* resets gauge to unverified */
+        stub_adc[3] = 2000;
+        (void)flip_app_main_iter();
+        flip_app_render_ui();
+        CHECK(flip_battery_status()->percent == -1 &&
+              captured[13 * FLIP_LCD_WIDTH + 202] != UI_COL_TEAL,
+              "battery UI empty shell while unverified");
+        flip_battery_set_calibration(&sim);
+        stub_ms += 300; /* past the 250 ms sample throttle */
+        (void)flip_app_main_iter();
+        flip_app_render_ui();
+        CHECK(flip_battery_status()->percent == 50 &&
+              captured[13 * FLIP_LCD_WIDTH + 202] == UI_COL_TEAL,
+              "battery UI fills teal at simulated 50%");
+        stub_adc[3] = 2048;
+        flip_battery_reset();
     }
 
     /* ---- Global 5-band EQ: response, persistence, editor, UI ---- */
@@ -1849,8 +2144,8 @@ int main(void)
         (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
         flip_app_load_preset(40);
         CHECK(legacy_ok &&
-              strcmp(flip_app_current_preset()->name, "USER 41") == 0,
-              "restore v1 kind 40 -> EQ, P41 untouched");
+              strcmp(flip_app_current_preset()->name, "CLOUD CHORUS") == 0,
+              "restore v1 kind 40 -> EQ, P41 factory untouched");
         /* Full 83-record v2 manifest in two proto-sized batches. */
         msg.payload[0] = 4; msg.payload[1] = 42;
         for (int k = 0; k < 42; k++) {
@@ -2661,7 +2956,9 @@ int main(void)
             in[i] = (int16_t)(9000.0 * sin(2.0 * 3.14159265 * 220.0 *
                                            (double)i / 44118.0));
         /* Energy signature per model; all must differ + be audible. */
-        int64_t sig[16]; int n_sig = 0;
+        int64_t sig[FLIP_MOD_MODEL_COUNT + FLIP_AMP_MODEL_COUNT +
+                    FLIP_DRIVE_MODEL_COUNT];
+        int n_sig = 0;
         for (int kind = 0; kind < 3; kind++) {
             int count = kind == 0 ? FLIP_MOD_MODEL_COUNT :
                         kind == 1 ? FLIP_AMP_MODEL_COUNT :
@@ -2689,7 +2986,13 @@ int main(void)
         }
         bool distinct = true;
         /* Within each family signatures must differ. */
-        const int fam[3][2] = {{0,4},{4,10},{10,14}};
+        const int fam[3][2] = {
+            {0, FLIP_MOD_MODEL_COUNT},
+            {FLIP_MOD_MODEL_COUNT,
+             FLIP_MOD_MODEL_COUNT + FLIP_AMP_MODEL_COUNT},
+            {FLIP_MOD_MODEL_COUNT + FLIP_AMP_MODEL_COUNT,
+             FLIP_MOD_MODEL_COUNT + FLIP_AMP_MODEL_COUNT +
+                 FLIP_DRIVE_MODEL_COUNT}};
         for (int f = 0; f < 3; f++)
             for (int a = fam[f][0]; a < fam[f][1]; a++)
                 for (int b = a + 1; b < fam[f][1]; b++)
@@ -2757,6 +3060,35 @@ int main(void)
         /* FUZZ (drive_model 3) must persist + be editor-settable. */
         CHECK(flip_param_meta(FLIP_PID_DRIVE_MODEL)->max == 3,
               "drive_model PID max covers FUZZ");
+        /* 20/20 expansion: PID ranges, clamp, schema round-trip
+         * of the last amp/cab IDs (no schema version bump). */
+        CHECK(flip_param_meta(FLIP_PID_AMP_MODEL)->max ==
+                  FLIP_AMP_MODEL_COUNT - 1 &&
+              flip_param_meta(FLIP_PID_CAB_MODEL)->max ==
+                  FLIP_CAB_MODEL_COUNT - 1,
+              "amp/cab PID max covers all models");
+        flip_fx_params_t mp = base;
+        CHECK(flip_param_set(&mp, FLIP_PID_AMP_MODEL, 99) == 0 &&
+              mp.amp_model == FLIP_AMP_MODEL_COUNT - 1 &&
+              flip_param_set(&mp, FLIP_PID_CAB_MODEL, 99) == 0 &&
+              mp.cab_model == FLIP_CAB_MODEL_COUNT - 1,
+              "amp/cab PID set clamps to last model");
+        memset(&pd, 0, sizeof(pd));
+        memcpy(pd.name, "MODELS20", 9);
+        pd.fx = base;
+        pd.fx.amp_model = FLIP_AMP_ACOUSTIC;
+        pd.fx.cab_model = FLIP_CAB_AIR_2X12;
+        pd.scenes[0] = pd.fx;
+        pd.scenes[0].amp_model = FLIP_AMP_DOOM;
+        pd.scenes[0].cab_model = FLIP_CAB_IR;
+        CHECK(flip_preset_serialize(&pd, buf, sizeof(buf)) ==
+                  FLIP_PRESET_SERIAL_SIZE &&
+              flip_preset_deserialize(&back, buf, sizeof(buf)) == 0 &&
+              back.fx.amp_model == FLIP_AMP_ACOUSTIC &&
+              back.fx.cab_model == FLIP_CAB_AIR_2X12 &&
+              back.scenes[0].amp_model == FLIP_AMP_DOOM &&
+              back.scenes[0].cab_model == FLIP_CAB_IR,
+              "schema v3 round-trips new amp/cab IDs, IR stays 3");
     }
 
     /* KEYS synth: BLE/USB notes sound, sustain holds, release ends. */

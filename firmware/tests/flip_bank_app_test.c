@@ -79,10 +79,9 @@ int main(void)
     /* Empty bank: factory defaults on every slot. */
     boot_fresh();
     CHECK(flip_app_bank() != NULL, "bank opens on blank flash");
-    static const int factory_drive[FLIP_FACTORY_PRESET_COUNT] =
-        { 25, 55, 70, 80 };
+    static const int factory_drive[4] = { 25, 55, 70, 80 };
     bool factory_ok = true;
-    for (uint8_t slot = 0; slot < FLIP_FACTORY_PRESET_COUNT; slot++) {
+    for (uint8_t slot = 0; slot < 4; slot++) {
         flip_app_load_preset(slot);
         if (flip_app_param_value(FLIP_PARAM_DRIVE) !=
                 factory_drive[slot] ||
@@ -141,30 +140,46 @@ int main(void)
           "edit->save->reboot->load identical params");
     CHECK(!flip_app_preset_dirty(), "clean after reboot load");
 
-    /* 80 user slots: empty-bank fallback cycles the 4 factory
-     * voicings (slot N -> voicing N mod 4), slots past P04 are
-     * named USER NN, navigation wraps P80 <-> P01, and a saved
-     * high slot survives reboot. */
+    /* 80 user slots: every empty slot loads its own factory
+     * preset (unique names, all 20 amps + 20 built-in cabs
+     * covered, never the user IR), navigation wraps
+     * P80 <-> P01, and a saved high slot survives reboot. */
     boot_fresh();
-    bool cycle_ok = flip_app_preset_count() == FLIP_USER_PRESET_COUNT;
+    bool cycle_ok = flip_app_preset_count() == FLIP_USER_PRESET_COUNT &&
+                    FLIP_FACTORY_PRESET_COUNT == FLIP_USER_PRESET_COUNT;
+    bool amp_seen[FLIP_AMP_MODEL_COUNT] = { false };
+    bool cab_seen[FLIP_CAB_MODEL_COUNT] = { false };
+    char names[FLIP_USER_PRESET_COUNT][FLIP_PRESET_NAME_LEN];
     for (uint8_t slot = 0; slot < FLIP_USER_PRESET_COUNT; slot++) {
         flip_app_load_preset(slot);
-        if (flip_preset_slot != slot || flip_app_preset_dirty() ||
-            flip_app_param_value(FLIP_PARAM_DRIVE) !=
-                factory_drive[slot % FLIP_FACTORY_PRESET_COUNT])
+        memcpy(names[slot], flip_app_current_preset()->name,
+               FLIP_PRESET_NAME_LEN);
+        amp_seen[flip_app_current_preset()->fx.amp_model] = true;
+        cab_seen[flip_app_current_preset()->fx.cab_model] = true;
+        if (flip_preset_slot != slot || flip_app_preset_dirty())
             cycle_ok = false;
     }
-    CHECK(cycle_ok, "all 80 empty slots: voicing cycles, clean");
-    CHECK(strcmp(flip_app_current_preset()->name, "USER 80") == 0,
-          "empty P80 named USER 80");
+    for (int a = 0; a < FLIP_USER_PRESET_COUNT; a++)
+        for (int b = a + 1; b < FLIP_USER_PRESET_COUNT; b++)
+            if (strcmp(names[a], names[b]) == 0) cycle_ok = false;
+    for (int m = 0; m < FLIP_AMP_MODEL_COUNT; m++)
+        if (!amp_seen[m]) cycle_ok = false;
+    for (int m = 0; m < FLIP_CAB_MODEL_COUNT; m++)
+        if (m != FLIP_CAB_IR && !cab_seen[m]) cycle_ok = false;
+    if (cab_seen[FLIP_CAB_IR]) cycle_ok = false;
+    CHECK(cycle_ok,
+          "all 80 empty slots: unique factory presets, 20/20 cover");
+    CHECK(strcmp(flip_app_current_preset()->name, "FLIPSIDE") == 0 &&
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 77,
+          "empty P80 is FLIPSIDE factory preset, drive 77");
     tap(FLIP_BTN_RIGHT); /* PLAY: P80 -> P01 wrap */
     CHECK(flip_preset_slot == 0, "RIGHT wraps P80 -> P01");
     tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1,
           "LEFT wraps P01 -> P80");
-    flip_app_edit_param(+7); /* DRIVE (LEAD voicing 80) -> 87 */
+    flip_app_edit_param(+7); /* DRIVE (FLIPSIDE 77) -> 84 */
     CHECK(flip_app_preset_dirty() &&
-          flip_app_param_value(FLIP_PARAM_DRIVE) == 87,
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 84,
           "edit on P80 marks dirty");
     tap(FLIP_BTN_HOME); /* CHAIN: chord saves high slot */
     step(FLIP_BTN_LEFT | FLIP_BTN_RIGHT, 0);
@@ -174,12 +189,12 @@ int main(void)
     tap(FLIP_BTN_RIGHT); /* wrap to P01 */
     tap(FLIP_BTN_LEFT);  /* back to P80: stored, not fallback */
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1 &&
-          flip_app_param_value(FLIP_PARAM_DRIVE) == 87 &&
-          strcmp(flip_app_current_preset()->name, "USER 80") == 0,
+          flip_app_param_value(FLIP_PARAM_DRIVE) == 84 &&
+          strcmp(flip_app_current_preset()->name, "FLIPSIDE") == 0,
           "navigation reloads stored P80");
     reboot();
     flip_app_load_preset(FLIP_USER_PRESET_COUNT - 1);
-    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 87 &&
+    CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 84 &&
           !flip_app_preset_dirty(),
           "stored P80 survives reboot");
     flip_app_load_preset(FLIP_USER_PRESET_COUNT); /* wraps mod 80 */
@@ -201,7 +216,7 @@ int main(void)
               "footswitch config saves beside P80");
         reboot();
         flip_app_load_preset(79);
-        CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 87 &&
+        CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 84 &&
               flip_app_global_eq()->gain_x2[2] == 6 &&
               flip_app_setlist()->entries[0] == 79 &&
               flip_app_footswitch()->action[2] == FLIP_FS_MUTE,
@@ -211,19 +226,19 @@ int main(void)
         for (size_t i = 0; i < sizeof(high_cuts) / sizeof(high_cuts[0]);
              i++) {
             flip_app_load_preset(79);
-            flip_app_edit_param(+3); /* 87 -> 90 = new */
+            flip_app_edit_param(+3); /* 84 -> 87 = new */
             flip_bank_inject_fault(flip_app_bank(), high_cuts[i]);
             (void)flip_app_save_preset();
             reboot();
             flip_app_load_preset(79);
             int drive = flip_app_param_value(FLIP_PARAM_DRIVE);
-            if ((drive != 87 && drive != 90) ||
+            if ((drive != 84 && drive != 87) ||
                 flip_app_global_eq()->gain_x2[2] != 6 ||
                 flip_app_setlist()->entries[0] != 79 ||
                 flip_app_footswitch()->action[2] != FLIP_FS_MUTE)
                 high_atomic = false;
             /* Restore the old value cleanly for the next cut. */
-            if (drive == 90) {
+            if (drive == 87) {
                 flip_app_edit_param(-3);
                 if (flip_app_save_preset() != 0) high_atomic = false;
             }

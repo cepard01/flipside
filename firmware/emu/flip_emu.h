@@ -93,6 +93,12 @@ void flip_emu_advance_ms(uint32_t ms);
  * sample and the pumped block count since init. Without a playback
  * device the pump runs a fixed cadence, so both are deterministic. */
 void flip_emu_inject_volume_pct(uint32_t pct);
+/* Simulated ADC counts (12-bit scale, clamped). Channel 3 is
+ * the battery slot (chip SARADC ch9, UNVERIFIED): injecting it
+ * drives the real gauge path in flip_app_main_iter, but the
+ * shipped unverified calibration still reports percent unknown
+ * until a test installs a simulated verified calibration
+ * (flip_battery.h). */
 void flip_emu_inject_adc(uint32_t channel, uint32_t value);
 void flip_emu_set_tone(bool enabled);
 uint32_t flip_emu_pump_audio(uint32_t blocks);

@@ -18,7 +18,7 @@
  *     FLIP_BTN_PARA is emulator-only; there is no PARA chip pin.
  *     Encoder PC0/PC1, Volume pot PA10 (SARADC ch2, confirmed vs stock),
  *     Battery PC10 (SARADC ch9, UNVERIFIED: stock UI did not confirm it)
- *   USB Device FS: MIDI EP1, CDC EP2/3, UAC EP4
+ *   USB Device FS: MIDI EP1 bulk, UAC1 EP2 iso IN / EP3 iso OUT
  *   Watchdog: P33 (FM1_P3_WDT_CON=0x80, clear key 0x5A)
  *   System clock: 24 MHz crystal, stock ~360 MHz (PLL1 540 MHz * 2/3)
  *
@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include "flip_app.h"
 #include "flip_lcd_init.h"
+#include "flip_usb.h"
 
 /* ========================================================================
  *  JieLi pi32v2 register definitions (from pendel-bsp fm1_cc.h, fm1_gpio.h, etc.)
@@ -278,6 +279,16 @@ static void lcd_write_pixels(const flip_color_t *pixels, uint32_t count,
         lcd_write_data(lcd_row, chunk * 2u);
         pixels += chunk;
         count -= chunk;
+        /* Isochronous USB audio has a 1 ms frame deadline and
+         * no retry, but a full-frame blit blocks the main loop
+         * far longer than that: while either direction streams,
+         * service the device stack between LCD rows so EP2/EP3
+         * packets keep moving. The poll is bounded (a few SIE
+         * round trips) and a no-op cost when not streaming is
+         * just the two flag reads. Audio ISR preempts as usual. */
+        if (flip_usb_audio_capture_streaming() ||
+            flip_usb_audio_playback_streaming())
+            flip_hal_usb_poll();
     }
 }
 
@@ -637,6 +648,14 @@ void flip_audio_isr_c(void)
     if (pending & PA_AUDIO_OUT) {
         PA_ALNK_CON2 |= 1u << 0;
         half = ((PA_ALNK_CON0 >> 12) & 1u) ^ 1u;
+        /* UAC isochronous service (EP3 take / EP2 queue) before
+         * the DSP blocks: the 1 ms iso deadline cannot wait for
+         * main-loop bursts between ISR halves. No-op unless a
+         * host is streaming; see flip_usb_jieli.c. */
+        {
+            void flip_usb_jieli_audio_service(void);
+            flip_usb_jieli_audio_service();
+        }
         if (audio_cb) {
             /* One 64-frame DMA half = whole FLIP_BLOCK_SIZE blocks,
              * the same contract the emulator pumps. */
@@ -857,8 +876,19 @@ int flip_hal_run(void)
             uint32_t start = flip_hal_ms();
             while (flip_hal_usb_needs_service() &&
                    (uint32_t)(flip_hal_ms() - start) < 25u) {
-                uint32_t t = flip_hal_ms();
-                while (flip_hal_ms() == t) flip_hal_wdt_feed();
+                /* While UAC audio streams, poll continuously:
+                 * isochronous frames have a 1 ms deadline with
+                 * no retry, and a once-per-ms tick wait drifts
+                 * against the host SOF phase and misses frames
+                 * (measured ~1/3 empty in the emulator). The
+                 * SIE round trips pace the loop; the audio ISR
+                 * preempts throughout. Editor/MIDI traffic
+                 * keeps the gentler 1 ms cadence. */
+                if (!flip_usb_audio_capture_streaming() &&
+                    !flip_usb_audio_playback_streaming()) {
+                    uint32_t t = flip_hal_ms();
+                    while (flip_hal_ms() == t) flip_hal_wdt_feed();
+                }
                 flip_hal_usb_poll();
             }
         }

@@ -338,5 +338,147 @@ class SfcTest(unittest.TestCase):
             fw.parse_fwsc(bytes(package))
 
 
+class CanonicalManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.package = bytearray(fw.build_fwsc(fake_app(3000)))
+
+    def test_reserved_field_must_be_zero(self):
+        pkg = bytearray(self.package)
+        pkg[fw.MANIFEST_OFFSET + 14:fw.MANIFEST_OFFSET + 16] = \
+            struct.pack("<H", 1)
+        fix_manifest_crc(pkg)
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            fw.parse_fwsc(bytes(pkg))
+
+    def test_garbage_after_string_terminator_rejected(self):
+        pkg = bytearray(self.package)
+        # version field at manifest+72: "1.0.0\0..." -> plant junk in pad
+        pkg[fw.MANIFEST_OFFSET + 72 + 10] = ord("X")
+        fix_manifest_crc(pkg)
+        with self.assertRaisesRegex(ValueError, "after its terminator"):
+            fw.parse_fwsc(bytes(pkg))
+
+    def test_control_bytes_in_string_rejected(self):
+        pkg = bytearray(self.package)
+        pkg[fw.MANIFEST_OFFSET + 72] = 0x01
+        fix_manifest_crc(pkg)
+        with self.assertRaisesRegex(ValueError, "printable ASCII"):
+            fw.parse_fwsc(bytes(pkg))
+
+    def test_builder_rejects_control_and_nul_strings(self):
+        for bad in ("1.0\x00", "a\nb", "\x7f"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "printable"):
+                    fw.build_fwsc(fake_app(10), version=bad)
+
+
+class SfcVectorTest(unittest.TestCase):
+    """Full keystream vectors from the documented formula alone,
+    cross-pinned with the emulator's independent implementation
+    (emulator/crates/fm1-soc/src/fwsc.rs
+    sfc_keystream_matches_documented_formula_unverified).
+    UNVERIFIED: no captured vendor vector exists in this repo."""
+
+    VECTORS = {
+        # app area first block, k0 = 0x980F
+        0x4000: "0f3f7efcd9b264c8b162c48810012346"
+                "ad5a950b162c79d3a66dfbf6ecf9d3a6",
+        # second block reseeds from its address, k0 = 0x9807
+        0x4020: "072f5ebc59b264c8b162c488102061c2"
+                "a56bf7cf9e1d1b170f1e1d3a74c9b366",
+        # last block below the stock plain window (0xB5000)
+        0xB4FE0: "f7eefdfad58b374f9e3c78f0c1a367c"
+                 "ebd7ad5aa5489122469d2a469d2a469f3",
+        # seed wraps at 16 bits: repeats the first block's keystream
+        0x44000: "0f3f7efcd9b264c8b162c48810012346"
+                 "ad5a950b162c79d3a66dfbf6ecf9d3a6",
+    }
+
+    def test_keystream_vectors(self):
+        for addr, hexstream in self.VECTORS.items():
+            with self.subTest(addr=hex(addr)):
+                enc = fw.sfc_crypt(bytes(32), base_addr=addr)
+                self.assertEqual(enc.hex(), hexstream)
+                self.assertEqual(
+                    fw.sfc_crypt(enc, base_addr=addr), bytes(32))
+
+    def test_known_plaintext_at_0x5000(self):
+        plain = bytes((0x03 + 7 * i) % 256 for i in range(32))
+        cipher = bytes.fromhex(
+            "0c356fe4c69468be0e28bcba83d77748"
+            "1a8967655522d417cd7e21f0866db212")
+        # (ciphertext computed from the documented formula; the
+        # emulator pins the same pair, see class docstring)
+        self.assertEqual(fw.sfc_crypt(plain, base_addr=0x5000), cipher)
+        self.assertEqual(fw.sfc_crypt(cipher, base_addr=0x5000), plain)
+        # partial final block decrypts as the block's head
+        self.assertEqual(
+            fw.sfc_crypt(cipher[:4], base_addr=0x5000), plain[:4])
+
+    def test_undefined_bases_refused_not_guessed(self):
+        for base in (0x0, 0x3FE0, 0x4001, 0x4010, 0xFFFF0):
+            with self.subTest(base=hex(base)):
+                with self.assertRaises(ValueError):
+                    fw.sfc_crypt(bytes(32), base_addr=base)
+        with self.assertRaises(ValueError):
+            fw.sfc_crypt(bytes(32), chip_key=0x10000)
+        with self.assertRaises(ValueError):
+            fw.sfc_crypt(bytes(64), base_addr=fw.FLASH_SIZE - 32)
+
+
+class DryRunTest(unittest.TestCase):
+    def test_plan_sectors_and_blockers(self):
+        package = fw.build_fwsc(fake_app(9000))
+        plan = fw.dry_run_plan(package)
+        self.assertEqual(plan.app_sectors,
+                         (0x4000, 0x5000, 0x6000))
+        self.assertEqual(plan.head_sectors,
+                         (0x0, 0x1000, 0x2000, 0x3000))
+        self.assertEqual(plan.staging_sector, fw.OTA_STAGING)
+        joined = " ".join(plan.blockers)
+        self.assertIn("not the vendor UFW", joined)
+        self.assertIn("not a boot head", joined)
+        self.assertIn("plaintext", joined)
+        self.assertNotIn("preset bank", joined)
+        self.assertEqual(plan.warnings, ())
+
+    def test_encrypted_and_bank_overlap_blockers(self):
+        # padded app reaching past 0x65000 overlaps the preset bank
+        package = fw.build_fwsc(fake_app(0x62000), encrypt=True,
+                                product="Other_1", version="")
+        plan = fw.dry_run_plan(package)
+        joined = " ".join(plan.blockers)
+        self.assertIn("no captured vendor vector", joined)
+        self.assertIn("preset bank", joined)
+        self.assertEqual(len(plan.warnings), 2)
+
+    def test_dry_run_rejects_corrupt_package(self):
+        package = bytearray(fw.build_fwsc(fake_app(100)))
+        package[fw.APP_BASE] ^= 1
+        with self.assertRaises(ValueError):
+            fw.dry_run_plan(bytes(package))
+
+    def test_cli_dry_run_writes_nothing_and_same_path_refused(self):
+        run_cli = CliTest("test_build_verify_simulate_cli").run_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            app_path = Path(tmp) / "app.bin"
+            pkg_path = Path(tmp) / "out.fwsc"
+            app_path.write_bytes(fake_app(3000))
+            self.assertEqual(
+                run_cli(str(app_path), str(pkg_path)).returncode, 0)
+            before = sorted(p.name for p in Path(tmp).iterdir())
+            dry = run_cli("--dry-run", str(pkg_path))
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("DRY RUN", dry.stdout)
+            self.assertIn("BLOCKED, not flashable", dry.stdout)
+            self.assertIn("not permission to flash", dry.stdout)
+            self.assertEqual(
+                sorted(p.name for p in Path(tmp).iterdir()), before)
+            # build output over the input binary is refused, input kept
+            same = run_cli(str(app_path), str(app_path))
+            self.assertNotEqual(same.returncode, 0)
+            self.assertEqual(app_path.read_bytes(), fake_app(3000))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -56,6 +56,7 @@
 //!   actually reads and acknowledges. Peer actions before
 //!   advertising-ready are deferred until the link opens (cap 16);
 //!   an RX packet while advertising implies the connection first.
+//! * The bring-up state machine the stock firmware's traced sequence
 //!   performs: RF enabled (`WL_BTEN` `0x14000` bit 0) -> baseband
 //!   ready (BLE block enable `0x2fc80` bit 0 and engine control
 //!   `0x28000` bit 0) -> advertising-ready (the firmware's final
@@ -64,9 +65,17 @@
 //!   raises a periodic event interrupt (pending bit 0, status flag)
 //!   so the firmware's ISR path runs and must acknowledge it.
 //!
+//! Register/fact inventory, evidence grades and the open questions
+//! (advertising payload, pairing, GATT handles, descriptor format,
+//! TX path, central role): `emulator/docs/ble-radio.md`. Accesses
+//! this model cannot interpret are counted, never silently dropped:
+//! unknown column-port ops, columns past the modeled 32, peer RX
+//! payloads truncated to the 251-byte LL ceiling, and RX-mirror
+//! truncations (the diagnostic mirror holds 24 payload bytes).
+//!
 //! UNVERIFIED: everything about the actual radio — advertising
 //! interval and timing (the period here is a round 100 ms), channel
-//! behaviour, RX (no peer exists, so IRQ 29 never fires), the exact
+//! behaviour, real RX (IRQ 29 fires only from the virtual peer), the exact
 //! meaning of column 14 bit 15, and any register semantics beyond
 //! stored readback plus the status words above. This model proves
 //! the firmware reaches its advertising setup and services engine
@@ -224,6 +233,16 @@ pub struct Ble {
     pub peer_dropped: u64,
     pub gatt_writes: u64,
     pub gatt_fragments: u64,
+    /// Column-port commands with an op other than 2 (read) / 5
+    /// (write): dropped, but counted (no semantics invented).
+    pub column_unknown_ops: u64,
+    /// Column-port commands naming a column >= 32 (the modeled
+    /// file; the stock firmware uses 0..=16): dropped, counted.
+    pub column_out_of_range: u64,
+    /// Peer RX payloads truncated to the 251-byte LL ceiling.
+    pub rx_truncated: u64,
+    /// Head RX packets longer than the 24-byte diagnostic mirror.
+    pub mirror_truncated: u64,
     /// Firmware column writes (link, column, value) while a peer was
     /// connected, first 64: the observable TX-side surface (the stock
     /// firmware has never been seen to write one; if it starts, this
@@ -265,6 +284,10 @@ impl Default for Ble {
             peer_dropped: 0,
             gatt_writes: 0,
             gatt_fragments: 0,
+            column_unknown_ops: 0,
+            column_out_of_range: 0,
+            rx_truncated: 0,
+            mirror_truncated: 0,
             tx_column_writes: Vec::new(),
             isr_accesses: Vec::new(),
         }
@@ -286,12 +309,16 @@ impl Ble {
         let keep = (self.events, self.peer_connects, self.peer_disconnects,
                     self.rx_packets, self.rx_bytes, self.rx_acked,
                     self.peer_dropped, self.gatt_writes, self.gatt_fragments,
+                    self.column_unknown_ops, self.column_out_of_range,
+                    self.rx_truncated, self.mirror_truncated,
                     std::mem::take(&mut self.tx_column_writes),
                     std::mem::take(&mut self.isr_accesses));
         *self = Ble::default();
         (self.events, self.peer_connects, self.peer_disconnects,
          self.rx_packets, self.rx_bytes, self.rx_acked,
          self.peer_dropped, self.gatt_writes, self.gatt_fragments,
+         self.column_unknown_ops, self.column_out_of_range,
+         self.rx_truncated, self.mirror_truncated,
          self.tx_column_writes, self.isr_accesses) = keep;
     }
 
@@ -359,7 +386,9 @@ impl Ble {
                 let op = value & 0xf;
                 let link = ((value >> 4) & 0x3) as usize;
                 let col = ((value >> 10) & 0x3f) as usize;
-                if col < COLUMNS {
+                if col >= COLUMNS {
+                    self.column_out_of_range += 1;
+                } else {
                     match op {
                         5 => {
                             self.columns[link][col] = self.col_data as u16;
@@ -386,7 +415,7 @@ impl Ble {
                             }
                         }
                         2 => self.col_res = self.columns[link][col] as u32,
-                        _ => {}
+                        _ => self.column_unknown_ops += 1,
                     }
                 }
                 true
@@ -492,6 +521,11 @@ impl Ble {
     /// 17=len, 18=1 (present), 19=sequence, 20..=bytes packed LE.
     /// UNVERIFIED: a diagnostic exposure, not a hardware claim.
     fn mirror_rx(&mut self, seq: u64, pkt: &[u8]) {
+        if pkt.len() > (COLUMNS - 20) * 2 {
+            // columns 20..31 hold 24 bytes; column 17 still reports
+            // the true length, so the truncation is visible, counted
+            self.mirror_truncated += 1;
+        }
         // clear first: a shorter packet after a longer one must not
         // leave the previous packet's tail readable in the mirror
         self.clear_mirror();
@@ -585,6 +619,9 @@ impl Ble {
                     self.peer_dropped += 1;
                     return PeerOutcome::Dropped;
                 }
+                if pkt.len() > 251 {
+                    self.rx_truncated += 1;
+                }
                 pkt.truncate(251); // LL data payload ceiling
                 if self.rx_queue.len() >= RX_QUEUE_MAX {
                     // the firmware is not acking: a peer flooding RX
@@ -656,11 +693,14 @@ impl Ble {
         let tx: Vec<String> = self.tx_column_writes.iter()
             .map(|(l, c, v)| format!("{l}:{c}={v:#x}")).collect();
         format!(
-            "ble peer connected={} connects={} disconnects={} mtu={} rx_packets={} rx_bytes={} rx_acked={} rx_queued={} deferred={} dropped={} gatt_writes={} gatt_fragments={} tx_columns=[{}] isr_accesses=[{}]",
+            "ble peer connected={} connects={} disconnects={} mtu={} rx_packets={} rx_bytes={} rx_acked={} rx_queued={} deferred={} dropped={} gatt_writes={} gatt_fragments={} col_unknown={} col_range={} rx_truncated={} mirror_truncated={} tx_columns=[{}] isr_accesses=[{}]",
             self.peer_connected, self.peer_connects, self.peer_disconnects, self.mtu,
             self.rx_packets, self.rx_bytes,
             self.rx_acked, self.rx_queued(), self.peer_deferred(), self.peer_dropped,
-            self.gatt_writes, self.gatt_fragments, tx.join(","), isr.join(","))
+            self.gatt_writes, self.gatt_fragments,
+            self.column_unknown_ops, self.column_out_of_range,
+            self.rx_truncated, self.mirror_truncated,
+            tx.join(","), isr.join(","))
     }
 
     /// A column's stored value (tests / bring-up).
@@ -989,6 +1029,52 @@ mod tests {
         assert_eq!(b.tx_column_writes, [(1, 3, 0x5678)]);
         assert!(b.peer_report().contains("tx_columns=[1:3=0x5678]"));
         assert!(b.peer_report().contains("mtu=23"));
+    }
+
+    #[test]
+    fn uninterpretable_accesses_are_counted_not_silent() {
+        let mut b = advertising();
+        // unknown column op, and a column past the modeled file
+        b.write(BLE_COLCMD, 3 << 10 | 7);
+        b.write(BLE_COLCMD, 40 << 10 | 5);
+        b.write(BLE_COLCMD, 63 << 10 | 2);
+        assert_eq!((b.column_unknown_ops, b.column_out_of_range), (1, 2));
+        assert_eq!(b.column(0, 3), 0, "unknown op wrote nothing");
+        // oversize peer RX: truncated to 251, mirror holds 24 bytes,
+        // column 17 still reports the true (truncated) length
+        b.peer_action(PeerAction::Rx(vec![0x5a; 300]));
+        assert_eq!((b.rx_truncated, b.mirror_truncated), (1, 1));
+        assert_eq!(b.column(0, 17), 251);
+        let report = b.peer_report();
+        for field in ["col_unknown=1", "col_range=2", "rx_truncated=1",
+                      "mirror_truncated=1"] {
+            assert!(report.contains(field), "{field} in {report}");
+        }
+        // the counters are run statistics: they survive chip reset
+        b.chip_reset();
+        assert_eq!((b.column_unknown_ops, b.rx_truncated), (1, 1));
+    }
+
+    #[test]
+    fn model_rules_that_are_not_hardware_claims() {
+        // Pinned so a change is deliberate; each is a model rule with
+        // no connected-state trace behind it (docs/ble-radio.md):
+        // the second interrupt group never pends on its own, STAT
+        // busy (bit 1) never reads set, clearing column 14 after
+        // link-open does not leave advertising-ready, and masking
+        // IEN drops the IRQ line while the pending bit remains.
+        let mut b = advertising();
+        b.on_event();
+        b.peer_action(PeerAction::Rx(vec![1]));
+        assert_eq!(b.read(BLE_G2PND), Some(0));
+        assert_eq!(b.read(BLE_STAT).unwrap() & 0x02, 0, "never busy");
+        b.write(BLE_COLDATA, 0);
+        b.write(BLE_COLCMD, 14 << 10 | 5);
+        assert_eq!(b.state(), BleState::Connected, "latched (RX implied connect)");
+        assert_eq!(b.irq_lines(), (true, true));
+        b.write(BLE_IEN, 0);
+        assert_eq!(b.irq_lines(), (false, false), "masked");
+        assert_eq!(b.read(BLE_IPND), Some(0x101), "still pending");
     }
 
     #[test]

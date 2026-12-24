@@ -33,9 +33,11 @@ visual OK before the next stage pushes.
   with semibold keys, shown 2.6 s after input.
   Honest states: no BT stack yet → BT icon OFF (grey, slashed);
   USB icon follows the real device state (teal only when a host
-  configured the MIDI endpoints);
+  configured the endpoints);
   battery channel ch9 UNVERIFIED → empty shell + `--%`, never an
-  invented percent. Alerts: REC / MUTE / CLIP from real state.
+  invented percent (gauge logic + LOW/CRITICAL/FULL fill states
+  are real and simulated-ADC tested; they light up only with a
+  verified calibration). Alerts: REC / MUTE / CLIP from real state.
 
 ## Stage 1 — HOME faithful (frames gated by Pedro)
 
@@ -85,8 +87,8 @@ MODEL lists the real DRIVE models (CLEAN/CRUNCH/HIGH GAIN);
 every other block honestly lists its single model. SETTINGS
 grew to 13 rows: OUTPUT/DITHER/BRIGHTNESS(stub*)/MASTER plus
 real INPUT, EQ LOW/MID/HIGH, DELAY FB, REVERB DECAY, and honest
-non-editable BLUETOOTH OFF / USB OFF-WAIT-MIDI (live state) /
-BATTERY --% status rows.
+non-editable BLUETOOTH OFF / USB OFF-WAIT-MIDI-AUDIO (live
+state) / BATTERY --% (raw ch9 count in the sub-line) rows.
 Semantics (mockup, parity tests updated intentionally): CHAIN
 encoder moves the block row, L/R moves the parameter, PARA in
 CHAIN opens MODEL (L/R there toggles block on/off, PARA cycles
@@ -209,16 +211,21 @@ and PC select are real at app layer; expression assignment
 (default master) shows in PARAM, HOME EXP % after first event.
 Goldens regen: CAB label, CHAIN footer, PARAM EXP name.
 
-## USB-MIDI editor transport (2026-12-23, local)
+## USB-MIDI editor transport + UAC1 audio (2026-12-23, local)
 
-Original chip USB device stack (MIDI-streaming, bulk EP1,
-1209:4653 provisional) enumerates in the Pocket AMP emulator as
-"FLIPSIDE Pocket AMP"; editor SysEx (flip_proto, 7-bit packed),
-CC and PC reach the app handlers and replies return over bulk
-IN (`emulator/tools/flipside-usb-check.py`). Status icon and the
-SETTINGS USB row show the live state (OFF/WAIT/MIDI); the host
-emulator has no cable model and honestly stays OFF. Hardware
-UNVERIFIED (VBUS/pull-up/clock domain, PID registration).
+Original chip USB device stack (composite UAC1 capture/playback
+iso EP2/EP3 + MIDI-streaming bulk EP1, 1209:4653 provisional)
+enumerates in the Pocket AMP emulator as "FLIPSIDE Pocket AMP";
+editor SysEx (flip_proto, 7-bit packed), CC and PC reach the
+app handlers and replies return over bulk IN
+(`emulator/tools/flipside-usb-check.py`); UAC streaming is
+proven by `flipside-usb-audio-check.py` (~84% of iso frames in
+the emulator model, counted honestly). Status icon and the
+SETTINGS/CONNECT/SYSTEM USB rows show the live state
+(OFF/WAIT/MIDI/AUDIO); the host emulator has no cable model and
+honestly stays OFF. Render throttles to 5 fps while audio
+streams. Hardware UNVERIFIED (VBUS/pull-up/clock domain, PID
+registration, SIE timing in ISR context).
 
 ## Global EQ screen (2026-12-23, local)
 
@@ -252,3 +259,16 @@ guards setlist steps and Cancel keeps the position. Persisted
 in reserved bank slot 127 (own magic/CRC; preset schema
 untouched); active is runtime only, boot inactive. Editor
 GET/SET_SETLIST (0x52/0x53) and SETLIST_STEP (0x54).
+
+## 20 amps / 20 cabs + 80 factory presets (2026-12-23, local)
+
+AMP MODEL lists 20 original voicings and CAB MODEL 20 built-in
+voicings + IR CUSTOM (21); both scroll in a 5-row window that
+follows the encoder selection, with an `n/20` (amp) / `n/21`
+(cab) position readout in the summary line. Legacy model IDs
+never renumber (amp 0..5, cab 0..3 with IR at 3), so stored
+presets and editor values keep their meaning; schema stays v3.
+PRESETS shows a factory name for every empty slot: P01..P04
+keep CLEAN/CRUNCH/HIGH GAIN/LEAD, P05..P80 are generated
+varied original factory presets (unique names, all amp/cab
+models covered). Goldens regen: preset4-glasslake, presets.

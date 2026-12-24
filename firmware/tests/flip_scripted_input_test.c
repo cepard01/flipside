@@ -318,11 +318,13 @@ int main(void)
     check_golden("preset2-highgain", 0xfef81d9bu);
     tap(FLIP_BTN_RIGHT);
     check_golden("preset3-lead", 0xa7ea6fbau);
-    tap(FLIP_BTN_RIGHT); /* P05: empty user slot, CLEAN voicing */
+    tap(FLIP_BTN_RIGHT); /* P05: empty slot, factory preset */
     CHECK(flip_preset_slot == 4 &&
-          strcmp(flip_app_current_preset()->name, "USER 05") == 0,
-          "P05 empty slot: USER 05 name, factory voicing cycles");
-    check_golden("preset4-user05", 0x47d2accbu);
+          strcmp(flip_app_current_preset()->name, "GLASS LAKE") == 0,
+          "P05 empty slot: GLASS LAKE factory preset");
+    /* Regen 2026-12-23: P05 is the GLASS LAKE factory preset
+     * (80 factory presets), PRESETS list shows factory names. */
+    check_golden("preset4-glasslake", 0x1541724au);
     for (int i = 0; i < 4; i++) tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0, "LEFT x4 returns P05 -> P01");
     check_golden("preset0-wrapped", 0x0efa4b13u);
@@ -403,7 +405,7 @@ int main(void)
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_PRESETS,
           "HOME cycles STAGE -> PRESETS");
-    check_golden("presets", 0xd3afec4au);
+    check_golden("presets", 0x6c092930u);
     step(0, 1);
     CHECK(flip_app_ui_stub()->presets_sel == 1,
           "PRESETS encoder moves slot cursor");
@@ -432,7 +434,10 @@ int main(void)
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SYSTEM,
           "HOME cycles CONNECT -> SYSTEM");
-    check_golden("system", 0xdd999380u);
+    /* Golden regen 2026-12-23: BATTERY sub-line now shows the
+     * raw ch9 count ("ch9 unverified raw NNNN"), USB sub-line
+     * "USB-MIDI + audio". Percent still --% (unverified). */
+    check_golden("system", 0xed14febeu);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_HOME, "HOME cycle wraps to HOME");
     flip_hal_deinit();

@@ -76,7 +76,11 @@ typedef struct {
  * bank geometry never changes. v3 is a compact fixed layout
  * (all params incl. AMP/MOD/CAB); v2 (25 PIDs) and v1 records
  * still load and migrate with CAB=2X12 defaults. Old firmware
- * rejects newer versions by version number. */
+ * rejects newer versions by version number. The 20-amp /
+ * 20-cab+IR expansion needs no schema bump: amp_model and
+ * cab_model are the same u8 fields with wider value ranges
+ * (IDs append-only), and older firmware clamps unknown model
+ * IDs to its last model on load instead of failing. */
 #define FLIP_PRESET_SERIAL_SIZE 768 /* 6 param sets x 104 B + header + CRC */
 /* Serialize with magic/version/CRC32. Returns bytes written or -1. */
 int flip_preset_serialize(const flip_preset_data_t *preset,
