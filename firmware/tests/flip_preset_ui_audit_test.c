@@ -12,7 +12,7 @@
  *    as rendered-audio fingerprint distance, so a table edit that
  *    copies a voicing fails here even if the name differs.
  *
- * 2. All 21 UI screens: every ui_mode_t must be reachable through
+ * 2. All 22 UI screens: every ui_mode_t must be reachable through
  *    the real input path (HOME cycle + PUSH sub-screens + long
  *    PUSH rename), render a non-blank frame, and render a frame
  *    distinct from every other screen (a screen that silently
@@ -383,7 +383,7 @@ int main(void)
           flip_app_scene_enabled(3),
           "seeded P80 loads from bank with scenes");
 
-    /* ---- 21 UI screens ---- */
+    /* ---- 22 UI screens ---- */
     flip_app_load_preset(0);
     /* HOME cycle visits 18 top screens; collect in visit order. */
     bool seen[UI_MODE_COUNT] = { false };
@@ -401,7 +401,7 @@ int main(void)
                 "HOME","CHAIN","PARAM","TUNER","METRO","LOOPER",
                 "SCENE","SETTINGS","STAGE","PRESETS","MODEL",
                 "RENAME","GLOBAL_EQ","SETLIST","CONNECT","SYSTEM",
-                "NAM","MORPH","PITCH","KEYS","AUTO"
+                "NAM","MORPH","PITCH","KEYS","AUTO","PEDALBOARD"
             };
             printf("screen %-10s nonblank=%u hash=%016llx\n",
                    screen_names[m], nonblank[m],
@@ -441,6 +441,20 @@ int main(void)
         seen[UI_RENAME] = true;
         hashes[UI_RENAME] = frame_hash(&nonblank[UI_RENAME]);
     }
+    /* PEDALBOARD sub-screen: CHAIN + long PARA. */
+    for (int i = 0; i < 20 && flip_app_ui_mode() != UI_HOME; i++)
+        tap(FLIP_BTN_HOME);
+    tap(FLIP_BTN_HOME); /* CHAIN */
+    flip_app_handle_input(FLIP_BTN_PARA, 0);
+    stub_ms += 700;
+    flip_app_handle_input(FLIP_BTN_PARA, 0);
+    flip_app_handle_input(0, 0);
+    if (flip_app_ui_mode() == UI_PEDALBOARD &&
+        !seen[UI_PEDALBOARD]) {
+        seen[UI_PEDALBOARD] = true;
+        hashes[UI_PEDALBOARD] =
+            frame_hash(&nonblank[UI_PEDALBOARD]);
+    }
     printf("audit: rename reached=%d mode=%d\n",
            seen[UI_RENAME] ? 1 : 0, (int)flip_app_ui_mode());
 
@@ -456,9 +470,9 @@ int main(void)
                 frames_distinct = false;
     }
     printf("audit: screens seen %d/%d\n", seen_count, (int)UI_MODE_COUNT);
-    CHECK(UI_MODE_COUNT == 21, "21 UI screens declared");
+    CHECK(UI_MODE_COUNT == 22, "22 UI screens declared");
     CHECK(seen_count == UI_MODE_COUNT,
-          "all 21 screens reachable via real input");
+          "all 22 screens reachable via real input");
     CHECK(all_nonblank, "every screen renders non-blank");
     CHECK(frames_distinct, "every screen renders a distinct frame");
 

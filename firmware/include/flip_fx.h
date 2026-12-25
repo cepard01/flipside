@@ -67,7 +67,16 @@ enum {
 /* Modulation models (mockup MOD block). IDs 0..3 are the
  * original four and never renumber; 4..6 append (block I),
  * 7 appends later (DOUBLER: short stereo widening delay,
- * opposite LFO per side). All original implementations. */
+ * opposite LFO per side), 8 appends after that (OBI WAH).
+ * 9..12 append the SFX set (feature-level gap vs OpenPocket,
+ * docs/openpocket-gap-map.md; original implementations, no
+ * copied code/assets): RING MOD (RATE = carrier, DEPTH =
+ * modulation amount), BITCRUSHER (RATE = sample hold,
+ * DEPTH = bit reduction), SLICER (RATE = 8-step pattern
+ * cycle, DEPTH = gate depth), LO-FI RADIO (RATE = band
+ * tuning, DEPTH = dirt). All reuse RATE/DEPTH/MIX and the
+ * existing mod_ap state slots: no new chain state, no POOL
+ * growth, schema unchanged (same u8 field, wider range). */
 enum {
     FLIP_MOD_CHORUS = 0, FLIP_MOD_PHASER = 1,
     FLIP_MOD_TREMOLO = 2, FLIP_MOD_FLANGER = 3,
@@ -76,7 +85,11 @@ enum {
     FLIP_MOD_OBI_WAH = 8, /* appended: sample-and-hold wah, filter
                              jumps to a random step each LFO cycle
                              (set RATE to the beat: 2 Hz = 120 BPM) */
-    FLIP_MOD_MODEL_COUNT = 9
+    FLIP_MOD_RING_MOD = 9,    /* appended SFX: ring modulator */
+    FLIP_MOD_BITCRUSHER = 10, /* appended SFX: hold + quantize */
+    FLIP_MOD_SLICER = 11,     /* appended SFX: rhythmic gate */
+    FLIP_MOD_LOFI_RADIO = 12, /* appended SFX: band-pass dirt */
+    FLIP_MOD_MODEL_COUNT = 13
 };
 /* Delay models: DIGITAL ping-pong taps, ANALOG dark feedback,
  * TAPE saturated feedback, PING-PONG full L/R alternation,
@@ -306,6 +319,10 @@ struct flip_fx_chain {
     uint16_t ir_len;                   /* 0 = none loaded */
     bool cab_body_active; /* body peak non-flat (legacy cabs: off,
                            * bit-identical, zero realtime cost) */
+    bool coefs_valid;     /* coefficients match params (set_params
+                           * dirty-check: morph applies in the audio
+                           * ISR only redesign what actually changed;
+                           * false after init/memset = redesign all) */
 
     /* Mono delay line (int16 storage) with stereo ping-pong taps. */
     int16_t delay_buf[FLIP_FX_DELAY_SAMPLES];
@@ -439,7 +456,11 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params);
  * decaying on silence input) and a short output crossfade from
  * the last pre-switch sample (gapless switching). A single
  * delay line means a delay-time change still retimes repeats;
- * the crossfade covers the discontinuity. */
+ * the crossfade covers the discontinuity. Retriggering while
+ * a fade is still running restarts it at its midpoint instead
+ * of zero, so switching faster than the fade cannot pin the
+ * output to the frozen sample (audible gap under rapid
+ * scrolling); an isolated switch gets the full fade. */
 #define FLIP_FX_SPILL_SAMPLES (3u * 44118u)
 #define FLIP_FX_FADE_SAMPLES 512u
 void flip_fx_preset_switch(flip_fx_chain_t *fx,

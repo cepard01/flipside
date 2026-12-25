@@ -71,23 +71,38 @@ static void test_flash(void)
 
     /* NOR program: 1->0 only, second write can only clear more bits. */
     memset(buf, 0xF0, sizeof(buf));
-    CHECK(flip_flash_write(0, buf, 16) == 0, "flash write ok");
+    CHECK(flip_flash_write(FLIP_FLASH_WRITABLE_BASE, buf, 16) == 0, "flash write ok");
     memset(buf, 0x0F, sizeof(buf));
-    CHECK(flip_flash_write(0, buf, 16) == 0, "flash rewrite ok");
-    CHECK(flip_flash_read(0, out, 16) == 0 && out[0] == 0x00 &&
+    CHECK(flip_flash_write(FLIP_FLASH_WRITABLE_BASE, buf, 16) == 0, "flash rewrite ok");
+    CHECK(flip_flash_read(FLIP_FLASH_WRITABLE_BASE, out, 16) == 0 && out[0] == 0x00 &&
           out[15] == 0x00, "NOR program is bitwise AND, never sets bits");
 
     /* Sector erase restores 0xFF in that sector only. */
     memset(buf, 0x00, sizeof(buf));
-    CHECK(flip_flash_write(FLIP_FLASH_SECTOR, buf, 16) == 0,
-          "flash write sector 1");
-    CHECK(flip_flash_erase_sector(0) == 0, "erase sector 0");
-    CHECK(flip_flash_read(0, out, 1) == 0 && out[0] == 0xFF,
-          "erased sector back to 0xFF");
-    CHECK(flip_flash_read(FLIP_FLASH_SECTOR, out, 1) == 0 &&
-          out[0] == 0x00, "neighbour sector untouched by erase");
-    CHECK(flip_flash_erase_sector(FLIP_FLASH_SIZE - FLIP_FLASH_SECTOR) == 0,
-          "erase last sector ok");
+    CHECK(flip_flash_write(FLIP_FLASH_WRITABLE_BASE + FLIP_FLASH_SECTOR,
+                           buf, 16) == 0, "flash write next sector");
+    CHECK(flip_flash_erase_sector(FLIP_FLASH_WRITABLE_BASE) == 0,
+          "erase journal sector");
+    CHECK(flip_flash_read(FLIP_FLASH_WRITABLE_BASE, out, 1) == 0 &&
+          out[0] == 0xFF, "erased sector back to 0xFF");
+    CHECK(flip_flash_read(FLIP_FLASH_WRITABLE_BASE + FLIP_FLASH_SECTOR,
+                          out, 1) == 0 && out[0] == 0x00,
+          "neighbour sector untouched by erase");
+    /* Calibration fence: head, app, VM, BTIF, OTP, USR, key_mac
+     * refuse program and erase, and stay byte-identical. */
+    memset(buf, 0x00, sizeof(buf));
+    const uint32_t prot[] = {0, 0x4000, 0xA5000, FLIP_FLASH_BTIF_BASE,
+                             0xBE000, 0xBF000, 0xFF000};
+    int fence_ok = 1;
+    for (unsigned i = 0; i < sizeof(prot) / sizeof(prot[0]); i++) {
+        if (flip_flash_write(prot[i], buf, 16) == 0) fence_ok = 0;
+        if (flip_flash_erase_sector(prot[i]) == 0) fence_ok = 0;
+        if (flip_flash_read(prot[i], out, 1) != 0 || out[0] != 0xFF)
+            fence_ok = 0;
+    }
+    CHECK(fence_ok, "protected regions refuse write/erase (BTIF fence)");
+    CHECK(flip_flash_write(FLIP_FLASH_WRITABLE_END - 8, buf, 16) < 0,
+          "write crossing fence end refused whole");
 
     /* Bounds: overflow-safe, never wraps. */
     CHECK(flip_flash_read(FLIP_FLASH_SIZE, out, 1) < 0,
@@ -119,15 +134,18 @@ static void test_flash(void)
     /* Page program: one call must not cross a 256 B page boundary;
      * callers chunk (portable across NOR parts). */
     memset(buf, 0x5A, sizeof(buf));
-    CHECK(flip_flash_write(FLIP_FLASH_PAGE - 8, buf, 16) < 0,
+    CHECK(flip_flash_write(FLIP_FLASH_WRITABLE_BASE + FLIP_FLASH_PAGE - 8,
+                           buf, 16) < 0,
           "write crossing page boundary rejected");
-    CHECK(flip_flash_write(0, buf, FLIP_FLASH_PAGE + 1) < 0,
+    CHECK(flip_flash_write(FLIP_FLASH_WRITABLE_BASE, buf,
+                           FLIP_FLASH_PAGE + 1) < 0,
           "write longer than one page rejected");
-    CHECK(flip_flash_write(FLIP_FLASH_SECTOR * 2, buf,
-                           FLIP_FLASH_PAGE) == 0,
+    CHECK(flip_flash_write(FLIP_FLASH_WRITABLE_BASE + FLIP_FLASH_SECTOR * 2,
+                           buf, FLIP_FLASH_PAGE) == 0,
           "full-page write ok");
-    CHECK(flip_flash_read(FLIP_FLASH_PAGE - 8, out, 16) == 0 &&
-          out[0] == 0xFF, "rejected page-crossing write changed nothing");
+    CHECK(flip_flash_read(FLIP_FLASH_WRITABLE_BASE + FLIP_FLASH_PAGE - 8,
+                          out, 16) == 0 && out[0] == 0xFF,
+          "rejected page-crossing write changed nothing");
 }
 
 static void test_lcd(void)
@@ -280,11 +298,11 @@ int main(void)
     CHECK(flip_hal_init() == 0, "hal init ok");
     /* Double init must not reset flash or leak/reopen the display. */
     uint8_t marker = 0x3C, out = 0;
-    CHECK(flip_flash_write(0, &marker, 1) == 0, "write marker");
+    CHECK(flip_flash_write(FLIP_FLASH_WRITABLE_BASE, &marker, 1) == 0, "write marker");
     CHECK(flip_hal_init() == 0, "double init ok");
-    CHECK(flip_flash_read(0, &out, 1) == 0 && out == 0x3C,
+    CHECK(flip_flash_read(FLIP_FLASH_WRITABLE_BASE, &out, 1) == 0 && out == 0x3C,
           "double init does not reset flash");
-    CHECK(flip_flash_erase_sector(0) == 0, "erase marker sector");
+    CHECK(flip_flash_erase_sector(FLIP_FLASH_WRITABLE_BASE) == 0, "erase marker sector");
 
     test_flash();
     test_lcd();

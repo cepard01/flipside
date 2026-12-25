@@ -122,6 +122,24 @@ name) so the editor lists the library without loading each
 capture. On the pedal, PARA on the NAM screen steps to the
 next stored capture when more than one is saved.
 
+In-chain UI is explicit about the trade: while in-chain lite
+sounds, the capture itself appears in the chain — the first
+DRIVE/AMP position in preset order renders as an active NAM
+block (capture name underneath, teal edge/LED) on HOME, CHAIN
+and PEDALBOARD, and the remaining DRIVE/AMP position renders
+grey/faint with an amber edge (never red; NAM pill instead of
+ON/OFF in CHAIN, MODEL list dimmed likewise). The status bar
+shows NAM, and a bottom popup pill —
+`NAM IN-CHAIN - DRIVE/AMP unavailable` — stays up while the
+encoder/PARA cursor sits on the ghost block (it replaces the
+timed hint pill; the NAM block itself needs no warning).
+Preset state is untouched: DRIVE/AMP edits still land and are
+heard again when in-chain switches off. The editor mirrors
+this with a banner over the signal chain, a NAM block/pedal in
+the DRIVE position, the AMP block/pedal greyed, and an
+`IN-CHAIN ON` status line whenever the `GET_NAM` status
+reports `inchain`.
+
 Persistence: each capture spans six 768 B journal records
 (bases 80, 86, 96, 102, 108, 114; active-capture meta in slot
 120; 121..122 stay spare), generation-ordered with chunk 0

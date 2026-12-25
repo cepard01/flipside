@@ -176,6 +176,7 @@
 #include "flip_morph.h"
 #include "flip_nam.h"
 #include "flip_keys.h"
+#include "flip_pedalboard.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -470,6 +471,36 @@ void flip_app_midi_note_from(uint8_t source, bool on,
 void flip_app_auto_lfo_toggle(void);
 void flip_app_auto_env_toggle(void);
 const flip_auto_state_t *flip_app_auto_state(void);
+/* Pedalboard mode (flip_pedalboard.h, docs/pedalboard.md):
+ * 16 stompboxes over the existing blocks, no new DSP/POOL.
+ * Layout is global player state persisted in bank slot 122
+ * (debounced like global EQ/setlist; editor SET saves at
+ * once); stomping edits the active scene (side A) and marks
+ * the preset dirty, exactly like MODEL L/R toggle. Screen:
+ * long PARA in CHAIN/PEDALBOARD toggles the two chain views,
+ * HOME returns to CHAIN; encoder selects, PUSH stomps, long
+ * PUSH assigns the selected pedal to the next footswitch in
+ * rotation, L/R swaps it with its neighbour (footswitch
+ * assignments follow the pedal), PARA cycles its model.
+ * Footswitch actions STOMP A-D stomp the assigned pedal from
+ * any screen; BOARD toggles the screen. Editor GET/SET_
+ * PEDALBOARD (0x6B/0x6C) payload: GET -> [slot_target[16],
+ * fs_slot[4], on_mask u16 LE, audible_mask u16 LE,
+ * model_id[16]] (40 B, masks from heard morph-live params);
+ * SET [subop, a, b]: 0 layout (a/b unused, then 20 B config
+ * follows at payload+3), 1 stomp slot a, 2 assign switch a
+ * to slot b, 3 swap slots a/b, 4 cycle model of slot a,
+ * 5 show board (a=1) / back to CHAIN (a=0). Reply = GET. */
+const flip_pedalboard_t *flip_app_pedalboard(void);
+int flip_app_pedalboard_set(const flip_pedalboard_t *cfg,
+                            bool save_now); /* 0 ok, -1 invalid */
+int flip_app_pedalboard_save(void);
+int flip_app_pedalboard_stomp(uint8_t slot); /* 0 ok, -1 range */
+int flip_app_pedalboard_stomp_fs(uint8_t sw); /* switch 0..3 */
+int flip_app_pedalboard_assign_fs(uint8_t sw, uint8_t slot);
+int flip_app_pedalboard_swap(uint8_t a, uint8_t b);
+int flip_app_pedalboard_cycle_model(uint8_t slot);
+void flip_app_pedalboard_show(bool show);
 /* Open bank for tests/editor, NULL when unavailable (factory-only). */
 flip_bank_t *flip_app_bank(void);
 uint8_t flip_app_selected_param(void);
@@ -482,7 +513,7 @@ typedef enum {
     UI_LOOPER, UI_SCENE, UI_SETTINGS, UI_STAGE, UI_PRESETS,
     UI_MODEL, UI_RENAME, UI_GLOBAL_EQ, UI_SETLIST,
     UI_CONNECT, UI_SYSTEM, UI_NAM, UI_MORPH, UI_PITCH, UI_KEYS,
-    UI_AUTO, UI_MODE_COUNT
+    UI_AUTO, UI_PEDALBOARD, UI_MODE_COUNT
 } ui_mode_t;
 typedef enum { FLIP_SCREEN_PLAY = 0, FLIP_SCREEN_CHAIN } flip_screen_t;
 typedef enum { FLIP_MODE_SELECT = 0, FLIP_MODE_EDIT } flip_edit_mode_t;
@@ -527,6 +558,7 @@ typedef struct {
     uint8_t connect_sel;  /* CONNECT row cursor */
     bool connect_edit;    /* CONNECT: encoder edits the row */
     uint8_t system_sel;   /* SYSTEM row cursor (scroll only) */
+    uint8_t pedal_sel;    /* PEDALBOARD cursor slot 0..15 */
 } flip_ui_stub_t;
 const flip_ui_stub_t *flip_app_ui_stub(void);
 /* Latest tuner reading (runs pending analysis; main loop only). */
@@ -668,6 +700,10 @@ enum {
                             (tap slot, no hold/double); as a
                             fired action it toggles bend */
     FLIP_FS_KEYS_MODE,   /* appended: dedicated KEYS mode toggle */
+    FLIP_FS_STOMP_A,     /* appended pedalboard: stomp the pedal
+                            assigned to switch A (flip_pedalboard.h) */
+    FLIP_FS_STOMP_B, FLIP_FS_STOMP_C, FLIP_FS_STOMP_D,
+    FLIP_FS_PEDALBOARD,  /* toggle PEDALBOARD screen <-> CHAIN */
     FLIP_FS_ACTION_COUNT
 };
 #define FLIP_FOOTSWITCH_COUNT 4

@@ -70,6 +70,20 @@ def main(argv=None):
                     "of a real unit (head/key_mac would be present)")
     sha = hashlib.sha256(b1).hexdigest()
     print(f"backup: 1 MiB x2 identical, sha256 {sha}")
+    # Per-unit calibration/identity fingerprint: record these with
+    # the backup so any later dump can prove BTIF & co. survived.
+    # A blank BTIF means calibration is already gone (or this is
+    # not a Pocket AMP dump) -- refuse to plan around it.
+    for lo, hi, name in PROTECTED:
+        region = b1[lo:hi]
+        print(f"protected {name} [0x{lo:06X},0x{hi:06X}) "
+              f"sha256 {hashlib.sha256(region).hexdigest()}")
+        if name == "BTIF" and region in (b"\xFF" * len(region),
+                                         b"\x00" * len(region)):
+            return fail("BTIF region is blank: Bluetooth calibration/"
+                        "identity missing in this backup; do not flash "
+                        "until a dump with intact BTIF exists "
+                        "(docs/bluetooth-calibration.md)")
 
     if not img:
         return fail("image is empty")

@@ -312,6 +312,79 @@ static double geq_sine_rms(double freq, const flip_global_eq_t *eq,
     return sqrt(sum / count);
 }
 
+/* Coefficient equality for the set_params dirty-check: a chain
+ * that reached params P through incremental applies must hold
+ * exactly the coefficients of a fresh init with P (state fields
+ * excluded -- they legitimately differ). */
+static bool biquad_coefs_equal(const flip_biquad_t *a,
+                               const flip_biquad_t *b)
+{
+    return a->b0 == b->b0 && a->b1 == b->b1 && a->b2 == b->b2 &&
+           a->a1 == b->a1 && a->a2 == b->a2;
+}
+static bool fx_coefs_equal(const flip_fx_chain_t *a,
+                           const flip_fx_chain_t *b)
+{
+    if (memcmp(a->cab_taps, b->cab_taps, sizeof(a->cab_taps)) != 0)
+        return false;
+    if (a->cab_body_active != b->cab_body_active) return false;
+    for (int c = 0; c < 2; c++) {
+        for (int i = 0; i < 3; i++)
+            if (!biquad_coefs_equal(&a->ch[c].tone[i],
+                                    &b->ch[c].tone[i]) ||
+                !biquad_coefs_equal(&a->ch[c].eq[i],
+                                    &b->ch[c].eq[i]))
+                return false;
+        if (!biquad_coefs_equal(&a->ch[c].cab_hp, &b->ch[c].cab_hp) ||
+            !biquad_coefs_equal(&a->ch[c].cab_body,
+                                &b->ch[c].cab_body) ||
+            !biquad_coefs_equal(&a->ch[c].cab_pres,
+                                &b->ch[c].cab_pres))
+            return false;
+    }
+    for (int i = 0; i < 2; i++)
+        if (!biquad_coefs_equal(&a->split_tone[i], &b->split_tone[i]))
+            return false;
+    if (!biquad_coefs_equal(&a->split_cab_hp, &b->split_cab_hp) ||
+        !biquad_coefs_equal(&a->split_cab_pres, &b->split_cab_pres) ||
+        !biquad_coefs_equal(&a->split_eq, &b->split_eq))
+        return false;
+    return a->coef_in_gain == b->coef_in_gain &&
+           a->coef_master == b->coef_master &&
+           a->coef_dly_mix == b->coef_dly_mix &&
+           a->coef_dly_fb == b->coef_dly_fb &&
+           a->coef_rev_mix == b->coef_rev_mix &&
+           a->coef_gate_thr == b->coef_gate_thr &&
+           a->coef_comp_thr == b->coef_comp_thr &&
+           a->coef_comp_makeup == b->coef_comp_makeup &&
+           a->coef_drive_gain == b->coef_drive_gain &&
+           a->coef_drive_bias == b->coef_drive_bias &&
+           a->coef_drive_lp == b->coef_drive_lp &&
+           a->coef_drive_level == b->coef_drive_level &&
+           a->coef_drive_hp == b->coef_drive_hp &&
+           a->coef_rev_fb == b->coef_rev_fb &&
+           a->coef_rev_damp == b->coef_rev_damp &&
+           a->coef_mod_inc == b->coef_mod_inc &&
+           a->coef_mod_depth == b->coef_mod_depth &&
+           a->coef_mod_mix == b->coef_mod_mix &&
+           a->coef_split_gain == b->coef_split_gain &&
+           a->coef_split_bias == b->coef_split_bias &&
+           a->coef_split_post_lp == b->coef_split_post_lp &&
+           a->coef_split_level == b->coef_split_level &&
+           a->coef_split_mix == b->coef_split_mix &&
+           a->coef_split_cab_lp == b->coef_split_cab_lp &&
+           a->coef_split_gate_thr == b->coef_split_gate_thr &&
+           a->coef_split_comp_thr == b->coef_split_comp_thr &&
+           a->coef_split_comp_makeup == b->coef_split_comp_makeup &&
+           a->coef_split_drive2_gain == b->coef_split_drive2_gain &&
+           a->coef_split_drive2_bias == b->coef_split_drive2_bias &&
+           a->coef_split_drive2_lp == b->coef_split_drive2_lp &&
+           a->coef_split_drive2_level == b->coef_split_drive2_level &&
+           a->coef_split_mod_inc == b->coef_split_mod_inc &&
+           a->coef_split_mod_depth == b->coef_split_mod_depth &&
+           a->delay_len == b->delay_len;
+}
+
 /* NAM library test helpers: build a silent-but-valid FNM1 with
  * the given name and upload it to a library slot through the
  * editor protocol. Returns the NAM_COMMIT reply length. */
@@ -1415,7 +1488,8 @@ int main(void)
         msg.cmd = FLIP_CMD_GET_PARAM; msg.len = 2;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
               out[2] == FLIP_CAB_1X12, "editor GET_PARAM reads back");
-        msg.cmd = 0x6B; /* unassigned */ msg.len = 0;
+        msg.cmd = 0x6D; /* unassigned (0x6B/0x6C = pedalboard) */
+        msg.len = 0;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
               rc == FLIP_CMD_ERROR, "editor unknown cmd -> ERROR");
         /* Telemetry (block J) rides the editor dispatch. */
@@ -3698,6 +3772,88 @@ int main(void)
         CHECK(out.drive == 35 && out.master == 53,
               "morph quarter point interpolates (rounded)");
 
+        /* Apply rate limit: a full-sweep CC jump must not ask
+         * for a DSP re-apply on every 32-frame block (that
+         * starved the chip DMA halves), yet must settle exact
+         * at the endpoint. */
+        {
+            flip_morph_t mm;
+            flip_morph_init(&mm);
+            flip_morph_set_permille(&mm, 1000);
+            int applies = 0;
+            for (int i = 0; i < 400; i++)
+                if (flip_morph_advance(&mm, FLIP_BLOCK_SIZE, 120))
+                    applies++;
+            CHECK(applies >= 10 && applies <= 40 &&
+                  flip_morph_permille(&mm) == 1000 &&
+                  mm.applied_q16 == mm.smooth_q16,
+                  "morph advance rate-limits applies, settles exact");
+        }
+
+        /* set_params dirty-check equivalence: incremental
+         * applies (the morph path) must land on exactly the
+         * coefficients of a fresh init, for every coefficient
+         * group's inputs. */
+        {
+            static flip_fx_chain_t inc, fresh;
+            flip_fx_params_t pp;
+            memset(&pp, 0, sizeof(pp));
+            pp.enabled = FLIP_FX_ALL;
+            pp.input_gain = 50; pp.gate = 20; pp.comp = 20;
+            pp.drive = 40; pp.bass = pp.mid = pp.treble = 50;
+            pp.eq_low = pp.eq_mid = pp.eq_high = 50;
+            pp.delay_ms = 380; pp.delay_fb = 35; pp.delay_mix = 15;
+            pp.reverb_mix = 25; pp.reverb_decay = 50; pp.master = 80;
+            pp.mod_rate = 35; pp.mod_depth = 50; pp.mod_mix = 40;
+            pp.split.mix = 50; pp.split.drive = 40;
+            pp.split.gate = 20; pp.split.comp = 20;
+            pp.split.drive2 = 40; pp.split.eq_mid = 50;
+            pp.split.mod_rate = 35; pp.split.mod_depth = 50;
+            for (int i = 0; i < 8; i++) pp.order[i] = (uint8_t)i;
+            flip_fx_init(&inc, &pp);
+            bool equiv = true;
+            /* One field at a time, like a morph sweep step. */
+            for (int step = 0; step < 24 && equiv; step++) {
+                switch (step) {
+                case 0: pp.master = 61; break;
+                case 1: pp.drive = 73; break;
+                case 2: pp.bass = 38; break;
+                case 3: pp.mid = 66; break;
+                case 4: pp.treble = 44; break;
+                case 5: pp.eq_low = 70; break;
+                case 6: pp.eq_mid = 30; break;
+                case 7: pp.eq_high = 58; pp.output_profile = 2; break;
+                case 8: pp.amp_model = 5; break;
+                case 9: pp.cab_model = 7; break;
+                case 10: pp.input_gain = 64; pp.gate = 41; break;
+                case 11: pp.comp = 57; pp.drive_model = 2; break;
+                case 12: pp.mod_rate = 71; pp.mod_depth = 22; break;
+                case 13: pp.delay_ms = 512; pp.delay_mix = 33; break;
+                case 14: pp.reverb_decay = 81; pp.reverb_model = 3;
+                    break;
+                case 15: pp.split.amp_model = 9; pp.split.cab_model = 4;
+                    break;
+                case 16: pp.split.drive = 66;
+                    pp.split.drive_model = 1; break;
+                case 17: pp.split.gate = 48; pp.split.comp = 39;
+                    break;
+                case 18: pp.split.drive2 = 55;
+                    pp.split.drive2_model = 3; break;
+                case 19: pp.split.eq_mid = 68; pp.split.mod_rate = 60;
+                    break;
+                case 20: pp.cab_model = 0; pp.amp_model = 0; break;
+                case 21: pp.bass = 50; pp.master = 80; break;
+                case 22: break; /* identical re-apply: no-op */
+                default: pp.drive = 40; pp.mod_rate = 35; break;
+                }
+                flip_fx_set_params(&inc, &pp);
+                flip_fx_init(&fresh, &pp);
+                equiv = fx_coefs_equal(&inc, &fresh);
+            }
+            CHECK(equiv,
+                  "set_params dirty-check == fresh init coefficients");
+        }
+
         stub_flash_reset();
         flip_app_init();
         static int16_t sil[FLIP_BLOCK_SIZE], ol[FLIP_BLOCK_SIZE],
@@ -5482,11 +5638,11 @@ int main(void)
 
     /* ---- Block I: MOD 7 / DLY 9 / REV 7, 2x drive, cab 64 ---- */
     {
-        CHECK(FLIP_MOD_MODEL_COUNT == 9 &&
+        CHECK(FLIP_MOD_MODEL_COUNT == 13 &&
               FLIP_DELAY_MODEL_COUNT == 9 &&
               FLIP_REVERB_MODEL_COUNT == 8,
-              "MOD/DLY/REV counts 9/9/8 (obi wah + drip appended)");
-        CHECK(flip_param_meta(FLIP_PID_MOD_MODEL)->max == 8 &&
+              "MOD/DLY/REV counts 13/9/8 (SFX set appended)");
+        CHECK(flip_param_meta(FLIP_PID_MOD_MODEL)->max == 12 &&
               flip_param_meta(FLIP_PID_DELAY_MODEL)->max == 8 &&
               flip_param_meta(FLIP_PID_REVERB_MODEL)->max == 7,
               "MOD/DLY/REV PID max covers new models");

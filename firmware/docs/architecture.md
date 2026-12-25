@@ -26,7 +26,16 @@ never leak into `app/` or `dsp/`.
   path is pure Q21 fixed point: no `pow/exp/log`, no heap, no locks, no
   I/O, no unbounded loops. Coefficients are precomputed in
   `flip_fx_set_params` (parameter-change time only).
-- UI renders at ~60 fps into a 240x240 RGB565 framebuffer.
+- UI renders into a 240x240 RGB565 framebuffer, full redraw +
+  full-frame flush per render. Host emulator gates renders to
+  ~60 fps; on the chip path a render is ~150 ms (hal_jieli.c
+  comment; chip-emulator runs show ~10 LCD frames/s), throttled
+  to 5 fps while USB audio streams. QA audit 2026-12-25 (host,
+  shared VM, relative): worst screen HOME 358 us/frame, all 21
+  screens 18-358 us host render -- the chip cost is the SPI
+  flush, not the drawing. Dirty-row flush is the documented
+  lever, blocked on consumers that assume a full frame per
+  render (preset/UI audit captures).
 - Latency budget: one block in + one block out = ~1.45 ms plus codec;
   anything adding block buffering must justify itself here.
 
@@ -39,7 +48,16 @@ never leak into `app/` or `dsp/`.
   Host emulator text ~42 KiB; framebuffer 115,200 B static.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
-  pi32v2 cross-build can measure the real thing): text <= 384 KiB
+  pi32v2 cross-build can measure the real thing): text <= 400 KiB
+  (384 -> 400 KiB 2026-12-25 QA audit: backup v3 + preset sets
+  v2/v3/install choice + SFX MOD set landed unbumped, measured
+  399,337 B at cbc602d, gate was failing; cross bin 296,056 B
+  vs 397,312 B load gate. POOL capacity correction same audit:
+  app.ld LENGTH 0x59F00 = 368,384 B, not 368 KiB/376,832 B as
+  older notes below claim -- at cbc602d .pool was 368,064 B,
+  only 320 B free; ble_ep/ble_bonds/cap/nam_w moved to .bss
+  (72 KiB RAM window, ~31 KiB used) freeing POOL to 354,820 B,
+  13,564 B headroom, cross .bss 44,408 B of 73,728 B)
   (measured 85,482 B after faithful-UI stage 0+1: 2bpp Archivo/Plex
   bitmap fonts + HOME, docs/ui-foundation.md; budget bumped
   32 -> 36 -> 44 -> 46 -> 48 -> 50 KiB across the DSP/UI blocks,

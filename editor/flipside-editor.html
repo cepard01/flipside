@@ -83,6 +83,16 @@
   .block{border:1px solid var(--line);border-radius:9px;padding:9px 10px;
          background:var(--panel2)}
   .block.off{opacity:.45}
+  /* NAM in-chain: DRIVE/AMP replaced by the capture -- greyed
+     with an amber edge (never red), hollow amber dot. */
+  .block.nam-off{opacity:.55;border-color:var(--amber)}
+  /* NAM block itself, occupying the DRIVE position in-chain. */
+  .block.nam-on{border-color:var(--teal)}
+  .block.nam-off .dot{background:transparent;
+                      border:1px solid var(--amber);
+                      width:6px;height:6px}
+  #nam-inchain-banner{border:1px solid var(--amber);border-radius:8px;
+                      padding:8px 11px;color:var(--amber)}
   .block .bname{font-family:var(--mono);font-size:12px;letter-spacing:.14em;
                 display:flex;justify-content:space-between;align-items:center}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--line);
@@ -167,7 +177,7 @@
 <body>
 <header>
   <h1><span class="flip">FLIP</span>SIDE EDITOR</h1>
-  <span class="tag">Flip your tone. · Pocket AMP companion · editor protocol v1</span>
+  <span class="tag">Flip your tone. · Pocket AMP companion · v0.9.0-alpha.1 · editor protocol v1</span>
   <span id="status">not connected</span>
 </header>
 <main>
@@ -234,6 +244,11 @@
       the block enable bit reported by <span class="mono">GET_PRESET</span>;
       protocol v1 has no block on/off command, so the dot is read-only here
       (toggle blocks on the pedal). Chain order is likewise pedal-only.</p>
+    <p class="note" id="nam-inchain-banner" hidden><b>NAM IN-CHAIN -
+      DRIVE/AMP unavailable:</b> the NAM capture replaces DRIVE+AMP
+      (and split path B) on the pedal; MOD/CAB/DLY/REV still run.
+      DRIVE/AMP edits below still land in the preset, but are not
+      heard until NAM in-chain is switched off.</p>
     <div id="chain"></div>
   </section>
 
@@ -634,6 +649,31 @@
       </div>
     </section>
 
+    <section id="pedal-sec">
+      <h2>Pedalboard (16 stompboxes)</h2>
+      <p class="note">Every existing block as a pedal: main chain,
+        pitch, split path B and its duplicate blocks, automation.
+        Click a pedal to stomp it on/off, Shift+click cycles its
+        model, Alt+click swaps it with the previous pedal. Layout
+        is global (saved on the pedal, bank slot 122); preset/scene
+        recall sets the LEDs. Amber = armed but split path B off.
+        On the pedal: CHAIN, hold PARA for the board; footswitch
+        actions <b>STOMP A-D</b> stomp the assigned pedal,
+        <b>BOARD</b> toggles the screen
+        (<span class="mono">GET/SET_PEDALBOARD</span>).</p>
+      <p class="note mono" id="pedal-status">device pedalboard unknown</p>
+      <div id="pedal-grid" style="display:grid;
+        grid-template-columns:repeat(4,1fr);gap:6px"></div>
+      <div class="row">
+        <span>Footswitch pedals:</span>
+        <label>A <select id="pedal-fs-0"></select></label>
+        <label>B <select id="pedal-fs-1"></select></label>
+        <label>C <select id="pedal-fs-2"></select></label>
+        <label>D <select id="pedal-fs-3"></select></label>
+        <button id="btn-pedal-show" disabled>Show board on pedal</button>
+      </div>
+    </section>
+
     <section id="ir-sec">
       <h2>User cab IR</h2>
       <p class="note">Load a WAV (mono or stereo, PCM/float). It is downmixed,
@@ -773,8 +813,17 @@
 'use strict';
 const FlipCore = (() => {
 
+const FLIPSIDE_VERSION = '0.9.0-alpha.1'; /* mirrors /VERSION; drift-guarded by tests */
 const PROTO_VERSION = 1;
 const MAX_PAYLOAD = 256;
+/* Largest legal editor SysEx: F0 'F' 'S' + pack7(ver..crc of a
+ * MAX_PAYLOAD frame: 6+256 B, +1 header per 7) + F7 = 304 B.
+ * Reassembly buffers cap here: a peer that never sends F7 (or a
+ * stuck/noisy port) must not grow memory without bound. Oversize
+ * messages are dropped whole and the receiver resyncs on the
+ * next F0. */
+const MAX_SYSEX = 4 + (6 + MAX_PAYLOAD) +
+  Math.ceil((6 + MAX_PAYLOAD) / 7);
 const CMD = {
   PING: 0x01, GET_PARAM: 0x10, SET_PARAM: 0x11,
   GET_PRESET: 0x20, SET_PRESET: 0x21, SELECT_PRESET: 0x22,
@@ -789,6 +838,7 @@ const CMD = {
   GET_DRUM: 0x5C, SET_DRUM: 0x5D,
   GET_KEYS: 0x5E, SET_KEYS: 0x5F,
   GET_DEVICE_STATUS: 0x68, GET_INSTALL: 0x69, SET_INSTALL: 0x6A,
+  GET_PEDALBOARD: 0x6B, SET_PEDALBOARD: 0x6C,
   RESPONSE: 0x7E, ERROR: 0x7F,
 };
 /* Morph A<->B (firmware/include/flip_morph.h, docs/morph.md).
@@ -853,7 +903,7 @@ const PARAMS = [
   [16,'master','MASTER',0,100,80],[17,'output_profile','OUTPUT',0,2,0],
   [18,'delay_model','DELAY MODEL',0,8,0],
   [19,'reverb_model','REVERB MODEL',0,7,0],
-  [20,'amp_model','AMP MODEL',0,19,0],[21,'mod_model','MOD MODEL',0,8,0],
+  [20,'amp_model','AMP MODEL',0,19,0],[21,'mod_model','MOD MODEL',0,12,0],
   [22,'mod_rate','MOD RATE',0,100,35],[23,'mod_depth','MOD DEPTH',0,100,50],
   [24,'mod_mix','MOD MIX',0,100,40],[25,'cab_model','CAB MODEL',0,20,0],
   [26,'pitch_on','PITCH ON',0,1,0],[27,'pitch_mode','PITCH INTERVAL',0,7,1],
@@ -934,7 +984,7 @@ const MODELS = {
   20: ['CLEAN','CRUNCH','LEAD','BRIT','TWEED','RECTO','CHIME','WARM',
        'JAZZ','SURF','EDGE','BLUES','STACK','GRIT','SLUDGE','THRASH',
        'TIGHT','DOOM','SOLO','ACOUSTIC'],
-  21: ['CHORUS','PHASER','TREMOLO','FLANGER','VIBRATO','ROTARY','AUTO-WAH','DOUBLER','OBI WAH'],
+  21: ['CHORUS','PHASER','TREMOLO','FLANGER','VIBRATO','ROTARY','AUTO-WAH','DOUBLER','OBI WAH','RING MOD','BITCRUSHER','SLICER','LO-FI RADIO'],
   25: ['2X12','1X12','4X12','IR CUSTOM','1X10','2X10','4X10','1X15','2X15',
        'OPEN 1X12','OPEN 2X12','CLOSED 2X12','VINTAGE 4X12','MODERN 4X12',
        'BRIGHT 1X12','DARK 2X12','SCOOP 4X12','MID 2X12','SMALL 1X8',
@@ -986,7 +1036,8 @@ const FOOT_ACTIONS = ['NONE','PRESET -','PRESET +','SCENE A','SCENE B',
   'MORPH CAP B','LOOP UNDO','LOOP REDO','LOOP STOP',
   'DRUMS','DRUM PAT','PITCH','PITCH MODE','KEYS ARP',
   'KEYS TIMBRE','AUTO LFO','AUTO ENV','FREEZE',
-  'MOMENT MOD','MOMENT DRV','RELIEVE','WHAMMY','KEYS MODE'];
+  'MOMENT MOD','MOMENT DRV','RELIEVE','WHAMMY','KEYS MODE',
+  'STOMP A','STOMP B','STOMP C','STOMP D','BOARD'];
 /* Factory preset names P01..P80: factory_preset_name/factory_table
  * in firmware/app/flip_app.c. Display only; saved presets may differ. */
 const FACTORY_NAMES = [
@@ -1135,6 +1186,8 @@ function frameToSysex(frame){
   return out;
 }
 function sysexToFrame(sysex){
+  if (sysex.length > MAX_SYSEX)
+    throw new Error('SysEx ' + sysex.length + ' > ' + MAX_SYSEX);
   if (sysex.length < 5 || sysex[0]!==0xF0 || sysex[1]!==0x46 ||
       sysex[2]!==0x53 || sysex[sysex.length-1]!==0xF7)
     throw new Error('not a FLIPSIDE editor SysEx');
@@ -1174,6 +1227,9 @@ class UsbMidiSysexRx {
       if (!this.active && pkt[1] !== 0xF0) return null;
       this.active = true;
       this.buf.push(pkt[1],pkt[2],pkt[3]);
+      if (this.buf.length > MAX_SYSEX){ /* oversize: drop, resync */
+        this.buf = []; this.active = false;
+      }
       return null;
     }
     if (cin >= 0x05 && cin <= 0x07){
@@ -1183,7 +1239,8 @@ class UsbMidiSysexRx {
       for (let i=0;i<n;i++) this.buf.push(pkt[1+i]);
       this.active = false;
       const out = u8(this.buf); this.buf = [];
-      return (out.length && out[out.length-1]===0xF7) ? out : null;
+      return (out.length <= MAX_SYSEX && out.length &&
+              out[out.length-1]===0xF7) ? out : null;
     }
     return null; /* CC/PC/note packets: not editor replies */
   }
@@ -2562,6 +2619,40 @@ function buildDrumSetPayload(subop, value){
   return p;
 }
 
+/* ---- pedalboard (firmware/include/flip_pedalboard.h,
+ * docs/pedalboard.md): 16 stompboxes over existing blocks.
+ * GET_PEDALBOARD -> [slot_target[16], fs_slot[4], on_mask u16,
+ * audible_mask u16, model_id[16]] (40 B); SET_PEDALBOARD
+ * [subop, a, b, config[20] for LAYOUT]. */
+const PEDAL_TARGETS = ['GATE','COMP','DRIVE','AMP','MOD','CAB',
+  'DLY','REV','PITCH','SPLIT B','GATE B','COMP B','DRIVE2',
+  'EQ B','MOD B','AUTO'];
+const PEDAL_SUBOP = {LAYOUT:0, STOMP:1, ASSIGN_FS:2, SWAP:3,
+                     CYCLE_MODEL:4, SHOW:5};
+function defaultPedalboard(){
+  return {slots:[...Array(16).keys()], fsSlot:[2,4,6,7],
+          onMask:0, audibleMask:0, models:Array(16).fill(0)};
+}
+function parsePedalboardPayload(p){
+  if (!p || p.length < 40)
+    throw new Error('short GET_PEDALBOARD reply');
+  const slots=[...p.subarray(0,16)], fsSlot=[...p.subarray(16,20)];
+  if (new Set(slots).size!==16 || slots.some(t=>t>=16) ||
+      fsSlot.some(t=>t>=16))
+    throw new Error('invalid pedalboard layout in reply');
+  return {slots, fsSlot, onMask:getU16(p,20),
+          audibleMask:getU16(p,22), models:[...p.subarray(24,40)]};
+}
+function buildPedalboardSetPayload(subop,a,b,cfg){
+  if (subop===PEDAL_SUBOP.LAYOUT){
+    const p=new Uint8Array(23);
+    p[0]=subop; p.set(cfg.slots.slice(0,16),3);
+    p.set(cfg.fsSlot.slice(0,4),19);
+    return p;
+  }
+  return new Uint8Array([subop,a||0,b||0]);
+}
+
 /* ---- KEYS synth (firmware/include/flip_keys.h, docs/keys.md) ----
  * GET_KEYS/SET_KEYS reply 22 B (first 18 legacy);
  * SET_KEYS [subop, value u16]. */
@@ -2726,6 +2817,7 @@ class UndoStack {
  * credential. */
 function buildDiagnostics(info){
   const lines=['FLIPSIDE editor diagnostics',
+    'version: v'+FLIPSIDE_VERSION,
     'created: '+(info.created||new Date().toISOString()),
     'transport: '+(info.transport||'none')];
   if (info.preset)
@@ -2826,6 +2918,7 @@ class MockDevice {
                  arpDiv:3, arpGate:70, arpOct:1,
                  dedicated:false, autoEnter:true, source:0,
                  controllers:0};
+    this.pedalboard = defaultPedalboard();
     this.loop = {state:0, mode:0, quant:0, speed:100,
                  reverse:false, sig:4,
                  bytes:new Uint8Array(0),
@@ -3007,6 +3100,66 @@ class MockDevice {
     p[4]=D.swing; p[5]=D.fill?1:0; p[6]=0; p[7]=this.loop.sig;
     putU16(p,8,this.bpm); putU32(p,10,0);
     p[14]=DRUM_PATTERNS.length;
+    return p;
+  }
+  pedalOn(target){
+    const v=this.values;
+    if (target<8) return (this.enabled&(1<<target))!==0;
+    switch(target){
+    case 8: return v[26]!==0;   /* pitch on */
+    case 9: return v[45]!==0;   /* split mode */
+    case 10: return v[51]!==0;  /* gate B */
+    case 11: return v[53]!==0;  /* comp B */
+    case 12: return v[55]!==0;  /* drive2 */
+    case 13: return v[58]!==50; /* eq B mid */
+    case 14: return v[59]!==0;  /* mod B */
+    default: return v[31]!==0;  /* auto LFO */
+    }
+  }
+  pedalStomp(target){
+    const v=this.values, on=this.pedalOn(target);
+    if (target<8){ this.enabled^=(1<<target); return; }
+    const openB=()=>{ if (!v[45]) v[45]=1; };
+    switch(target){
+    case 8: v[26]=on?0:1; break;
+    case 9: v[45]=on?0:1; break;
+    case 10: v[51]=on?0:1; if (!on) openB(); break;
+    case 11: v[53]=on?0:1; if (!on) openB(); break;
+    case 12: v[55]=on?0:1; if (!on) openB(); break;
+    case 13: v[58]=on?50:65; if (!on) openB(); break;
+    case 14: v[59]=on?0:1; if (!on) openB(); break;
+    default: v[31]=on?0:1; break;
+    }
+  }
+  pedalModel(target){
+    const pid={2:4,3:20,4:21,5:25,6:18,7:19,8:27,9:49,
+               12:56,14:59}[target];
+    return pid===undefined?0:this.values[pid];
+  }
+  pedalCycleModel(target){
+    const pid={2:4,3:20,4:21,5:25,6:18,7:19,8:27,9:49,
+               12:56}[target];
+    if (target===14){
+      this.values[59]=this.values[59]%3+1;
+      if (!this.values[45]) this.values[45]=1;
+      return true;
+    }
+    if (pid===undefined || !MODELS[pid]) return false;
+    this.values[pid]=(this.values[pid]+1)%MODELS[pid].length;
+    if (target===8) this.values[26]=1;
+    return true;
+  }
+  pedalboardPayload(){
+    const pb=this.pedalboard, p=new Uint8Array(40);
+    p.set(pb.slots,0); p.set(pb.fsSlot,16);
+    let on=0, audible=0;
+    pb.slots.forEach((t,i)=>{
+      if (this.pedalOn(t)) on|=(1<<i);
+      if (this.pedalOn(t) && !(t>=10&&t<=14&&!this.values[45]))
+        audible|=(1<<i);
+      p[24+i]=this.pedalModel(t);
+    });
+    putU16(p,20,on); putU16(p,22,audible);
     return p;
   }
   keysPayload(){
@@ -3586,6 +3739,42 @@ class MockDevice {
       }
       return ok(this.keysPayload());
     }
+    case CMD.GET_PEDALBOARD: return ok(this.pedalboardPayload());
+    case CMD.SET_PEDALBOARD: {
+      if (payload.length<3) return err();
+      const pb=this.pedalboard, a=payload[1], b=payload[2];
+      switch(payload[0]){
+      case PEDAL_SUBOP.LAYOUT: {
+        if (payload.length<23) return err();
+        const slots=[...payload.subarray(3,19)];
+        const fsSlot=[...payload.subarray(19,23)];
+        if (new Set(slots).size!==16 || slots.some(t=>t>=16) ||
+            fsSlot.some(t=>t>=16)) return err();
+        pb.slots=slots; pb.fsSlot=fsSlot;
+        break;
+      }
+      case PEDAL_SUBOP.STOMP:
+        if (a>=16) return err();
+        this.pedalStomp(pb.slots[a]); this.dirty=true;
+        break;
+      case PEDAL_SUBOP.ASSIGN_FS:
+        if (a>=4||b>=16) return err();
+        pb.fsSlot[a]=b; break;
+      case PEDAL_SUBOP.SWAP: {
+        if (a>=16||b>=16) return err();
+        [pb.slots[a],pb.slots[b]]=[pb.slots[b],pb.slots[a]];
+        pb.fsSlot=pb.fsSlot.map(s=>s===a?b:s===b?a:s);
+        break;
+      }
+      case PEDAL_SUBOP.CYCLE_MODEL:
+        if (a>=16) return err();
+        if (this.pedalCycleModel(pb.slots[a])) this.dirty=true;
+        break;
+      case PEDAL_SUBOP.SHOW: break;
+      default: return err();
+      }
+      return ok(this.pedalboardPayload());
+    }
     case CMD.BACKUP: return this.backup(payload,ok,err);
     case CMD.RESTORE: return this.restoreCmd(payload,ok,err);
     case CMD.SET_PRESET: return this.setPresetCmd(payload,ok,err);
@@ -4042,6 +4231,14 @@ class EditorClient {
     return parseDrumStatus(await this.request(
       CMD.SET_DRUM,buildDrumSetPayload(subop,value)));
   }
+  async getPedalboard(){
+    return parsePedalboardPayload(
+      await this.request(CMD.GET_PEDALBOARD,[]));
+  }
+  async setPedalboard(subop,a,b,cfg){
+    return parsePedalboardPayload(await this.request(
+      CMD.SET_PEDALBOARD,buildPedalboardSetPayload(subop,a,b,cfg)));
+  }
   async getKeys(){
     return parseKeysStatus(await this.request(CMD.GET_KEYS,[]));
   }
@@ -4231,7 +4428,81 @@ class MockTransport {
   close(){}
 }
 
-return {PROTO_VERSION,MAX_PAYLOAD,CMD,MORPH_MODE_NAMES,MORPH_SUBOP,
+/* WebMIDI transport: SysEx out on one port, SysEx in on another
+ * (usually the same device). Reassembles F0..F7 across messages,
+ * capped at MAX_SYSEX (oversize dropped, resync on next F0).
+ * Ports are injected so tests can fake them headlessly. */
+class WebMidiTransport {
+  constructor(output,input){
+    this.output=output; this.input=input; this.onSysex=null;
+    this.buf=[];
+    this.handler=(ev)=>{
+      for (const b of ev.data){
+        if (b===0xF0) this.buf=[b];
+        else if (this.buf.length){
+          this.buf.push(b);
+          if (this.buf.length>MAX_SYSEX) this.buf=[];
+        }
+        if (b===0xF7&&this.buf.length){
+          const msg=Uint8Array.from(this.buf); this.buf=[];
+          if (this.onSysex) this.onSysex(msg);
+        }
+      }
+    };
+    input.addEventListener('midimessage',this.handler);
+  }
+  send(sysex){ this.output.send(sysex); }
+  close(){ this.input.removeEventListener('midimessage',this.handler); }
+}
+
+/* WebUSB transport: raw USB-MIDI bulk on interface 3, EP1 pair.
+ * Honest failure when the OS MIDI driver owns the interface
+ * (claiming happens in the UI connect flow). Device + log are
+ * injected so tests can fake them headlessly. */
+class WebUsbTransport {
+  constructor(device,onLog){
+    this.device=device; this.onSysex=null; this.closed=false;
+    this.onLog=onLog||(()=>{});
+    this.rx=new UsbMidiSysexRx();
+    this.pump();
+  }
+  async pump(){
+    while(!this.closed){
+      let result;
+      try{
+        result=await this.device.transferIn(USB_EP_MIDI_IN,64);
+      }catch(e){
+        if (!this.closed)
+          this.onLog('WebUSB read stopped: '+e.message,'err');
+        return;
+      }
+      const data=new Uint8Array(result.data.buffer,
+                                result.data.byteOffset,
+                                result.data.byteLength);
+      for (let i=0;i+4<=data.length;i+=4){
+        const sysex=this.rx.feed(data.subarray(i,i+4));
+        if (sysex&&this.onSysex) this.onSysex(sysex);
+      }
+    }
+  }
+  send(sysex){
+    const packets=sysexToUsbMidiPackets(sysex);
+    const all=new Uint8Array(packets.length*4);
+    packets.forEach((p,i)=>all.set(p,i*4));
+    /* Client send() is synchronous; surface bulk errors in the log
+     * and let the request timeout report the missing reply. */
+    this.device.transferOut(USB_EP_MIDI_OUT,all)
+      .catch(e=>this.onLog('WebUSB write failed: '+e.message,'err'));
+  }
+  close(){
+    this.closed=true;
+    const d=this.device;
+    (async()=>{ try{await d.releaseInterface(USB_IF_MIDI);}catch(e){}
+                try{await d.close();}catch(e){} })();
+  }
+}
+
+return {PROTO_VERSION,MAX_PAYLOAD,MAX_SYSEX,CMD,MORPH_MODE_NAMES,MORPH_SUBOP,
   MORPH_BLOCKS,defaultMorphConfig,sanitizeMorphConfig,
   MORPH_DEFAULTS,EXPR_TARGET_MORPH,PRESET_COUNT,BACKUP_RECORDS,BACKUP_RECORDS_V2,BACKUP_VERSION,
   BACKUP_CHUNK,BACKUP_CHUNKS,RECORD_SIZE,IR_MAX_TAPS,SAMPLE_RATE,
@@ -4256,13 +4527,16 @@ return {PROTO_VERSION,MAX_PAYLOAD,CMD,MORPH_MODE_NAMES,MORPH_SUBOP,
   LOOP_MAX_SAMPLES,LOOP_CHUNK,LOOP_SUBOP,parseLoopStatus,
   buildLoopSetPayload,loopFileEncode,loopFileDecode,
   DRUM_PATTERNS,DRUM_SUBOP,parseDrumStatus,buildDrumSetPayload,
+  PEDAL_TARGETS,PEDAL_SUBOP,defaultPedalboard,
+  parsePedalboardPayload,buildPedalboardSetPayload,
   KEYS_TIMBRES,KEYS_MODES,KEYS_ARP_MODES,KEYS_DIVS,KEYS_SUBOP,
   KEYS_SOURCES,
   parseKeysStatus,buildKeysSetPayload,
   parseDeviceStatus,parseInstall,FACTORY_CATEGORIES,factoryCategory,
   INSTALL_CHOICES,serializeBundle,parseBundle,validateNamBinary,
-  UndoStack,buildDiagnostics,
-  MockDevice,MockTransport,EditorClient,
+  FLIPSIDE_VERSION,UndoStack,buildDiagnostics,
+  MockDevice,MockTransport,WebMidiTransport,WebUsbTransport,
+  EditorClient,
   getU16,getU32,getI32,putU16,putU32};
 })();
 if (typeof module!=='undefined' && module.exports) module.exports=FlipCore;
@@ -4285,7 +4559,7 @@ const state = {
   deviceStatus:null, install:null,
   morph:null, /* null = not read yet / device has no morph */
   ir:null, nam:null, namStatus:null, namLib:null,
-  loop:null, drum:null, keys:null,
+  loop:null, drum:null, keys:null, pedalboard:null,
   library:[], busy:false, midiAccess:null,
 };
 function log(msg, cls){
@@ -4338,7 +4612,7 @@ const blockEls=F.BLOCKS.map(block=>{
     div.appendChild(fixed);
   }
   chainEl.appendChild(div);
-  return {div,select,block};
+  return {div,select,block,nameEl:head.querySelector('span')};
 });
 /* Parameter sliders: every non-model PID, chain order + master. */
 const paramEls={};
@@ -4459,10 +4733,23 @@ function renderPreset(){
     b.disabled=!state.client||state.busy;
   });
   if (p) saveSlot.value=p.slot;
-  blockEls.forEach(({div,block})=>{
+  const namInchain=!!(state.namStatus&&state.namStatus.inchain);
+  blockEls.forEach(({div,block,nameEl})=>{
     const on=p&&(p.enabled&block.bit)!==0;
-    div.classList.toggle('on',!!on);
-    div.classList.toggle('off',!on);
+    /* NAM in-chain: the DRIVE position IS the NAM block in the
+       chain (capture sounding); AMP stays grey/amber ghost. */
+    const namShown=namInchain&&block.label==='DRIVE';
+    const namOff=namInchain&&block.label==='AMP';
+    if (nameEl) nameEl.textContent=namShown?'NAM':block.label;
+    div.classList.toggle('on',(!!on||namShown)&&!namOff);
+    div.classList.toggle('off',!on&&!namShown&&!namOff);
+    div.classList.toggle('nam-off',namOff);
+    div.classList.toggle('nam-on',namShown);
+    div.title=namShown
+      ? 'NAM capture in-chain (replaces DRIVE+AMP)'
+      : namOff
+      ? 'NAM IN-CHAIN - DRIVE/AMP unavailable (edits land in '+
+        'the preset, unheard until in-chain is off)' : '';
   });
 }
 function renderParams(){
@@ -4632,8 +4919,14 @@ function renderMorph(){
 }
 function renderNam(){
   const st=state.namStatus;
+  /* Explicit in-chain banner over the chain + DRIVE/AMP blocks
+     and pedals greyed (renderPreset/renderPedalboard read the
+     same status; refresh them so a status change repaints). */
+  $('nam-inchain-banner').hidden=!(st&&st.inchain);
   $('nam-status').textContent = st
-    ? 'device: '+(st.dedicated?'DEDICATED ON':st.loaded?'ready':'no model')+
+    ? 'device: '+(st.dedicated?'DEDICATED ON':
+        st.inchain?'IN-CHAIN ON - DRIVE/AMP unavailable':
+        st.loaded?'ready':'no model')+
       (st.loaded?' · '+st.name+' · '+st.sampleRate+' Hz'+
         (st.synthetic?' · synthetic':'')+
         (st.persisted?' · saved':' · RAM only')+
@@ -4648,6 +4941,7 @@ function renderNam(){
     ? 'library: '+lib.map(e=>(e.index+1)+':'+
         (e.present?e.name:'—')+(e.active?' *':'')).join(' · ')
     : 'capture library unknown';
+  renderPreset(); renderPedalboard();
 }
 function renderLoop(){
   const st=state.loop;
@@ -4714,6 +5008,64 @@ function renderKeys(){
     $('keys-auto-enter').checked=st.autoEnter;
   }
 }
+function renderPedalboard(){
+  const pb=state.pedalboard, grid=$('pedal-grid');
+  $('pedal-status').textContent = pb
+    ? 'board: '+pb.slots.map(t=>F.PEDAL_TARGETS[t]).join(' > ')+
+      ' · FS A-D slots '+pb.fsSlot.map(s=>s+1).join('/')
+    : 'device pedalboard unknown (older firmware?)';
+  grid.innerHTML='';
+  const slots=pb?pb.slots:[...Array(16).keys()];
+  const namInchain=!!(state.namStatus&&state.namStatus.inchain);
+  const namSlot=namInchain
+    ? slots.findIndex(t=>t===2||t===3) : -1;
+  slots.forEach((target,slot)=>{
+    const b=document.createElement('button');
+    const on=pb&&((pb.onMask>>slot)&1);
+    const audible=pb&&((pb.audibleMask>>slot)&1);
+    const fs=pb?pb.fsSlot.indexOf(slot):-1;
+    /* NAM in-chain: first DRIVE/AMP pedal is the NAM pedal;
+       the other stays greyed with an amber edge. */
+    const namShown=slot===namSlot;
+    const namOff=namInchain&&(target===2||target===3)&&!namShown;
+    b.textContent=(fs>=0?'ABCD'[fs]+' ':'')+
+      (namShown?'NAM':F.PEDAL_TARGETS[target])+
+      (namShown?' ●':namOff?' · NAM':on?' ●':' ○');
+    b.title='slot '+(slot+1)+' · click stomp, Shift+click model,'+
+      ' Alt+click swap left'+
+      (namShown?' · NAM capture in-chain (replaces DRIVE+AMP)'
+       :namOff?' · NAM IN-CHAIN - DRIVE/AMP unavailable':'');
+    b.style.opacity=namOff?0.45:(on||namShown)?1:0.55;
+    b.style.borderColor=namOff?'#e8a33d':
+      (audible||namShown)?'#2fbf9b':on?'#e8a33d':'';
+    b.disabled=!state.client||state.busy||!pb;
+    b.addEventListener('click',ev=>guard(async()=>{
+      const c=state.client;
+      if (ev.shiftKey)
+        state.pedalboard=await c.setPedalboard(
+          F.PEDAL_SUBOP.CYCLE_MODEL,slot,0);
+      else if (ev.altKey)
+        state.pedalboard=await c.setPedalboard(
+          F.PEDAL_SUBOP.SWAP,slot,(slot+15)%16);
+      else
+        state.pedalboard=await c.setPedalboard(
+          F.PEDAL_SUBOP.STOMP,slot,0);
+      renderPedalboard();
+    }));
+    grid.appendChild(b);
+  });
+  for (let i=0;i<4;i++){
+    const sel=$('pedal-fs-'+i);
+    if (!sel.options.length)
+      for (let s=0;s<16;s++){
+        const o=document.createElement('option');
+        o.value=s; o.textContent='slot '+(s+1); sel.appendChild(o);
+      }
+    if (pb) sel.value=pb.fsSlot[i];
+    sel.disabled=!state.client||state.busy||!pb;
+  }
+  $('btn-pedal-show').disabled=!state.client||state.busy||!pb;
+}
 function renderInstall(){
   const d=state.install;
   $('install-status').textContent=!state.client
@@ -4741,7 +5093,7 @@ function renderBattery(){
 function renderAll(){ renderPreset();renderParams();renderEq();
                       renderSetlist();renderFoot();renderMorph();
                       renderNam(); renderLoop(); renderDrum();
-                      renderKeys(); }
+                      renderKeys(); renderPedalboard(); }
 function setConnectedUI(){
   const on=!!state.client&&!state.busy;
   for (const id of ['btn-disconnect','btn-refresh','btn-prev','btn-next',
@@ -4797,7 +5149,7 @@ function setConnectedUI(){
                     'btn-morph-hold','btn-morph-reset'])
     $(id).disabled=!morphOn;
   renderPreset(); renderSetlist(); renderMorph(); renderNam();
-  renderLoop(); renderDrum(); renderKeys();
+  renderLoop(); renderDrum(); renderKeys(); renderPedalboard();
 }
 async function guard(fn){
   if (!state.client){ log('not connected','err'); return; }
@@ -4829,6 +5181,11 @@ async function refresh(){
   try{ state.keys=await c.getKeys(); }
   catch(e){ state.keys=null;
             log('GET_KEYS: '+e.message+' — keys controls may fail',
+                'err'); }
+  try{ state.pedalboard=await c.getPedalboard(); }
+  catch(e){ state.pedalboard=null;
+            log('GET_PEDALBOARD: '+e.message+
+                ' — pedalboard controls may fail (older firmware?)',
                 'err'); }
   try{ state.deviceStatus=await c.getDeviceStatus(); }
   catch(e){ state.deviceStatus=null;
@@ -5322,6 +5679,17 @@ async function keysCommand(subop,value,label){
       ' arp '+(state.keys.arpOn?'ON':'OFF'),'ok');
   });
 }
+for (let i=0;i<4;i++)
+  $('pedal-fs-'+i).addEventListener('change',ev=>guard(async()=>{
+    state.pedalboard=await state.client.setPedalboard(
+      F.PEDAL_SUBOP.ASSIGN_FS,i,Number(ev.target.value));
+    renderPedalboard();
+  }));
+$('btn-pedal-show').addEventListener('click',()=>guard(async()=>{
+  state.pedalboard=await state.client.setPedalboard(
+    F.PEDAL_SUBOP.SHOW,1,0);
+  log('pedalboard shown on pedal','ok');
+}));
 $('btn-keys-arp').addEventListener('click',
   ()=>keysCommand(F.KEYS_SUBOP.ARP_TOGGLE,0,'arp toggle'));
 $('btn-keys-dedicated').addEventListener('click',
@@ -5814,27 +6182,6 @@ $('btn-mock').addEventListener('click',()=>{
     'nothing persists after reload.');
 });
 
-/* WebMIDI transport: SysEx out on one port, SysEx in on another
- * (usually the same device). Reassembles F0..F7 across messages. */
-class WebMidiTransport {
-  constructor(output,input){
-    this.output=output; this.input=input; this.onSysex=null;
-    this.buf=[];
-    this.handler=(ev)=>{
-      for (const b of ev.data){
-        if (b===0xF0) this.buf=[b];
-        else if (this.buf.length) this.buf.push(b);
-        if (b===0xF7&&this.buf.length){
-          const msg=Uint8Array.from(this.buf); this.buf=[];
-          if (this.onSysex) this.onSysex(msg);
-        }
-      }
-    };
-    input.addEventListener('midimessage',this.handler);
-  }
-  send(sysex){ this.output.send(sysex); }
-  close(){ this.input.removeEventListener('midimessage',this.handler); }
-}
 $('btn-midi').addEventListener('click',async()=>{
   if (!navigator.requestMIDIAccess){
     log('WebMIDI not available in this browser (use Chromium-class, '+
@@ -5882,7 +6229,7 @@ $('btn-midi').addEventListener('click',async()=>{
     const input=state.midiAccess.inputs.get($('midi-in').value);
     if (!output||!input){ log('pick MIDI in/out ports first','err'); return; }
     await input.open(); await output.open();
-    connect(new WebMidiTransport(output,input),
+    connect(new F.WebMidiTransport(output,input),
       'WebMIDI ('+output.name+')',
       'WebMIDI SysEx. If PING times out: wrong port, stock firmware, '+
       'or SysEx permission denied.');
@@ -5891,48 +6238,6 @@ $('btn-midi').addEventListener('click',async()=>{
   }
 });
 
-/* WebUSB transport: raw USB-MIDI bulk on interface 3, EP1 pair.
- * Honest failure when the OS MIDI driver owns the interface. */
-class WebUsbTransport {
-  constructor(device){
-    this.device=device; this.onSysex=null; this.closed=false;
-    this.rx=new F.UsbMidiSysexRx();
-    this.pump();
-  }
-  async pump(){
-    while(!this.closed){
-      let result;
-      try{
-        result=await this.device.transferIn(F.USB_EP_MIDI_IN,64);
-      }catch(e){
-        if (!this.closed) log('WebUSB read stopped: '+e.message,'err');
-        return;
-      }
-      const data=new Uint8Array(result.data.buffer,
-                                result.data.byteOffset,
-                                result.data.byteLength);
-      for (let i=0;i+4<=data.length;i+=4){
-        const sysex=this.rx.feed(data.subarray(i,i+4));
-        if (sysex&&this.onSysex) this.onSysex(sysex);
-      }
-    }
-  }
-  send(sysex){
-    const packets=F.sysexToUsbMidiPackets(sysex);
-    const all=new Uint8Array(packets.length*4);
-    packets.forEach((p,i)=>all.set(p,i*4));
-    /* Client send() is synchronous; surface bulk errors in the log
-     * and let the request timeout report the missing reply. */
-    this.device.transferOut(F.USB_EP_MIDI_OUT,all)
-      .catch(e=>log('WebUSB write failed: '+e.message,'err'));
-  }
-  close(){
-    this.closed=true;
-    const d=this.device;
-    (async()=>{ try{await d.releaseInterface(F.USB_IF_MIDI);}catch(e){}
-                try{await d.close();}catch(e){} })();
-  }
-}
 $('btn-usb').addEventListener('click',async()=>{
   if (!navigator.usb){
     log('WebUSB not available in this browser (Chromium-class only)','err');
@@ -5951,7 +6256,7 @@ $('btn-usb').addEventListener('click',async()=>{
       try{ await device.close(); }catch(x){}
       return;
     }
-    connect(new WebUsbTransport(device),
+    connect(new F.WebUsbTransport(device,log),
       'WebUSB ('+(device.productName||'FLIPSIDE')+')',
       'WebUSB bulk EP1, interface 3. VID/PID 1209:4653 is provisional '+
       'in the firmware.');

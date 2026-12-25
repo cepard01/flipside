@@ -22,7 +22,8 @@ static int32_t clamp_pos(int64_t v)
 }
 static uint32_t q16_to_permille(int32_t q)
 {
-    return (uint32_t)(((int64_t)q * 1000 + Q16_ONE / 2) / Q16_ONE);
+    /* q in 0..65536: q*1000 fits int32, /65536 is a shift. */
+    return (uint32_t)((q * 1000 + Q16_ONE / 2) >> 16);
 }
 
 void flip_morph_config_default(flip_morph_config_t *cfg)
@@ -152,15 +153,32 @@ void flip_morph_set_auto_bars(flip_morph_t *m, uint32_t bars)
     m->auto_bars = (uint8_t)bars;
 }
 
+/* Apply cadence: at most one DSP re-apply per this many frames
+ * while smoothing (endpoints/first apply bypass). 128 frames =
+ * two DMA halves; with the set_params dirty-check an apply that
+ * only moves continuous knobs costs a handful of biquad/pow
+ * redesigns, and spacing them keeps any single half's budget. */
+#define MORPH_APPLY_MIN_FRAMES 128u
+#define MORPH_APPLY_MIN_Q16 328 /* ~5 permille */
+
 bool flip_morph_advance(flip_morph_t *m, uint32_t nframes, uint16_t bpm)
 {
     if (m->mode == FLIP_MORPH_RAMP ||
         (m->mode == FLIP_MORPH_HOLD && m->hold_active)) {
-        int64_t step = ((int64_t)Q16_ONE * (int64_t)nframes * 1000) /
-                       ((int64_t)m->ramp_ms * FS);
-        if (step < 1) step = 1;
-        int64_t next = (int64_t)m->target_q16 +
-                       (int64_t)m->ramp_dir * step;
+        /* Step per block, cached on (ramp_ms, nframes): the
+         * division runs on config change, not per block. */
+        if (m->ramp_key_ms != m->ramp_ms ||
+            m->ramp_key_frames != nframes) {
+            m->ramp_key_ms = m->ramp_ms;
+            m->ramp_key_frames = nframes;
+            int64_t step = ((int64_t)Q16_ONE * (int64_t)nframes *
+                            1000) /
+                           ((int64_t)m->ramp_ms * FS);
+            m->ramp_step = step < 1 ? 1
+                           : step > Q16_ONE ? Q16_ONE
+                                             : (int32_t)step;
+        }
+        int32_t next = m->target_q16 + m->ramp_dir * m->ramp_step;
         /* Scene-target ramps stop at their destination, not
          * only at the A/B ends; toggle/hold set ramp_end to
          * the far side, so their behaviour is unchanged. */
@@ -175,23 +193,40 @@ bool flip_morph_advance(flip_morph_t *m, uint32_t nframes, uint16_t bpm)
     } else if (m->mode == FLIP_MORPH_AUTO) {
         if (bpm < 30u) bpm = 30u;
         if (bpm > 300u) bpm = 300u;
-        /* One A->B->A cycle per auto_bars bars (4 beats each). */
-        uint32_t cycle = (uint32_t)(((uint64_t)FS * 60u * 4u *
-                                     m->auto_bars) / bpm);
-        if (cycle < 2u) cycle = 2u;
+        /* One A->B->A cycle per auto_bars bars (4 beats each).
+         * Cycle length + reciprocal cached on (bpm, bars). */
+        if (m->auto_key_bpm != bpm ||
+            m->auto_key_bars != m->auto_bars || m->auto_cycle == 0) {
+            m->auto_key_bpm = bpm;
+            m->auto_key_bars = m->auto_bars;
+            uint32_t cycle = (uint32_t)(((uint64_t)FS * 60u * 4u *
+                                         m->auto_bars) / bpm);
+            if (cycle < 2u) cycle = 2u;
+            m->auto_cycle = cycle;
+            m->auto_recip_q24 =
+                (int32_t)(((uint64_t)Q16_ONE << 24) / (cycle / 2u));
+            if (m->auto_phase >= cycle)
+                m->auto_phase %= cycle;
+        }
+        uint32_t cycle = m->auto_cycle;
+        uint32_t half = cycle / 2u;
         if (m->auto_anchor) {
             /* First advance after set_auto: convert the anchored
              * permille into a sample phase on the rising half. */
             m->auto_anchor = false;
             m->auto_phase = (uint32_t)(((uint64_t)m->auto_phase *
-                                        (cycle / 2u)) / 1000u);
+                                        half) / 1000u);
         }
-        m->auto_phase = (m->auto_phase + nframes) % cycle;
-        uint32_t half = cycle / 2u;
+        m->auto_phase += nframes;
+        if (m->auto_phase >= cycle)
+            m->auto_phase %= cycle;
         uint32_t ph = m->auto_phase;
-        uint32_t tri = ph < half
-            ? (uint32_t)(((uint64_t)ph * Q16_ONE) / half)
-            : (uint32_t)(((uint64_t)(cycle - ph) * Q16_ONE) / half);
+        uint32_t tri_src = ph < half ? ph : cycle - ph;
+        /* tri = tri_src * Q16_ONE / half via cached reciprocal
+         * (multiply-shift, error < 1 Q16 LSB). */
+        int32_t tri = (int32_t)(((int64_t)tri_src *
+                                 m->auto_recip_q24) >> 24);
+        if (tri > Q16_ONE) tri = Q16_ONE;
         /* Raised-cosine ease t*t*(3-2t): slow at both sides,
          * no corner click in parameter space at the turn. */
         int64_t t = tri;
@@ -200,26 +235,41 @@ bool flip_morph_advance(flip_morph_t *m, uint32_t nframes, uint16_t bpm)
     /* Smoothing: one-pole, ~25 ms time constant (1100 samples),
      * scaled by block length. This is the anti-zipper stage for
      * every control source; the DSP additionally smooths
-     * master/delay-mix/reverb-mix per sample. */
+     * master/delay-mix/reverb-mix per sample. Coefficient
+     * nframes/(nframes+1100) cached in Q16: per block this is
+     * one multiply-shift, no division. */
+    if (m->smooth_nframes != nframes) {
+        m->smooth_nframes = nframes;
+        m->smooth_k_q16 = nframes >= (1u << 16)
+            ? Q16_ONE
+            : (int32_t)((nframes << 16) / (nframes + 1100u));
+    }
     int32_t diff = m->target_q16 - m->smooth_q16;
-    int32_t step = (int32_t)(((int64_t)diff * (int64_t)nframes) /
-                             ((int64_t)nframes + 1100));
+    int32_t step = (int32_t)(((int64_t)diff * m->smooth_k_q16) >> 16);
     if (step == 0 && diff != 0) step = diff > 0 ? 1 : -1;
     /* Snap the last ~0.1% so endpoints are reached exactly. */
     if (diff > -64 && diff < 64) step = diff;
-    m->smooth_q16 = clamp_pos((int64_t)m->smooth_q16 + step);
+    m->smooth_q16 = clamp_pos(m->smooth_q16 + step);
+    if (m->apply_wait < MORPH_APPLY_MIN_FRAMES) {
+        uint32_t w = (uint32_t)m->apply_wait + nframes;
+        m->apply_wait = (uint16_t)(w > MORPH_APPLY_MIN_FRAMES
+                                       ? MORPH_APPLY_MIN_FRAMES : w);
+    }
     if (m->applied_q16 < 0) {
         m->applied_q16 = m->smooth_q16;
+        m->apply_wait = 0;
         return true;
     }
     int32_t d = m->smooth_q16 - m->applied_q16;
     if (d < 0) d = -d;
     bool crossed_mid = (m->applied_q16 < Q16_ONE / 2) !=
                        (m->smooth_q16 < Q16_ONE / 2);
-    if (d >= 131 /* ~2 permille */ || crossed_mid ||
-        (m->smooth_q16 == m->target_q16 &&
-         m->smooth_q16 != m->applied_q16)) {
+    bool endpoint = m->smooth_q16 == m->target_q16 &&
+                    m->smooth_q16 != m->applied_q16;
+    if ((d >= MORPH_APPLY_MIN_Q16 || crossed_mid || endpoint) &&
+        (endpoint || m->apply_wait >= MORPH_APPLY_MIN_FRAMES)) {
         m->applied_q16 = m->smooth_q16;
+        m->apply_wait = 0;
         return true;
     }
     return false;
@@ -288,16 +338,20 @@ void flip_morph_interpolate_cfg(const flip_fx_params_t *a,
             flip_param_get(b, id, &vb) != 0)
             continue;
         uint32_t e = eff[block_of_module(meta->module)];
-        if (e == 0u) continue; /* already A's value */
+        if (e == 0u || va == vb) continue; /* already A's value */
         if (!meta->morphable) {
             /* Discrete: B from this block's midpoint on. */
             if (e >= 500u) (void)flip_param_set(out, id, vb);
             continue;
         }
-        int64_t num = (int64_t)(vb - va) * (int64_t)e;
-        int64_t rounded = num >= 0 ? (num + 500) / 1000
+        /* int32 throughout: |vb-va| <= 870 (delay_ms; every
+         * other morphable range is 0..100) and e <= 1000, so
+         * the product fits with wide margin. No int64
+         * division per PID in the audio path. */
+        int32_t num = (vb - va) * (int32_t)e;
+        int32_t rounded = num >= 0 ? (num + 500) / 1000
                                    : (num - 500) / 1000;
-        (void)flip_param_set(out, id, va + (int32_t)rounded);
+        (void)flip_param_set(out, id, va + rounded);
     }
     /* Non-PID fields: per-block enable bits flip with their
      * block; dither follows MASTER; the slot order flips only

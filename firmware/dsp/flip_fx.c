@@ -238,75 +238,123 @@ static const cab_voicing_t cab_voicing[FLIP_CAB_MODEL_COUNT] = {
     /* AIR 2X12     */ {  75, 320, 0.9,-0.5, 4000, 4.5, 7000 },
 };
 
-static void design_filters(flip_fx_chain_t *fx)
+/* Coefficient dirty mask (flip_fx_set_params): every coefficient
+ * group is a pure function of a few parameter fields, so an apply
+ * that leaves those fields untouched keeps the exact coefficients
+ * it already has. This is what makes morph/automation applies
+ * affordable inside the audio ISR: the old path redesigned 23
+ * biquads (cos/sin/pow/sqrt in double), the 64-tap cab FIR
+ * (128 sin/cos) and ~11 pow() coefficients on every 32-frame
+ * block while the morph smoothed, overrunning the 64-frame DMA
+ * half (measured 3424/8051 starved halves under a CC24 sweep).
+ * Bit-identical: a skipped group would have recomputed the same
+ * values from the same inputs. */
+enum {
+    DF_TONE0 = 1u << 0, DF_TONE1 = 1u << 1, DF_TONE2 = 1u << 2,
+    DF_EQ0 = 1u << 3, DF_EQ1 = 1u << 4, DF_EQ2 = 1u << 5,
+    DF_CAB = 1u << 6, /* cab biquads + cab FIR taps */
+    DF_SPLIT_TONE0 = 1u << 7, DF_SPLIT_TONE1 = 1u << 8,
+    DF_SPLIT_CAB = 1u << 9, DF_SPLIT_EQ = 1u << 10,
+    PC_IN_GAIN = 1u << 11, PC_GATE = 1u << 12, PC_COMP = 1u << 13,
+    PC_DRIVE = 1u << 14, PC_SPLIT_DRIVE = 1u << 15,
+    PC_SPLIT_CAB_LP = 1u << 16, PC_SPLIT_GATE = 1u << 17,
+    PC_SPLIT_COMP = 1u << 18, PC_SPLIT_DRIVE2 = 1u << 19,
+    PC_SPLIT_MOD = 1u << 20, PC_MOD = 1u << 21
+};
+
+/* Redesign one biquad, preserving its state (no click), and
+ * mirror the coefficients to the other channel when given:
+ * both channels always share coefficients, so designing twice
+ * was pure waste. */
+static void design_both(flip_biquad_t *bq, flip_biquad_t *mirror,
+                        int type, double freq, double q,
+                        double gain_db)
+{
+    int32_t s1 = bq->s1, s2 = bq->s2;
+    biquad_design(bq, type, freq, q, gain_db);
+    bq->s1 = s1;
+    bq->s2 = s2;
+    if (mirror) {
+        mirror->b0 = bq->b0;
+        mirror->b1 = bq->b1;
+        mirror->b2 = bq->b2;
+        mirror->a1 = bq->a1;
+        mirror->a2 = bq->a2;
+    }
+}
+
+static void design_filters(flip_fx_chain_t *fx, uint32_t dirty)
 {
     const flip_fx_params_t *p = &fx->params;
-    for (int c = 0; c < 2; c++) {
-        /* Preserve filter state across redesigns to avoid clicks. */
-        int32_t st[9][2];
-        flip_biquad_t *all[9] = { &fx->ch[c].tone[0], &fx->ch[c].tone[1],
-            &fx->ch[c].tone[2], &fx->ch[c].eq[0], &fx->ch[c].eq[1],
-            &fx->ch[c].eq[2], &fx->ch[c].cab_hp, &fx->ch[c].cab_body,
-            &fx->ch[c].cab_pres };
-        for (int i = 0; i < 9; i++) { st[i][0] = all[i]->s1; st[i][1] = all[i]->s2; }
-
-        /* Amp model voicing from the table (clamped in
-         * set_params, so the index is always in range). */
-        const amp_voicing_t *av = &amp_voicing[p->amp_model];
-        biquad_design(&fx->ch[c].tone[0], BQ_LOWSHELF, av->bass_hz, 0.7,
-                      knob_db(p->bass, 12.0) + av->bass_db);
-        biquad_design(&fx->ch[c].tone[1], BQ_PEAKING, av->mid_hz, 0.8,
-                      knob_db(p->mid, 12.0) + av->mid_db);
-        biquad_design(&fx->ch[c].tone[2], BQ_HIGHSHELF, av->treb_hz, 0.7,
-                      knob_db(p->treble, 12.0) + av->treb_db);
-        biquad_design(&fx->ch[c].eq[0], BQ_LOWSHELF, 120.0, 0.9,
-                      knob_db(p->eq_low, 15.0));
-        biquad_design(&fx->ch[c].eq[1], BQ_PEAKING, 1000.0, 1.0,
-                      knob_db(p->eq_mid, 15.0));
+    /* Amp model voicing from the table (clamped in
+     * set_params, so the index is always in range). */
+    const amp_voicing_t *av = &amp_voicing[p->amp_model];
+    if (dirty & DF_TONE0)
+        design_both(&fx->ch[0].tone[0], &fx->ch[1].tone[0],
+                    BQ_LOWSHELF, av->bass_hz, 0.7,
+                    knob_db(p->bass, 12.0) + av->bass_db);
+    if (dirty & DF_TONE1)
+        design_both(&fx->ch[0].tone[1], &fx->ch[1].tone[1],
+                    BQ_PEAKING, av->mid_hz, 0.8,
+                    knob_db(p->mid, 12.0) + av->mid_db);
+    if (dirty & DF_TONE2)
+        design_both(&fx->ch[0].tone[2], &fx->ch[1].tone[2],
+                    BQ_HIGHSHELF, av->treb_hz, 0.7,
+                    knob_db(p->treble, 12.0) + av->treb_db);
+    if (dirty & DF_EQ0)
+        design_both(&fx->ch[0].eq[0], &fx->ch[1].eq[0],
+                    BQ_LOWSHELF, 120.0, 0.9, knob_db(p->eq_low, 15.0));
+    if (dirty & DF_EQ1)
+        design_both(&fx->ch[0].eq[1], &fx->ch[1].eq[1],
+                    BQ_PEAKING, 1000.0, 1.0, knob_db(p->eq_mid, 15.0));
+    if (dirty & DF_EQ2) {
         /* Output profile voicing: amp/cab input is already dark,
          * mixer/PA gets presence; headphones flat. */
         double prof_db = (p->output_profile == 1) ? -4.0 :
                          (p->output_profile == 2) ? 2.0 : 0.0;
-        biquad_design(&fx->ch[c].eq[2], BQ_HIGHSHELF, 6000.0, 0.9,
-                      knob_db(p->eq_high, 15.0) + prof_db);
+        design_both(&fx->ch[0].eq[2], &fx->ch[1].eq[2],
+                    BQ_HIGHSHELF, 6000.0, 0.9,
+                    knob_db(p->eq_high, 15.0) + prof_db);
+    }
+    if (dirty & DF_CAB) {
         /* Cab model voicing from the table. User IR replaces
          * the FIR; hp/body/presence stay as guard (body flat
          * for the legacy rows and the IR fallback). */
         const cab_voicing_t *cv = &cab_voicing[p->cab_model];
         fx->cab_body_active = cv->body_db != 0.0;
-        biquad_design(&fx->ch[c].cab_hp, BQ_HIGHPASS, cv->hp_hz, 0.707, 0.0);
-        biquad_design(&fx->ch[c].cab_body, BQ_PEAKING, cv->body_hz,
-                      cv->body_q, cv->body_db);
-        biquad_design(&fx->ch[c].cab_pres, BQ_PEAKING, cv->pres_hz, 1.1,
-                      cv->pres_db);
-
-        for (int i = 0; i < 9; i++) { all[i]->s1 = st[i][0]; all[i]->s2 = st[i][1]; }
+        design_both(&fx->ch[0].cab_hp, &fx->ch[1].cab_hp,
+                    BQ_HIGHPASS, cv->hp_hz, 0.707, 0.0);
+        design_both(&fx->ch[0].cab_body, &fx->ch[1].cab_body,
+                    BQ_PEAKING, cv->body_hz, cv->body_q, cv->body_db);
+        design_both(&fx->ch[0].cab_pres, &fx->ch[1].cab_pres,
+                    BQ_PEAKING, cv->pres_hz, 1.1, cv->pres_db);
     }
     /* Parallel split path B filters (mono lite): bass/treble
      * shelves from the split amp voicing (shared bass/treble
-     * knobs), cab HP + presence from the split cab voicing.
-     * State preserved across redesigns like the main path. */
+     * knobs), cab HP + presence from the split cab voicing. */
     {
-        const amp_voicing_t *av = &amp_voicing[p->split.amp_model];
-        const cab_voicing_t *cv = &cab_voicing[p->split.cab_model];
-        flip_biquad_t *all[5] = { &fx->split_tone[0], &fx->split_tone[1],
-                                  &fx->split_cab_hp, &fx->split_cab_pres,
-                                  &fx->split_eq };
-        int32_t st[5][2];
-        for (int i = 0; i < 5; i++) { st[i][0] = all[i]->s1; st[i][1] = all[i]->s2; }
-        biquad_design(&fx->split_tone[0], BQ_LOWSHELF, av->bass_hz, 0.7,
-                      knob_db(p->bass, 12.0) + av->bass_db);
-        biquad_design(&fx->split_tone[1], BQ_HIGHSHELF, av->treb_hz, 0.7,
-                      knob_db(p->treble, 12.0) + av->treb_db);
-        biquad_design(&fx->split_cab_hp, BQ_HIGHPASS, cv->hp_hz, 0.707, 0.0);
-        biquad_design(&fx->split_cab_pres, BQ_PEAKING, cv->pres_hz, 1.1,
-                      cv->pres_db);
+        const amp_voicing_t *sav = &amp_voicing[p->split.amp_model];
+        const cab_voicing_t *scv = &cab_voicing[p->split.cab_model];
+        if (dirty & DF_SPLIT_TONE0)
+            design_both(&fx->split_tone[0], NULL, BQ_LOWSHELF,
+                        sav->bass_hz, 0.7,
+                        knob_db(p->bass, 12.0) + sav->bass_db);
+        if (dirty & DF_SPLIT_TONE1)
+            design_both(&fx->split_tone[1], NULL, BQ_HIGHSHELF,
+                        sav->treb_hz, 0.7,
+                        knob_db(p->treble, 12.0) + sav->treb_db);
+        if (dirty & DF_SPLIT_CAB) {
+            design_both(&fx->split_cab_hp, NULL, BQ_HIGHPASS,
+                        scv->hp_hz, 0.707, 0.0);
+            design_both(&fx->split_cab_pres, NULL, BQ_PEAKING,
+                        scv->pres_hz, 1.1, scv->pres_db);
+        }
         /* Duplicate EQ mid band (split/16): same centre/Q/range
          * as the main EQ mid; 50 = flat and the stage is
          * skipped entirely at runtime (bit-identical). */
-        biquad_design(&fx->split_eq, BQ_PEAKING, 1000.0, 1.0,
-                      knob_db(p->split.eq_mid, 15.0));
-        for (int i = 0; i < 5; i++) { all[i]->s1 = st[i][0]; all[i]->s2 = st[i][1]; }
+        if (dirty & DF_SPLIT_EQ)
+            design_both(&fx->split_eq, NULL, BQ_PEAKING, 1000.0, 1.0,
+                        knob_db(p->split.eq_mid, 15.0));
     }
 }
 
@@ -325,16 +373,10 @@ static void design_geq(flip_fx_chain_t *fx)
     fx->geq_active = false;
     for (int b = 0; b < FLIP_GEQ_BANDS; b++)
         if (fx->geq.gain_x2[b] != 0) fx->geq_active = fx->geq.enabled;
-    for (int c = 0; c < 2; c++)
-        for (int b = 0; b < FLIP_GEQ_BANDS; b++) {
-            int32_t s1 = fx->geq_biquad[c][b].s1;
-            int32_t s2 = fx->geq_biquad[c][b].s2;
-            biquad_design(&fx->geq_biquad[c][b], types[b],
-                          (double)flip_geq_freq_hz[b], qs[b],
-                          fx->geq.gain_x2[b] / 2.0);
-            fx->geq_biquad[c][b].s1 = s1;
-            fx->geq_biquad[c][b].s2 = s2;
-        }
+    for (int b = 0; b < FLIP_GEQ_BANDS; b++)
+        design_both(&fx->geq_biquad[0][b], &fx->geq_biquad[1][b],
+                    types[b], (double)flip_geq_freq_hz[b], qs[b],
+                    fx->geq.gain_x2[b] / 2.0);
 }
 void flip_fx_set_global_eq(flip_fx_chain_t *fx,
                            const flip_global_eq_t *eq)
@@ -370,7 +412,8 @@ static void design_cab(flip_fx_chain_t *fx)
     const double fc = fc_hz / FS;
     /* Two passes, no tap array on the stack: 64 doubles would
      * bust the 512 B per-function stack budget (check_base).
-     * Param-time only, so recomputing sin/cos is free. */
+     * Only on cab_model change (DF_CAB): 128 sin/cos in
+     * double per apply was the morph starvation. */
     double sum = 0.0;
     for (int i = 0; i < CAB_TAPS; i++) sum += cab_tap(fc, i);
     for (int i = 0; i < CAB_TAPS; i++)
@@ -412,49 +455,61 @@ static void drive_recipe(uint8_t model, double t, double *gain,
     }
 }
 
-static void precompute_coefs(flip_fx_chain_t *fx)
+static void precompute_coefs(flip_fx_chain_t *fx, uint32_t dirty)
 {
     const flip_fx_params_t *p = &fx->params;
-    fx->coef_in_gain = q21_of(pow(2.0, ((double)p->input_gain - 50.0) / 25.0));
+    /* Cheap arithmetic coefficients always refresh; the pow()
+     * groups only when their inputs moved (dirty mask above). */
+    if (dirty & PC_IN_GAIN)
+        fx->coef_in_gain =
+            q21_of(pow(2.0, ((double)p->input_gain - 50.0) / 25.0));
     double mv = p->master / 100.0;
     fx->coef_master = q21_of(mv * mv * 1.4);
     fx->coef_dly_mix = q21_of(p->delay_mix / 100.0 * 0.8);
     fx->coef_dly_fb = q21_of(p->delay_fb / 100.0);
     fx->coef_rev_mix = q21_of(p->reverb_mix / 100.0 * 0.9);
-    fx->coef_gate_thr = q21_of(pow(10.0, (-70.0 + 0.45 * p->gate) / 20.0));
-    double amt = p->comp / 100.0;
-    fx->coef_comp_thr = q21_of(pow(10.0, (-30.0 + 24.0 * amt) / 20.0));
-    fx->coef_comp_makeup = q21_of(1.0 + amt * 0.5);
-    double gain, bias, post_lp, level, hp;
-    drive_recipe(p->drive_model, p->drive / 100.0,
-                 &gain, &bias, &post_lp, &level, &hp);
-    {
+    if (dirty & PC_GATE)
+        fx->coef_gate_thr =
+            q21_of(pow(10.0, (-70.0 + 0.45 * p->gate) / 20.0));
+    if (dirty & PC_COMP) {
+        double amt = p->comp / 100.0;
+        fx->coef_comp_thr =
+            q21_of(pow(10.0, (-30.0 + 24.0 * amt) / 20.0));
+        fx->coef_comp_makeup = q21_of(1.0 + amt * 0.5);
+    }
+    if (dirty & PC_DRIVE) {
+        double gain, bias, post_lp, level, hp;
+        drive_recipe(p->drive_model, p->drive / 100.0,
+                     &gain, &bias, &post_lp, &level, &hp);
         const amp_voicing_t *av = &amp_voicing[p->amp_model];
         gain *= av->gain; bias += av->bias;
         post_lp *= av->post_lp; level *= av->level;
+        if (post_lp > 0.9) post_lp = 0.9;
+        fx->coef_drive_gain = q21_of(gain);
+        fx->coef_drive_bias = q21_of(bias);
+        fx->coef_drive_lp = q21_of(post_lp);
+        fx->coef_drive_level = q21_of(level);
+        fx->coef_drive_hp = q21_of(hp);
     }
-    if (post_lp > 0.9) post_lp = 0.9;
-    fx->coef_drive_gain = q21_of(gain);
-    fx->coef_drive_bias = q21_of(bias);
-    fx->coef_drive_lp = q21_of(post_lp);
-    fx->coef_drive_level = q21_of(level);
-    fx->coef_drive_hp = q21_of(hp);
     /* Parallel split path B coefficients: same drive-model
      * recipes as the main stage (1x saturation at runtime,
      * no oversampling state), split amp voicing multipliers,
      * one-pole cab rolloff at the split cab FIR cutoff. */
-    {
+    if (dirty & PC_SPLIT_DRIVE) {
         double sg, sb, slp, slev, shp;
         drive_recipe(p->split.drive_model, p->split.drive / 100.0,
                      &sg, &sb, &slp, &slev, &shp);
         const amp_voicing_t *av = &amp_voicing[p->split.amp_model];
-        sg *= av->gain; sb += av->bias; slp *= av->post_lp; slev *= av->level;
+        sg *= av->gain; sb += av->bias; slp *= av->post_lp;
+        slev *= av->level;
         if (slp > 0.9) slp = 0.9;
         fx->coef_split_gain = q21_of(sg);
         fx->coef_split_bias = q21_of(sb);
         fx->coef_split_post_lp = q21_of(slp);
         fx->coef_split_level = q21_of(slev);
-        fx->coef_split_mix = q21_of(p->split.mix / 100.0);
+    }
+    fx->coef_split_mix = q21_of(p->split.mix / 100.0);
+    if (dirty & PC_SPLIT_CAB_LP) {
         double fc = cab_voicing[p->split.cab_model].fir_hz;
         fx->coef_split_cab_lp = q21_of(1.0 - pow(0.5, (2.0 * 3.141592653589793 * fc / FS) / 0.6931471805599453)); /* exp via pow: exp() alone pulls ~5 KiB of libm into the cross image */
     }
@@ -463,15 +518,16 @@ static void precompute_coefs(flip_fx_chain_t *fx)
      * 2 is a plain second drive instance (no amp-voicing
      * multiplier -- the amp tone already ran); lite-mod rate
      * follows the main MOD 0.05..8 Hz curve. */
-    fx->coef_split_gate_thr =
-        q21_of(pow(10.0, (-70.0 + 0.45 * p->split.gate) / 20.0));
-    {
+    if (dirty & PC_SPLIT_GATE)
+        fx->coef_split_gate_thr =
+            q21_of(pow(10.0, (-70.0 + 0.45 * p->split.gate) / 20.0));
+    if (dirty & PC_SPLIT_COMP) {
         double samt = p->split.comp / 100.0;
         fx->coef_split_comp_thr =
             q21_of(pow(10.0, (-30.0 + 24.0 * samt) / 20.0));
         fx->coef_split_comp_makeup = q21_of(1.0 + samt * 0.5);
     }
-    {
+    if (dirty & PC_SPLIT_DRIVE2) {
         double g, b, lp, lev, hp2;
         drive_recipe(p->split.drive2_model, p->split.drive2 / 100.0,
                      &g, &b, &lp, &lev, &hp2);
@@ -481,11 +537,11 @@ static void precompute_coefs(flip_fx_chain_t *fx)
         fx->coef_split_drive2_lp = q21_of(lp);
         fx->coef_split_drive2_level = q21_of(lev);
     }
-    {
+    if (dirty & PC_SPLIT_MOD) {
         double hz = 0.05 * pow(160.0, p->split.mod_rate / 100.0);
         fx->coef_split_mod_inc = (uint32_t)(hz / FS * 4294967296.0);
-        fx->coef_split_mod_depth = q21_of(p->split.mod_depth / 100.0);
     }
+    fx->coef_split_mod_depth = q21_of(p->split.mod_depth / 100.0);
     {
         double fb = 0.70 + 0.22 * (p->reverb_decay / 100.0);
         double damp = 0.35;
@@ -506,13 +562,13 @@ static void precompute_coefs(flip_fx_chain_t *fx)
         fx->coef_rev_fb = q21_of(fb);
         fx->coef_rev_damp = q21_of(damp);
     }
-    {
+    if (dirty & PC_MOD) {
         /* Rate 0..100 -> 0.05..8 Hz exponential. */
         double hz = 0.05 * pow(160.0, p->mod_rate / 100.0);
         fx->coef_mod_inc = (uint32_t)(hz / FS * 4294967296.0);
-        fx->coef_mod_depth = q21_of(p->mod_depth / 100.0);
-        fx->coef_mod_mix = q21_of(p->mod_mix / 100.0);
     }
+    fx->coef_mod_depth = q21_of(p->mod_depth / 100.0);
+    fx->coef_mod_mix = q21_of(p->mod_mix / 100.0);
 }
 
 uint8_t flip_fx_block_count(const flip_fx_params_t *p)
@@ -535,6 +591,60 @@ uint8_t flip_fx_block_count(const flip_fx_params_t *p)
 void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
 {
     if (!fx || !params) return;
+    /* Dirty mask vs the currently-applied (clamped) params,
+     * computed before the overwrite. Comparing the unclamped
+     * input can only over-mark (a wild value that clamps back
+     * to the current one redesigns needlessly), never skip a
+     * group whose clamped input actually changed. */
+    uint32_t dirty = ~0u;
+    if (fx->coefs_valid) {
+        const flip_fx_params_t *o = &fx->params;
+        dirty = 0;
+        if (o->amp_model != params->amp_model || o->bass != params->bass)
+            dirty |= DF_TONE0;
+        if (o->amp_model != params->amp_model || o->mid != params->mid)
+            dirty |= DF_TONE1;
+        if (o->amp_model != params->amp_model ||
+            o->treble != params->treble)
+            dirty |= DF_TONE2;
+        if (o->eq_low != params->eq_low) dirty |= DF_EQ0;
+        if (o->eq_mid != params->eq_mid) dirty |= DF_EQ1;
+        if (o->eq_high != params->eq_high ||
+            o->output_profile != params->output_profile)
+            dirty |= DF_EQ2;
+        if (o->cab_model != params->cab_model) dirty |= DF_CAB;
+        if (o->split.amp_model != params->split.amp_model ||
+            o->bass != params->bass)
+            dirty |= DF_SPLIT_TONE0;
+        if (o->split.amp_model != params->split.amp_model ||
+            o->treble != params->treble)
+            dirty |= DF_SPLIT_TONE1;
+        if (o->split.cab_model != params->split.cab_model)
+            dirty |= DF_SPLIT_CAB | PC_SPLIT_CAB_LP;
+        if (o->split.eq_mid != params->split.eq_mid)
+            dirty |= DF_SPLIT_EQ;
+        if (o->input_gain != params->input_gain) dirty |= PC_IN_GAIN;
+        if (o->gate != params->gate) dirty |= PC_GATE;
+        if (o->comp != params->comp) dirty |= PC_COMP;
+        if (o->drive_model != params->drive_model ||
+            o->drive != params->drive ||
+            o->amp_model != params->amp_model)
+            dirty |= PC_DRIVE;
+        if (o->split.drive_model != params->split.drive_model ||
+            o->split.drive != params->split.drive ||
+            o->split.amp_model != params->split.amp_model)
+            dirty |= PC_SPLIT_DRIVE;
+        if (o->split.gate != params->split.gate)
+            dirty |= PC_SPLIT_GATE;
+        if (o->split.comp != params->split.comp)
+            dirty |= PC_SPLIT_COMP;
+        if (o->split.drive2_model != params->split.drive2_model ||
+            o->split.drive2 != params->split.drive2)
+            dirty |= PC_SPLIT_DRIVE2;
+        if (o->split.mod_rate != params->split.mod_rate)
+            dirty |= PC_SPLIT_MOD;
+        if (o->mod_rate != params->mod_rate) dirty |= PC_MOD;
+    }
     fx->params = *params;
     /* Clamp every field: callers (UI, editor, fuzz, corrupt storage)
      * can never push the chain outside its designed ranges. */
@@ -606,9 +716,11 @@ void flip_fx_set_params(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     fx->delay_len = (ms * 44118u) / 1000u;
     if (fx->delay_len >= FLIP_FX_DELAY_SAMPLES)
         fx->delay_len = FLIP_FX_DELAY_SAMPLES - 1;
-    design_filters(fx);
-    precompute_coefs(fx);
-    design_cab(fx); /* cutoff follows cab_model */
+    design_filters(fx, dirty);
+    precompute_coefs(fx, dirty);
+    if (dirty & DF_CAB)
+        design_cab(fx); /* taps follow cab_model only */
+    fx->coefs_valid = true;
     /* Harmonizer: clamps its own config; mirror the clamped
      * values back so params never claim an out-of-range mode. */
     flip_pitch_set_params(&fx->pitch, &p->pitch);
@@ -679,8 +791,7 @@ void flip_fx_init(flip_fx_chain_t *fx, const flip_fx_params_t *params)
     flip_pitch_init(&fx->pitch, &params->pitch);
     fx->geq.enabled = true; /* flat until app loads stored EQ */
     design_geq(fx);
-    design_cab(fx);
-    flip_fx_set_params(fx, params);
+    flip_fx_set_params(fx, params); /* coefs_valid=false: full design */
     fx->smooth_master = fx->coef_master;
     fx->smooth_dly_mix = fx->coef_dly_mix;
     fx->smooth_rev_mix = fx->coef_rev_mix;
@@ -722,7 +833,21 @@ void flip_fx_preset_switch(flip_fx_chain_t *fx,
     }
     fx->fade_from[0] = fx->last_out[0];
     fx->fade_from[1] = fx->last_out[1];
-    fx->fade_pos = 0;
+    /* Retriggering mid-fade (rapid preset/scene scrolling,
+     * MIDI PC storm) must not restart the blend at t=0:
+     * switching faster than the 512-sample fade would pin
+     * the output to the frozen pre-switch sample (measured
+     * RMS collapse to ~17% of steady at one switch per
+     * 32-frame block, tests/flip_switch_stress_test.c).
+     * Restarting at the midpoint keeps the first sample
+     * half-blended from the actual last output -- still no
+     * step to the new sound -- while the live signal keeps
+     * at least half weight however fast switches arrive.
+     * An isolated switch (fade idle) keeps the full fade. */
+    if (fx->fade_pos >= FLIP_FX_FADE_SAMPLES)
+        fx->fade_pos = 0;
+    else if (fx->fade_pos < FLIP_FX_FADE_SAMPLES / 2u)
+        fx->fade_pos = FLIP_FX_FADE_SAMPLES / 2u;
 }
 bool flip_fx_spillover_active(const flip_fx_chain_t *fx)
 {
@@ -1086,6 +1211,121 @@ static inline int32_t mod_process(flip_fx_chain_t *fx, int c,
         fx->mod_ap_x[c][0] = lp;
         fx->mod_ap_x[c][1] = bp;
         wet = mul_wide(bp, Q21_0_7);
+        return add_wide(mul_wide(x, FLIP_Q21_ONE - mix),
+                        mul_wide(wet, mix));
+    }
+    if (p->mod_model == FLIP_MOD_RING_MOD) {
+        /* Ring modulator (SFX set, original): the LFO phase
+         * scaled x96 is the carrier, so RATE sweeps it
+         * ~4.8 Hz (slow tremolo-like) to ~768 Hz (metallic
+         * sidebands) on the same exponential knob; right
+         * channel carrier is a quarter turn behind, so the
+         * sidebands image differently per side. DEPTH is the
+         * modulation amount: wet = x*((1-depth)+depth*carrier),
+         * full depth suppresses the fundamental. Stateless. */
+        uint32_t cphase = (fx->mod_phase +
+                           i * fx->coef_mod_inc) * 96u +
+                          (c ? 0x40000000u : 0u);
+        /* lfo_sine is a unipolar bump (0..1); the difference
+         * against its half-turn shift is the bipolar carrier
+         * (zero mean, fundamental-dominant, a little 3rd
+         * harmonic clang). Without this the DC term would
+         * leak the fundamental straight through. */
+        int32_t carrier = add_wide(lfo_sine(cphase),
+                                   -lfo_sine(cphase +
+                                             0x80000000u));
+        int32_t g = add_wide(FLIP_Q21_ONE - depth,
+                             mul_wide(depth, carrier));
+        wet = mul_wide(x, g);
+        return add_wide(mul_wide(x, FLIP_Q21_ONE - mix),
+                        mul_wide(wet, mix));
+    }
+    if (p->mod_model == FLIP_MOD_BITCRUSHER) {
+        /* Bitcrusher (SFX set, original): RATE = sample hold
+         * length 1..64 samples (rate reduction, quadratic knob
+         * so the musical end gets the travel), DEPTH = bit
+         * reduction 16 -> 2 bits (symmetric magnitude
+         * quantization, no DC bias). State reuses the phaser
+         * slots (held sample / hold counter); a stale counter
+         * from another model is clamped back into range.
+         * Silence in stays silence out. */
+        int32_t hold = 1 + (int32_t)p->mod_rate *
+                           (int32_t)p->mod_rate / 157;
+        int shift = 5 + (int)p->mod_depth * 14 / 100; /* 5..19 */
+        int32_t count = fx->mod_ap_x[c][1];
+        if (count < 0 || count > 63) count = 0;
+        if (count == 0) {
+            int32_t mag = abs32(x);
+            int32_t q = ((mag + (1 << (shift - 1))) >> shift)
+                        << shift;
+            fx->mod_ap_x[c][0] = x < 0 ? -q : q;
+            count = hold - 1;
+        } else {
+            count--;
+        }
+        fx->mod_ap_x[c][1] = count;
+        wet = fx->mod_ap_x[c][0];
+        return add_wide(mul_wide(x, FLIP_Q21_ONE - mix),
+                        mul_wide(wet, mix));
+    }
+    if (p->mod_model == FLIP_MOD_SLICER) {
+        /* Slicer (SFX set, original): 8-step rhythmic gate,
+         * one pattern cycle per LFO period (RATE ~2 Hz puts
+         * 16 steps/s under the fingers; both channels share
+         * the step so the rhythm stays coherent). DEPTH is
+         * gate depth: closed steps fall to (1-depth), full
+         * depth is a hard chop. Gain is one-pole smoothed
+         * (~64 samples) so steps chirp instead of clicking;
+         * state reuses a phaser slot. */
+        static const int32_t pattern[8] = {
+            FLIP_Q21_ONE, 0, Q21_0_7, 0,
+            FLIP_Q21_ONE, Q21_0_35, 0, Q21_0_85
+        };
+        uint32_t step = (fx->mod_phase +
+                         i * fx->coef_mod_inc) >> 29;
+        int32_t target = add_wide(FLIP_Q21_ONE - depth,
+                                  mul_wide(depth, pattern[step]));
+        int32_t g = fx->mod_ap_x[c][0];
+        if (g < 0 || g > FLIP_Q21_ONE) g = target;
+        g += (target - g) >> 6;
+        fx->mod_ap_x[c][0] = g;
+        wet = mul_wide(x, g);
+        return add_wide(mul_wide(x, FLIP_Q21_ONE - mix),
+                        mul_wide(wet, mix));
+    }
+    if (p->mod_model == FLIP_MOD_LOFI_RADIO) {
+        /* Lo-fi radio (SFX set, original): one-pole low-pass
+         * cascaded with a one-pole high-pass (subtract the
+         * slow tracker) makes a small-speaker band; RATE
+         * tunes the top of the band ~300 Hz..3.4 kHz
+         * (quadratic knob), DEPTH adds soft saturation gain
+         * plus mild quantization (16 -> 9 bits). No added
+         * hiss: silence in stays silence out. State reuses
+         * the phaser slots (lp / hp tracker); stale state
+         * outside +-2.0 is dropped instead of thumping. */
+        int32_t lp = fx->mod_ap_x[c][0];
+        int32_t hp_lp = fx->mod_ap_x[c][1];
+        if (lp > 2 * FLIP_Q21_ONE || lp < -2 * FLIP_Q21_ONE)
+            lp = 0;
+        if (hp_lp > 2 * FLIP_Q21_ONE ||
+            hp_lp < -2 * FLIP_Q21_ONE)
+            hp_lp = 0;
+        int32_t k_lp = 90000 + (int32_t)p->mod_rate *
+                               (int32_t)p->mod_rate * 92;
+        lp = add_wide(lp, mul_wide(add_wide(x, -lp), k_lp));
+        hp_lp = add_wide(hp_lp,
+                         mul_wide(add_wide(lp, -hp_lp), 62915));
+        fx->mod_ap_x[c][0] = lp;
+        fx->mod_ap_x[c][1] = hp_lp;
+        int32_t band = add_wide(lp, -hp_lp);
+        int32_t driven = mul_wide(band,
+                                  FLIP_Q21_ONE + (depth << 1));
+        int32_t shaped = soft_shape(driven);
+        int shift = 5 + (int)p->mod_depth * 7 / 100; /* 5..12 */
+        int32_t mag = abs32(shaped);
+        int32_t q = ((mag + (1 << (shift - 1))) >> shift)
+                    << shift;
+        wet = mul_wide(shaped < 0 ? -q : q, 2516582); /* x1.2 */
         return add_wide(mul_wide(x, FLIP_Q21_ONE - mix),
                         mul_wide(wet, mix));
     }

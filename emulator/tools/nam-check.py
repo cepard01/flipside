@@ -33,8 +33,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MS = 12000
 # HOME taps every 500 ms from 1000 ms: 13 taps land on NAM at
 # 7000 ms; PUSH at 7600 ms enables synthetic dedicated mode.
+# Explicit 60 ms taps: a bare 150 ms tap reads as a HOME
+# long-press in CHAIN (save dialog) and navigation stalls there,
+# so the run never reached NAM (measured 2026-12-25).
 KEYS = ("700:di:440," +
-        ",".join(f"{1000 + 500 * i}:PH8" for i in range(13)) +
+        ",".join(f"{1000 + 500 * i}-{1060 + 500 * i}:PH8"
+                 for i in range(13)) +
         ",7600:PH6")
 SNAPS = [(7400, "nam-off"), (9000, "nam-on")]
 # 12000 ms at 64-frame halves / 44117.6 Hz = 8268 halves steady

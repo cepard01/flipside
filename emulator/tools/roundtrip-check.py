@@ -21,7 +21,9 @@ import argparse, functools, hashlib, os, subprocess, sys, tempfile
 
 print = functools.partial(print, flush=True)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SAVE_KEYS = "800:PH8,1200-1600:PA1,1200-1600:PA3"
+# 60 ms HOME tap: a bare 150 ms tap reads as a HOME long-press in
+# CHAIN (save dialog, navigation stalls; measured 2026-12-25).
+SAVE_KEYS = "800-860:PH8,1200-1600:PA1,1200-1600:PA3"
 
 
 def run(emu, xip, keys, raw_flash=None):

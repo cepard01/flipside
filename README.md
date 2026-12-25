@@ -6,6 +6,7 @@
   <img alt="Status emulator-proven" src="https://img.shields.io/badge/status-emulator--proven%2C%20not%20flashed-F59E0B">
   <img alt="Stock coverage" src="https://img.shields.io/badge/stock%20coverage-~80%25-22D3EE">
   <img alt="Clean-room original code" src="https://img.shields.io/badge/clean--room-original%20code-0F766E">
+  <img alt="Version" src="https://img.shields.io/badge/version-v0.9.0-alpha.1-F59E0B">
   <img alt="Presets" src="https://img.shields.io/badge/presets-80%20%C3%97%204%20scenes-164E63">
 </p>
 
@@ -29,10 +30,16 @@ emulator so everything is proven on PC before any hardware is touched.
 > until a 1 MiB backup exists and recovery is rehearsed —
 > see [`firmware/docs/flash-safety.md`](firmware/docs/flash-safety.md).
 
+**Version:** v0.9.0-alpha.1 (unreleased candidate, untagged) — Semantic
+Versioning, pre-1.0/alpha until a build is hardware-proven. Single
+source of truth: [`VERSION`](VERSION); history in
+[`CHANGELOG.md`](CHANGELOG.md), process in
+[`firmware/docs/releasing.md`](firmware/docs/releasing.md).
+
 <p align="center"><img src="assets/screens.png" alt="FLIPSIDE panel screens rendered by the emulator" width="100%"></p>
 
 <p align="center"><sub>Panel renders from the emulator (240×240 ST7789 UI, cyan/teal on slate).
-The UI has since grown to 21 screens and 80 presets; treat this frame as a
+The UI has since grown to 22 screens and 80 presets; treat this frame as a
 style reference, not a current feature census.</sub></p>
 
 ## Highlights
@@ -71,9 +78,9 @@ this table and are retired. Full detail and gap audit:
 | Blocks | 8 blocks, reorderable | GATE COMP DRIVE AMP MOD CAB DLY REV, pre-tails reorder | **90%** |
 | Amp models | 20 | 20 AMP + 7 DRIVE, original voicings (not stock clones), 2x-oversampled saturation | **75%** |
 | Cab sims / IR | 20 + user IR | 20 cabs (64-tap FIR) + user IR ≤256 taps direct (persisted; legacy 128-tap records still load) | **75%** |
-| MOD / DLY / REV | full sets | 9 MOD + 9 DLY + 8 REV models, stereo MOD (doubler, obi wah, drip spring…) | **85%** |
+| MOD / DLY / REV | full sets | 13 MOD + 9 DLY + 8 REV models, stereo MOD (doubler, obi wah, ring mod, bitcrusher, slicer, lo-fi radio, drip spring…) | **85%** |
 | Tuner / metronome / looper | tuner | tuner + metronome + looper HI 3 s / LONG 6 s / XL 12 s, quantize, undo/redo, editor loop files | **100%** |
-| UI | 240×240 panel UI | 21 screens, signal-chain HOME, dialogs, rename | **90%** |
+| UI | 240×240 panel UI | 22 screens (incl. PEDALBOARD), signal-chain HOME, dialogs, rename | **90%** |
 | USB | MIDI + audio + editor | USB-MIDI + editor SysEx + UAC1 audio alt1 44.1 kHz/16-bit and alt2 48 kHz/24-bit container, wet/dry/split capture for reamping (emulator 100% iso frames, 0 empty; hardware UNVERIFIED) | **85%** |
 | Bluetooth | BLE control + audio | BLE-MIDI + original LL/L2CAP/SMP + ATT/GATT + AES-128/CCM/c1/s1 crypto + connection-event scheduler, endpoint wired into app/chip path with bond journal + CONNECT real state, CSA#2/DLE/PHY(1M) procedures, LE Secure Connections Just Works offered by default in the app (f4/f5/f6 pinned to Core Spec Part H Appendix D sample data; legacy fallback), Chocolate CC via loopback-proven encrypted link; A2DP/RTP SBC unpacking + SBC-shaped synthesis pipeline (own-encoder roundtrip, **not spec-exact**); **AC791N RF UNVERIFIED** | **70%** |
 | Footswitch / expression | Chocolate Plus | CC20–23 tap/double-tap/hold assignable, MIDI learn-by-pressing, tap tempo, MIDI clock sync, CC11 expression with heel/toe calibration + curve (encrypted BLE loopback), preset spillover/gapless crossfade | **85%** |

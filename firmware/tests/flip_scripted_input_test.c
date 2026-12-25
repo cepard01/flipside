@@ -11,6 +11,7 @@
 #include "flip_hal.h"
 #include "flip_app.h"
 #include "flip_control.h"
+#include "flip_ui.h"
 #include "../emu/flip_emu.h"
 
 static int failures;
@@ -144,7 +145,8 @@ static snapshot_t run_soak(bool *invariants_ok)
 /* Golden frame hashes: exact UI regression pins for the key
  * states. Regen 2026-12-24: preset set v3 live/worship names
  * (SUNDAY CLEAN..DOTTED GRACE) + live-arc setlist + preset-set
- * version on SYSTEM.
+ * version on SYSTEM. System regen 2026-12-24: VERSION row
+ * shows v0.9.0-alpha.1 with build hash as sublabel.
  * states. Connect regenerated in block G: CONNECT now shows
  * the real BLE endpoint state (RF UNVERIF, bonds/CSA/PHY/DLE,
  * WAIT PEER/no-RNG) instead of the static UNVERIFIED/READY
@@ -163,6 +165,29 @@ static void check_golden(const char *name, uint32_t expected)
     char msg[64];
     snprintf(msg, sizeof(msg), "golden frame: %s", name);
     CHECK(got == expected, msg);
+}
+
+/* Framebuffer pixel as the emulator converts RGB565 -> 0xRRGGBB
+ * (flip_emu.c rgb565_to_xpixel), for exact UI-token probes. */
+static uint32_t ui_px888(uint16_t c565)
+{
+    uint32_t r = ((c565 >> 11) & 0x1Fu) * 255u / 31u;
+    uint32_t g = ((c565 >> 5) & 0x3Fu) * 255u / 63u;
+    uint32_t b = (c565 & 0x1Fu) * 255u / 31u;
+    return (r << 16) | (g << 8) | b;
+}
+static bool px_is(int x, int y, uint16_t c565)
+{
+    return flip_emu_lcd_pixel((uint16_t)x, (uint16_t)y) ==
+           ui_px888(c565);
+}
+static int px_count(int x0, int y0, int x1, int y1, uint16_t c565)
+{
+    int n = 0;
+    for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
+            if (px_is(x, y, c565)) n++;
+    return n;
 }
 
 int main(void)
@@ -351,15 +376,15 @@ int main(void)
     check_golden("preset0-dirty", 0x89445740u);
     tap(FLIP_BTN_HOME); /* CHAIN block list (stage A goldens regen
      * 2026-12-23: CHAIN/SETTINGS faithful lists, PRESETS added) */
-    check_golden("chain-select-dirty", 0x281a6fc9u); /* BLK n/16 footer */
+    check_golden("chain-select-dirty", 0x1b4b5d0bu); /* pedalboard hint footer */
     step(0, 1); /* select BASS */
-    check_golden("chain-select-bass", 0xa790d9a1u);
+    check_golden("chain-select-bass", 0x85420623u);
     tap(FLIP_BTN_PUSH); /* EDIT */
     check_golden("chain-edit-bass", 0x58f11289u);
     step(0, 5);
     check_golden("param-edit-bass", 0x5c1dd665u);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
-    check_golden("chain-after-param", 0x69c9f835u);
+    check_golden("chain-after-param", 0x5c15dd9fu);
     /* Reorder: long PUSH in CHAIN enters move mode, encoder
      * swaps AMP (row 3) with MOD; short PUSH exits. */
     step(FLIP_BTN_PUSH, 0);
@@ -549,7 +574,7 @@ int main(void)
      * "ch9 raw 3600 FULL"). All frames carry the status bar,
      * so all hashes moved. */
     /* Regen block H: SYSTEM gains the POWER row (charge/state). */
-    check_golden("system", 0xe6f38748u);
+    check_golden("system", 0x5c2b8295u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_NAM,
           "HOME cycles SYSTEM -> NAM");
@@ -647,6 +672,96 @@ int main(void)
     CHECK(flip_app_ui_mode() == UI_PARAM &&
           flip_app_selected_param() == FLIP_PARAM_MASTER,
           "MASTER PUSH opens PARAM level edit");
+    flip_hal_deinit();
+
+    /* NAM in-chain explicit UI: DRIVE/AMP grey/faint with an
+     * amber edge (never red) on HOME/CHAIN/PEDALBOARD/MODEL,
+     * and a bottom popup pill persistent while the cursor is
+     * on DRIVE or AMP (past the 2.6 s hint deadline). */
+    flip_emu_set_headless(true);
+    flip_emu_set_virtual_clock(true);
+    (void)flip_hal_init();
+    flip_app_init();
+    if (flip_app_install_pending())
+        (void)flip_app_install_choose(FLIP_INSTALL_BACKUP);
+    step(0, 0);
+    CHECK(flip_app_ui_mode() == UI_HOME &&
+          flip_app_ui_stub()->chain_sel == 2,
+          "NAM UI boot: HOME, cursor on DRIVE");
+    CHECK(px_is(156, 56, UI_COL_CYAN),
+          "NAM off: DRIVE outline is the cyan cursor");
+    CHECK(flip_nam_load_synthetic() == 0 &&
+          flip_nam_set_inchain(true) == 0 &&
+          flip_app_nam_status()->inchain,
+          "NAM synthetic in-chain on");
+    step(0, 0);
+    /* DRIVE position now IS the NAM block: panel fill, teal
+     * edge bar, cyan cursor outline -- and no warning popup,
+     * the capture is the sounding block. */
+    CHECK(px_is(156, 56, UI_COL_CYAN) &&
+          px_is(137, 61, UI_COL_TEAL) &&
+          !px_is(156, 61, UI_COL_BG),
+          "HOME in-chain: NAM block at DRIVE position, active");
+    CHECK(px_is(207, 56, UI_COL_AMBER) && px_is(192, 61, UI_COL_BG),
+          "HOME in-chain: AMP amber edge, ghosted fill");
+    CHECK(px_is(54, 56, UI_COL_LINE),
+          "HOME in-chain: GATE outline untouched");
+    CHECK(px_is(120, 214, UI_COL_LINE),
+          "HOME in-chain: no popup on the NAM block itself");
+    check_golden("nam-inchain-home-drive", 0x78dfc0b7u); /* NAM in-chain UI */
+    flip_emu_advance_ms(10000); /* past the hint deadline */
+    step(0, 0);
+    CHECK(!px_is(120, 214, UI_COL_AMBER),
+          "no popup while NAM block stays focused");
+    step(0, -2); /* cursor DRIVE -> GATE */
+    CHECK(flip_app_ui_stub()->chain_sel == 0 &&
+          px_is(120, 214, UI_COL_LINE),
+          "popup gone on GATE, timed hint pill back");
+    step(0, 3); /* cursor GATE -> AMP */
+    CHECK(px_is(120, 214, UI_COL_AMBER),
+          "popup back on AMP");
+    tap(FLIP_BTN_HOME); /* CHAIN, AMP row selected */
+    CHECK(flip_app_ui_mode() == UI_CHAIN &&
+          px_is(12, 117, UI_COL_AMBER) &&
+          px_is(14, 117, UI_COL_CYAN) &&
+          !px_is(12, 99, UI_COL_AMBER) &&
+          !px_is(12, 63, UI_COL_AMBER),
+          "CHAIN in-chain: NAM row plain, AMP ghost amber, GATE plain");
+    CHECK(px_count(190, 108, 228, 125, UI_COL_AMBER) > 0 &&
+          px_is(120, 214, UI_COL_AMBER),
+          "CHAIN in-chain: NAM pill on AMP row + popup");
+    check_golden("nam-inchain-chain-amp", 0xa475a79cu); /* NAM in-chain UI */
+    tap(FLIP_BTN_PARA); /* MODEL list for AMP */
+    CHECK(flip_app_ui_mode() == UI_MODEL &&
+          px_is(12, 66, UI_COL_AMBER) &&
+          px_count(180, 54, 228, 78, UI_COL_AMBER) > 0 &&
+          px_is(120, 214, UI_COL_AMBER),
+          "MODEL AMP in-chain: dimmed rows, amber edge/ACTIVE, popup");
+    check_golden("nam-inchain-model-amp", 0x8187af22u); /* NAM in-chain UI */
+    tap(FLIP_BTN_PUSH); /* apply, back to CHAIN */
+    CHECK(flip_app_ui_mode() == UI_CHAIN, "MODEL PUSH returns");
+    flip_app_pedalboard_show(true);
+    step(0, 2); /* pedal cursor GATE -> DRIVE slot = NAM pedal */
+    CHECK(flip_app_ui_mode() == UI_PEDALBOARD &&
+          flip_app_ui_stub()->pedal_sel == 2 &&
+          px_is(147, 56, UI_COL_CYAN) &&
+          px_is(202, 56, UI_COL_AMBER) &&
+          px_is(165, 61, UI_COL_TEAL) &&
+          px_is(220, 61, UI_COL_AMBER) &&
+          !px_is(120, 214, UI_COL_AMBER),
+          "PEDALBOARD in-chain: NAM pedal active teal LED, AMP ghost");
+    check_golden("nam-inchain-pedalboard-drive", 0xa4415516u); /* NAM in-chain UI */
+    step(0, 1); /* pedal cursor NAM -> AMP ghost */
+    CHECK(px_is(120, 214, UI_COL_AMBER),
+          "PEDALBOARD popup on ghost AMP pedal");
+    step(0, -1); /* back to NAM pedal for the MOD step below */
+    step(0, 2); /* pedal cursor DRIVE -> MOD */
+    CHECK(px_is(120, 214, UI_COL_LINE),
+          "PEDALBOARD popup gone on MOD");
+    CHECK(flip_nam_set_inchain(false) == 0, "NAM in-chain off");
+    step(0, 0);
+    CHECK(px_is(147, 56, UI_COL_TEAL),
+          "in-chain off: DRIVE pedal audible teal again");
     flip_hal_deinit();
 
     bool inv_a = false, inv_b = false;

@@ -12,7 +12,12 @@ Expected steady state: 64-frame halves at 24 MHz/544 =
 loses the ~320 ms boot offset (~220 halves), so the floor is
 4134 - 320 = 3814 halves; the measured CLEAN run lands ~3915.
 UI must stay alive too (>= 30 LCD frames; the starved build
-managed 3), and the WAV must be audible (peak > 500).
+managed 3), and the WAV must be audible (peak > 500). Zero
+starved halves are asserted too (fm1-emu report): the DMA half
+count keeps pace even when the firmware misses refills and the
+DMA replays a stale buffer, so the count alone cannot prove
+real-time (measured 2026-12-25: morph sweep 1150 starved with
+a perfect 7223 halves; see tools/switch-stress-check.py).
 
     FLIPSIDE_BIN=/path/flipside.bin python3 tools/realtime-check.py
     REALTIME_SAMPLED=1 ...  # + sampled P05/P28/P41/P66/P80 (wet/MOD)
@@ -51,7 +56,9 @@ def run_preset(emu, xip, index, program=None):
     peak = max((abs(s) for s in samples), default=0)
     halves = int(re.search(r"(\d+) audio halves", report).group(1))
     frames = int(re.search(r"lcd frames=(\d+)", report).group(1))
-    return halves, frames, peak
+    m = re.search(r"(\d+) starved", report)
+    starved = int(m.group(1)) if m else -1
+    return halves, frames, peak, starved
 
 
 def main():
@@ -67,24 +74,27 @@ def main():
     ok = True
     try:
         for i, name in enumerate(PRESETS):
-            halves, frames, peak = run_preset(emu, xip, i)
+            halves, frames, peak, starved = run_preset(emu, xip, i)
             good = (halves >= HALVES_FLOOR and frames >= FRAMES_FLOOR
-                    and peak >= PEAK_FLOOR)
+                    and peak >= PEAK_FLOOR and starved == 0)
             ok &= good
             print(f"{'PASS' if good else 'FAIL'} preset {i + 1} {name}: "
                   f"{halves} halves/{MS} ms (floor {HALVES_FLOOR}), "
-                  f"{frames} lcd frames, wav peak {peak}")
+                  f"starved {starved}, {frames} lcd frames, "
+                  f"wav peak {peak}", flush=True)
         if os.environ.get("REALTIME_SAMPLED"):
             for program, name in SAMPLED:
-                halves, frames, peak = run_preset(emu, xip, 0, program)
+                halves, frames, peak, starved = run_preset(
+                    emu, xip, 0, program)
                 good = (halves >= HALVES_FLOOR
                         and frames >= SAMPLED_FRAMES_FLOOR
-                        and peak >= PEAK_FLOOR)
+                        and peak >= PEAK_FLOOR and starved == 0)
                 ok &= good
                 print(f"{'PASS' if good else 'FAIL'} sampled "
                       f"P{program:02d} {name}: {halves} halves/{MS} ms "
-                      f"(floor {HALVES_FLOOR}), {frames} lcd frames, "
-                      f"wav peak {peak}")
+                      f"(floor {HALVES_FLOOR}), starved {starved}, "
+                      f"{frames} lcd frames, wav peak {peak}",
+                      flush=True)
     finally:
         os.remove(xip)
     return 0 if ok else 1

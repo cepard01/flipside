@@ -7,6 +7,7 @@
  * License: GPL-3.0-only
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include "flip_fx.h"
@@ -73,6 +74,35 @@ static void run_sine_fixed(uint32_t frames, int16_t *ol, int16_t *or_)
     }
 }
 
+static double goertzel(const int16_t *x, uint32_t n, double freq)
+{
+    double w = 2.0 * 3.141592653589793 * freq / 44118.0;
+    double cw = cos(w), coeff = 2.0 * cw;
+    double s0 = 0, s1 = 0, s2 = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        s0 = x[i] + coeff * s1 - s2;
+        s2 = s1; s1 = s0;
+    }
+    double power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    return sqrt(power > 0 ? power : 0) / (n / 2.0);
+}
+/* Fresh chain + explicit-phase sine probe (deterministic). */
+static void render_probe(const flip_fx_params_t *p, double freq,
+                         double amp, uint32_t frames,
+                         int16_t *ol, int16_t *or_)
+{
+    flip_fx_init(&fx, p);
+    for (uint32_t base = 0; base < frames; base += 32) {
+        int16_t il[32], xl[32], xr[32];
+        for (int i = 0; i < 32; i++)
+            il[i] = (int16_t)(sin(2.0 * 3.141592653589793 *
+                freq * (base + i) / 44118.0) * amp);
+        flip_fx_process(&fx, il, il, xl, xr, 32);
+        memcpy(ol + base, xl, 32 * sizeof(int16_t));
+        if (or_) memcpy(or_ + base, xr, 32 * sizeof(int16_t));
+    }
+}
+
 int main(void)
 {
     printf("flip_gap_test\n");
@@ -114,7 +144,7 @@ int main(void)
         for (int i = 8192; i < 16384; i++)
             diff += fabs((double)ol[i] - orr[i]);
         diff /= 8192;
-        CHECK(FLIP_MOD_MODEL_COUNT == 9, "MOD models now 9 (obi wah)");
+        CHECK(FLIP_MOD_MODEL_COUNT == 13, "MOD models now 13 (SFX set)");
         CHECK(diff > 50.0, "doubler decorrelates L/R (stereo width)");
         CHECK(rms(ol + 8192, 8192) > 500.0, "doubler passes signal");
         /* Rotary/vibrato/shimmer pre-exist: still render. */
@@ -308,6 +338,135 @@ int main(void)
         }
         CHECK(distinct >= 3,
               "obi wah jumps to random steps per cycle");
+    }
+
+    /* ---- SFX set: ring mod / bitcrusher / slicer / lo-fi ----
+     * Appended MOD IDs 9..12 (docs/openpocket-gap-map.md),
+     * original DSP on RATE/DEPTH/MIX, no new chain state. */
+    {
+        CHECK(FLIP_MOD_RING_MOD == 9 &&
+              FLIP_MOD_BITCRUSHER == 10 &&
+              FLIP_MOD_SLICER == 11 &&
+              FLIP_MOD_LOFI_RADIO == 12,
+              "SFX model IDs appended 9..12");
+        static int16_t ol[100352], orr[100352];
+        flip_fx_params_t p = base_params();
+        p.enabled = FLIP_FX_MOD; /* isolate the MOD block */
+        p.mod_mix = 100;
+
+        /* Ring mod: RATE 75 -> carrier ~216 Hz; 440 Hz input
+         * must move energy to ~224/656 Hz sidebands and
+         * suppress the fundamental at full depth. */
+        p.mod_model = FLIP_MOD_RING_MOD;
+        p.mod_rate = 75; p.mod_depth = 100;
+        render_probe(&p, 440.0, 12000.0, 32768, ol, orr);
+        double fund = goertzel(ol + 16384, 16384, 440.0);
+        double lo_sb = goertzel(ol + 16384, 16384, 224.0);
+        double hi_sb = goertzel(ol + 16384, 16384, 656.0);
+        printf("  info: ring fund %.0f sidebands %.0f/%.0f\n",
+               fund, lo_sb, hi_sb);
+        CHECK(lo_sb > fund * 2.0 && hi_sb > fund * 2.0,
+              "ring mod sidebands dominate fundamental");
+        CHECK(rms(ol + 16384, 16384) > 500.0 &&
+              rms(ol + 16384, 16384) < 20000.0,
+              "ring mod audible and bounded");
+
+        /* Bitcrusher: RATE 90 (hold ~52) + DEPTH 100 (2 bits)
+         * on 220 Hz: most sample diffs are the slow DC-blocker
+         * decay inside a hold (staircase), and odd harmonics
+         * jump vs the clean (rate/depth 0) render. */
+        p.mod_model = FLIP_MOD_BITCRUSHER;
+        p.mod_rate = 90; p.mod_depth = 100;
+        render_probe(&p, 220.0, 12000.0, 32768, ol, orr);
+        int small = 0;
+        for (int i = 16385; i < 32768; i++)
+            if (abs((int)ol[i] - ol[i - 1]) < 25) small++;
+        double harm = goertzel(ol + 16384, 16384, 660.0) +
+                      goertzel(ol + 16384, 16384, 1100.0);
+        double cfund = goertzel(ol + 16384, 16384, 220.0);
+        p.mod_rate = 0; p.mod_depth = 0;
+        render_probe(&p, 220.0, 12000.0, 32768, ol, orr);
+        double clean_harm = goertzel(ol + 16384, 16384, 660.0) +
+                            goertzel(ol + 16384, 16384, 1100.0);
+        printf("  info: crush small-diff %.2f harm/fund %.2f "
+               "clean harm %.0f\n",
+               small / 16383.0, harm / (cfund + 1.0), clean_harm);
+        CHECK(small > 16383 * 3 / 4,
+              "bitcrusher holds samples (staircase)");
+        CHECK(harm > clean_harm * 4.0 + 100.0,
+              "bitcrusher adds quantization harmonics");
+
+        /* Slicer: RATE 59 -> ~1 Hz pattern cycle, 8 steps;
+         * second cycle step 0 open vs step 1 closed. */
+        p.mod_model = FLIP_MOD_SLICER;
+        p.mod_rate = 59; p.mod_depth = 100;
+        render_probe(&p, 440.0, 12000.0, 100352, ol, orr);
+        double open_rms = rms(ol + 44184 + 512, 4096);
+        double shut_rms = rms(ol + 44184 + 5523 + 512, 4096);
+        printf("  info: slicer open %.0f shut %.0f\n",
+               open_rms, shut_rms);
+        CHECK(open_rms > 1000.0 && shut_rms < open_rms * 0.25,
+              "slicer chops closed steps");
+
+        /* Lo-fi radio: RATE 50 band ~210 Hz..1.1 kHz; 1 kHz
+         * must pass well above 100 Hz and 8 kHz. */
+        p.mod_model = FLIP_MOD_LOFI_RADIO;
+        p.mod_rate = 50; p.mod_depth = 20;
+        double band_rms[3];
+        const double probe_f[3] = { 100.0, 1000.0, 8000.0 };
+        for (int f = 0; f < 3; f++) {
+            render_probe(&p, probe_f[f], 12000.0, 16384, ol, orr);
+            band_rms[f] = rms(ol + 8192, 8192);
+        }
+        printf("  info: lo-fi rms 100Hz %.0f 1k %.0f 8k %.0f\n",
+               band_rms[0], band_rms[1], band_rms[2]);
+        CHECK(band_rms[1] > band_rms[0] * 1.25 &&
+              band_rms[1] > band_rms[2] * 2.0,
+              "lo-fi radio is a mid band-pass");
+
+        /* All four: silence after signal decays (no hiss, no
+         * runaway), PID clamps, schema round-trips new IDs. */
+        const uint8_t sfx[4] = { FLIP_MOD_RING_MOD,
+            FLIP_MOD_BITCRUSHER, FLIP_MOD_SLICER,
+            FLIP_MOD_LOFI_RADIO };
+        bool decays = true;
+        for (int m = 0; m < 4; m++) {
+            p.mod_model = sfx[m];
+            p.mod_rate = 70; p.mod_depth = 90;
+            render_probe(&p, 330.0, 12000.0, 16384, ol, orr);
+            int16_t sil[32] = {0};
+            int peak = 0;
+            for (uint32_t base = 0; base < 32768; base += 32) {
+                int16_t xl[32], xr[32];
+                flip_fx_process(&fx, sil, sil, xl, xr, 32);
+                if (base >= 28672)
+                    for (int i = 0; i < 32; i++)
+                        if (abs((int)xl[i]) > peak)
+                            peak = abs((int)xl[i]);
+            }
+            if (peak > 50) decays = false;
+        }
+        CHECK(decays, "SFX models decay to silence (no hiss)");
+        flip_fx_params_t q = base_params();
+        flip_param_set(&q, FLIP_PID_MOD_MODEL, 99);
+        CHECK(q.mod_model == FLIP_MOD_MODEL_COUNT - 1,
+              "mod model PID clamps at SFX top");
+        static flip_preset_data_t pd, back;
+        static uint8_t rec[FLIP_PRESET_SERIAL_SIZE];
+        memset(&pd, 0, sizeof(pd));
+        memcpy(pd.name, "SFX", 4);
+        pd.fx = base_params();
+        pd.fx.mod_model = FLIP_MOD_LOFI_RADIO;
+        pd.fx_b = pd.fx;
+        for (int i = 0; i < FLIP_SCENE_COUNT; i++)
+            pd.scenes[i] = pd.fx;
+        pd.scenes[1].mod_model = FLIP_MOD_RING_MOD;
+        CHECK(flip_preset_serialize(&pd, rec, sizeof(rec)) ==
+                  FLIP_PRESET_SERIAL_SIZE &&
+              flip_preset_deserialize(&back, rec, sizeof(rec)) == 0 &&
+              back.fx.mod_model == FLIP_MOD_LOFI_RADIO &&
+              back.scenes[1].mod_model == FLIP_MOD_RING_MOD,
+              "schema v3 round-trips SFX model IDs");
     }
 
     /* ---- Tape / treble / preamp drive voicings ---- */

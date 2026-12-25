@@ -114,26 +114,31 @@ int flip_usb_host_parse(const uint8_t *dev, uint16_t dev_len,
                 p.has_hid = true;
             else if (cur_class == 8)
                 p.has_mass_storage = true;
+            /* Audio class 1 subclass 3 is MIDI streaming. The
+             * plan stores the interface in an int8 (-1 = none),
+             * so a bInterfaceNumber above 127 cannot be claimed
+             * (it would wrap negative and alias "none"). */
             if (cur_class == 1 && cur_sub == 3 &&
-                p.midi_interface < 0)
+                p.midi_interface < 0 && cur_if <= 127)
                 p.midi_interface = (int8_t)cur_if;
-            /* Audio class 1 subclass 3 is MIDI streaming. */
         } else if (type == 5 && len >= 7) {   /* endpoint */
             uint8_t addr = d[2];
             uint8_t attr = d[3] & 0x03u;      /* 2 = bulk */
             uint16_t maxp = (uint16_t)(le16(d + 4) & 0x07FFu);
+            /* Only the claimed MIDI interface's own endpoints,
+             * and never EP0 (0x00/0x80 is the control pipe,
+             * not a bulk MIDI endpoint; 0x00 also aliases the
+             * "none" sentinel in the plan). */
             if (cur_class == 1 && cur_sub == 3 && attr == 2 &&
-                maxp > 0) {
+                maxp > 0 && p.midi_interface >= 0 &&
+                cur_if == p.midi_interface &&
+                (addr & 0x0Fu) != 0) {
                 if ((addr & 0x80u) && p.midi_bulk_in == 0) {
                     p.midi_bulk_in = addr;
                     p.midi_in_max_packet = maxp;
-                    if (p.midi_interface < 0)
-                        p.midi_interface = (int8_t)cur_if;
                 } else if (!(addr & 0x80u) && p.midi_bulk_out == 0) {
                     p.midi_bulk_out = addr;
                     p.midi_out_max_packet = maxp;
-                    if (p.midi_interface < 0)
-                        p.midi_interface = (int8_t)cur_if;
                 }
             }
         }

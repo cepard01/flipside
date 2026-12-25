@@ -1,5 +1,5 @@
 {
-  "comment": "Scripted Pocket AMP panel scenarios. Firmware binaries are never committed: point the env var at a local file. Hashes are sha256 of the whole BMP snapshot (work/lcd_<ms>.bmp); null = not recorded yet (run tools/panel-scenarios.py --record). Panel pins: PA0 VOL+, PA1 LEFT, PA3 RIGHT, PH6 PUSH, PH8 HOME, PH9 VOL-. Status 2026-12-23: stock/onyx/pendel/flipside PASS with recorded hashes. Pendel built from source (161044 B) after ALNK pend bit7 fix (PocketAmp no longer pends channel 3; Pendel acks only ch0/1 and IRQ 11 stormed). Onyx chain-right re-recorded: PA3 now lands as preset P01->P02 (frame reviewed), other Onyx hashes unchanged. Clock: scenarios run at the Pocket AMP stock clock, 360 MHz (Board::cpu_mhz; --clock-mhz pins another). At 360 the stock hashes are unchanged (121 frames vs 129 at 240, BLE ready 1222 ms vs 1243); FLIPSIDE home/preset-next/param were re-recorded after visual review (same screens, redraw phase: 1215 frames vs 810, WAV byte-identical). Pendel splash-or-home/home re-recorded at 360 MHz (2026-12-23 continuation): same HOME screen reviewed visually, waveform redraw phase only; --clock-mhz 240 reproduces the old hashes exactly, 360 is deterministic x2 (112 frames vs 113, WAV clock-dependent). LCD DMA timed by default on the Pocket AMP board (2026-12-23 continuation): SPI1 transfers take their wire time (60 MHz/(BAUD+1)) as on the SMK-37, FM1_LCD_INSTANT forces the old instant model, FM-1 default unchanged. Frames: stock 121->114 (BLE ready 1222->1242 ms), Onyx 72, Pendel 112->114, FLIPSIDE 1215->93 (its redraw is DMA-bound on hardware). 10 of 20 hashes re-recorded after visual review of every frame (same screens/navigation, redraw/meter phase only). FLIPSIDE hashes re-recorded 2026-12-24 (chip matrix run): all 6 frames reviewed visually -- HOME P01 CLEAN / preset-next P02 CRUNCH with SCENE A + hint bar, CHAIN, chain-nav AMP, PARAM BASS 58, param-next MID 62; stale since the scenes/morph UI landed after the 2026-12-23 recording, navigation/distinctness unchanged, verify run PASS 34 frames.",
+  "comment": "Scripted Pocket AMP panel scenarios. Firmware binaries are never committed: point the env var at a local file. Hashes are sha256 of the whole BMP snapshot (work/lcd_<ms>.bmp); null = not recorded yet (run tools/panel-scenarios.py --record). Panel pins: PA0 VOL+, PA1 LEFT, PA3 RIGHT, PH6 PUSH, PH8 HOME, PH9 VOL-. Status 2026-12-23: stock/onyx/pendel/flipside PASS with recorded hashes. Pendel built from source (161044 B) after ALNK pend bit7 fix (PocketAmp no longer pends channel 3; Pendel acks only ch0/1 and IRQ 11 stormed). Onyx chain-right re-recorded: PA3 now lands as preset P01->P02 (frame reviewed), other Onyx hashes unchanged. Clock: scenarios run at the Pocket AMP stock clock, 360 MHz (Board::cpu_mhz; --clock-mhz pins another). At 360 the stock hashes are unchanged (121 frames vs 129 at 240, BLE ready 1222 ms vs 1243); FLIPSIDE home/preset-next/param were re-recorded after visual review (same screens, redraw phase: 1215 frames vs 810, WAV byte-identical). Pendel splash-or-home/home re-recorded at 360 MHz (2026-12-23 continuation): same HOME screen reviewed visually, waveform redraw phase only; --clock-mhz 240 reproduces the old hashes exactly, 360 is deterministic x2 (112 frames vs 113, WAV clock-dependent). LCD DMA timed by default on the Pocket AMP board (2026-12-23 continuation): SPI1 transfers take their wire time (60 MHz/(BAUD+1)) as on the SMK-37, FM1_LCD_INSTANT forces the old instant model, FM-1 default unchanged. Frames: stock 121->114 (BLE ready 1222->1242 ms), Onyx 72, Pendel 112->114, FLIPSIDE 1215->93 (its redraw is DMA-bound on hardware). 10 of 20 hashes re-recorded after visual review of every frame (same screens/navigation, redraw/meter phase only). FLIPSIDE hashes re-recorded 2026-12-24 (chip matrix run): all 6 frames reviewed visually -- HOME P01 CLEAN / preset-next P02 CRUNCH with SCENE A + hint bar, CHAIN, chain-nav AMP, PARAM BASS 58, param-next MID 62; stale since the scenes/morph UI landed after the 2026-12-23 recording, navigation/distinctness unchanged, verify run PASS 34 frames. FLIPSIDE hashes re-recorded 2026-12-25 (71997ad): 5 of 6 changed, all frames reviewed visually -- home is now the First-install dialog over P01 SUNDAY CLEAN, preset-next P02 PRAISE DRIVE, CHAIN/chain-nav (AMP, pedalboard hint bar), PARAM BASS 58, param-next MID 62; stale since the install-choice dialog + preset set v3 names landed, navigation/distinctness unchanged, 33 frames, 0 starved.",
   "scenarios": [
     {
       "distinct": [
@@ -149,22 +149,22 @@
         {
           "ms": 800,
           "label": "home",
-          "sha256": "6e1b506977f4703cc611d33b82cd6960c44b0fb7f5324bbe3728c0e8e1eda01e"
+          "sha256": "fe88e44b2c395a3a70ac3bb0e31ae902df8f714bf6fc74993b276748b8f359b9"
         },
         {
           "ms": 1400,
           "label": "preset-next",
-          "sha256": "5599c250855128afa4f06d6cbfab6fe62cfdb2c72cd10e52732d68c6e760b7de"
+          "sha256": "309db829d40e3b682bc52dd1215160118f435aa4b19424a582a2747a0ba4c6fe"
         },
         {
           "ms": 1900,
           "label": "chain",
-          "sha256": "2fe63d05490b9c2ee53726b9bbe6c090d77c94049aac78f9aca0d43d63f8f655"
+          "sha256": "5875c726c11544411939ebf35ce8127fe6e49f2354e0950174b5d249091a8ddf"
         },
         {
           "ms": 2400,
           "label": "chain-nav",
-          "sha256": "65a6d5465ccdbf9f9ade24a0b8ef9772703ba5192bc0a9b876b0c1db28d64f65"
+          "sha256": "3741c2ff9a30839a50b89844d11a2c720698dfd54b9526ef8eea79366c9fd7e2"
         },
         {
           "ms": 2900,
@@ -174,7 +174,7 @@
         {
           "ms": 3300,
           "label": "param-next",
-          "sha256": "9979abef6cd0c0e80d683cbea6aed84a07645172d1c0647c303c2f3382aad2a5"
+          "sha256": "813f499149f96461745d66f7f5e6b889766c7f43ea38158514943e7d54f23c9f"
         }
       ]
     }

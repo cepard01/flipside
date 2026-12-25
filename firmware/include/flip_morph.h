@@ -109,6 +109,20 @@ typedef struct {
     uint8_t auto_bars;    /* bars per A->B->A auto cycle */
     uint32_t auto_phase;  /* samples into the auto cycle */
     bool    auto_anchor;  /* auto_phase holds permille, convert once */
+    /* Apply rate limit + cached fixed-point coefficients (the
+     * audio path must not divide per block: advance() runs in
+     * the ISR, and a morph apply redesigns DSP coefficients).
+     * Coefficients recompute only when their key changes. */
+    uint16_t apply_wait;    /* frames since the last apply */
+    uint32_t smooth_nframes; /* key for smooth_k_q16 (0 = unset) */
+    int32_t smooth_k_q16;   /* nframes/(nframes+1100) in Q16 */
+    uint16_t ramp_key_ms;   /* key for ramp_step (with nframes) */
+    uint32_t ramp_key_frames;
+    int32_t ramp_step;      /* Q16 position step per block */
+    uint32_t auto_cycle;    /* keyed by bpm/bars below */
+    uint16_t auto_key_bpm;
+    uint8_t auto_key_bars;
+    int32_t auto_recip_q24; /* Q16_ONE<<24 / (cycle/2), Q24 */
 } flip_morph_t;
 
 void flip_morph_init(flip_morph_t *m);
@@ -138,9 +152,16 @@ void flip_morph_set_ramp_ms(flip_morph_t *m, uint32_t ms); /* clamped */
 void flip_morph_set_auto_bars(flip_morph_t *m, uint32_t bars); /* clamped */
 /* Advance by nframes of audio at the given tempo (BPM, clamped
  * 30..300; only auto mode reads it). Returns true when the
- * smoothed position moved enough (>= ~2 permille, an endpoint,
+ * smoothed position moved enough (>= ~5 permille, an endpoint,
  * or across the discrete midpoint) that the app should
- * re-interpolate and re-apply DSP parameters. */
+ * re-interpolate and re-apply DSP parameters. Applies are
+ * rate-limited to one per 128 frames (~2.9 ms; endpoints and
+ * the first apply bypass): re-applying on every 32-frame block
+ * while smoothing starved the DMA halves (CC24 sweep measured
+ * 42% starved), and 5 permille is below one integer step of
+ * every 0..100 parameter, so nothing audible is quantized away.
+ * Fixed-point throughout: no division per block (cached
+ * coefficients), no int64 division anywhere in the path. */
 bool flip_morph_advance(flip_morph_t *m, uint32_t nframes, uint16_t bpm);
 /* Pure interpolation at a permille position (see header rules).
  * Endpoints are exact copies of A/B. */

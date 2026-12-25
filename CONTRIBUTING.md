@@ -71,6 +71,16 @@ behind the HAL in `firmware/hal/` so everything else stays host-testable.
   the tree you touch: GPL-3.0-only for `firmware/` and `editor/`, MIT for
   `emulator/` (see each tree's `LICENSE`).
 
+## Versioning
+
+Semantic Versioning; the root `VERSION` file is the single source
+of truth, mirrored into the firmware, editor, README and
+`CHANGELOG.md` (editor tests fail on drift). Add a changelog entry
+under `[Unreleased]` for user-visible changes. Tags and releases
+follow [`firmware/docs/releasing.md`](firmware/docs/releasing.md)
+and need Pedro's explicit authorization — never tag as a side
+effect of a normal push.
+
 ## Reporting bugs
 
 Open a GitHub issue with: what you ran (host emulator, chip emulator or

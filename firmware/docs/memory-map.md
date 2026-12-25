@@ -33,7 +33,7 @@ stacks, NOINIT and the reserved boot area.
 | ramtext | `0x01C00000` | 24 KiB  | `.ram_text` (flash-busy code: SPI NOR driver, 2,412 B) |
 | (gap)   | `0x01C06000` | 8 KiB   | unused; debug STATUS at `0x01C07F00` |
 | ram     | `0x01C08000` | 72 KiB  | `.data`, `.bss` |
-| pool    | `0x01C1A000` | 368 KiB | `.pool` big zeroed buffers |
+| pool    | `0x01C1A000` | 368,384 B (`0x59F00`) | `.pool` big zeroed buffers |
 | trace   | `0x01C73F00` | 256 B   | reserved, untouched |
 | stacks  | `0x01C74000` | 32 KiB  | user + supervisor, 256 B guards |
 | noinit  | `0x01C7C000` | `0x3D50`| crash record, survives resets |
@@ -69,11 +69,36 @@ tradeoff was needed. If POOL pressure appears later, the documented
 levers are a line-buffer UI (-~114 KiB) and a shorter delay max
 (-88 B per ms), in that order.
 
+## QA audit 2026-12-25 (cross ELF at cbc602d + this fix)
+
+POOL capacity is 368,384 B (`0x59F00`), **not** 368 KiB
+(376,832 B) as older notes in this repo claimed -- every
+"~10-19 KiB POOL headroom" figure derived from 376,832 B was
+overstated by 8,448 B. Measured at cbc602d: `.text` 293,448 B,
+`.ram_text` 2,412 B, `.data` 196 B, `.bss` 31,248 B of
+73,728 B, `.pool` 368,064 B -- **320 B free**. POOL consumers:
+`loop_buf` 132,354 + `fb` 115,200 + `flip_fx` 107,008 +
+`ble_ep` 4,612 + `cap` 4,096 + `nam_w` 3,742 + `ble_bonds`
+728 + alignment padding.
+
+Fix in this audit: `ble_ep`, `ble_bonds`, tuner `cap` and NAM
+`nam_w` (13,178 B) moved from `.pool` to plain `.bss` -- the
+72 KiB RAM window had ~42 KiB free and both regions are zeroed
+at boot, so semantics are unchanged. After: `.pool` 354,820 B
+(**13,564 B headroom**), `.bss` 44,408 B of 73,728 B. POOL now
+holds only `flip_fx` + `fb` + `loop_buf`. Next POOL consumer
+must still trade against the documented levers above
+(line-buffer UI, shorter delay max) or move more state to the
+RAM window while it lasts.
+
 ## Gates
 
 - `app.ld` ASSERTs: hard per-region limits at cross-link time.
-- `tools/check_base.py`: portable BSS budget 352 KiB (host proxy);
-  looper mu-law buffer (132,354 B, .pool) leaves ~22 KiB POOL
-  headroom; bump consciously.
-- Per-function stack budget 512 B (existing gate); user stack is
-  ~24 KiB, supervisor ~8 KiB.
+- `tools/check_base.py`: portable text/data/BSS budgets
+  400 KiB / 11,264 B / 390 KiB (host proxy, measured
+  399,337 / ~10,404 / ~395,001 B at cbc602d); bump consciously,
+  in the same commit as the growth.
+- Per-function stack budget 512 B (existing gate; measured max
+  `flip_fx_process` exactly 512 B host -O0, zero headroom,
+  nested under `flip_app_process_block` 432 B -- call-chain
+  depth is not gated); user stack is ~24 KiB, supervisor ~8 KiB.

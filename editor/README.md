@@ -18,7 +18,7 @@ sequence numbers).
   write a whole schema-v3 preset record to a slot (`SET_PRESET`)
   built from the live parameters.
 - **Chain + parameters**: model selectors for DRIVE/AMP/MOD/CAB/DLY/REV
-  and sliders for every non-model PID (26 stable PIDs total, ranges
+  and sliders for every non-model PID (62 stable PIDs total, ranges
   and defaults from `firmware/dsp/flip_param.c`). Values shown are the
   device-echoed, clamped values.
 - **Morph A↔B** (`GET/SET_MORPH` 0x57/0x58): A–B slider (0–1000‰,
@@ -52,6 +52,12 @@ sequence numbers).
   load the synthetic test model, clear the model, and set
   input/output trims. Dedicated mode replaces chain+morph+looper
   on the pedal; the capture library is part of the v3 backup below.
+  When the device status reports NAM **in-chain**, a banner over
+  the signal chain says DRIVE/AMP are unavailable (the capture
+  replaces them), the DRIVE/AMP blocks and pedals render
+  greyed with an amber edge, and the NAM status line reads
+  `IN-CHAIN ON - DRIVE/AMP unavailable`; DRIVE/AMP edits still
+  land in the preset, unheard until in-chain switches off.
   See `../firmware/docs/nam-a2lite.md`.
 - **Looper**: transport/stop/undo/redo, mode (HI 3 s / LONG 6 s /
   XL 12 s), quantize OFF/BEAT/BAR, speed/reverse/BPM/signature
@@ -61,7 +67,7 @@ sequence numbers).
   persistence. See `../firmware/docs/looper.md`.
 - **User cab IR**: load a WAV (PCM16/24/32 or float32, mono/stereo),
   downmix + resample to the device rate 44118 Hz, truncate to
-  **128 taps (~2.9 ms)**, peak-normalise, upload via
+  **256 taps (~5.8 ms)**, peak-normalise, upload via
   `IR_CHUNK`/`IR_COMMIT`, or clear the device IR.
 - **Preset/IR library**: a local collection persisted in browser
   localStorage and exported/imported as one
@@ -128,7 +134,7 @@ or save-live command:
 node --test editor/tests/editor.test.mjs
 ```
 
-35 tests, no browser or pedal needed: the pure `flip-core` script is
+42 tests, no browser or pedal needed: the pure `flip-core` script is
 extracted from the HTML and checked against the firmware sources
 (PID metadata, model and factory names — a drift guard), golden frame
 bytes cross-checked against compiled `flip_proto.c`, pack7/CRC
@@ -140,7 +146,15 @@ extension/migration, IR, record write incl. side B, 124-record v3
 backup (incl. NAM parts) → restore into a fresh device, v2
 fallback/parse, stock preset import (@3/@1/single), corrupt-record
 rejection, request
-serialisation and timeout, NAM subset parse/quantize/upload).
+serialisation and timeout, NAM subset parse/quantize/upload),
+SysEx reassembly capped at the largest legal frame (304 B,
+oversize dropped and resynced), the WebMIDI/WebUSB transports
+driven through fake ports/device (split/junk messages, bulk
+pump/send, read/write error logging, close), and a headless DOM
+smoke test (zero-dependency element stub built from the ids in
+the HTML: both scripts boot, duplicate/missing ids fail, mock
+connect renders, disconnect resets; layout and real-browser
+APIs are not exercised).
 
 ## License
 

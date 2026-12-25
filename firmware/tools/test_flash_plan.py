@@ -15,6 +15,7 @@ def fake_backup():
     it is not uniformly blank like a non-dump would be."""
     data = bytearray(b"\xFF" * 0x100000)
     data[0:4] = b"\x01\x02\x03\x04"          # head marker (synthetic)
+    data[0xBD000:0xBD004] = b"\x09\x0A\x0B\x0C"  # BTIF marker
     data[0xFF000:0xFF004] = b"\x05\x06\x07\x08"  # key_mac marker
     return bytes(data)
 
@@ -39,6 +40,7 @@ class FlashPlanTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("DRY RUN OK", r.stdout)
         self.assertIn("not permission to flash", r.stdout)
+        self.assertIn("protected BTIF", r.stdout)
 
     def test_refusals(self):
         full = fake_backup()
@@ -61,6 +63,13 @@ class FlashPlanTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stdout)
                 self.assertIn("REFUSED", r.stdout)
 
+
+    def test_blank_btif_refused(self):
+        data = bytearray(fake_backup())
+        data[0xBD000:0xBE000] = b"\xFF" * 0x1000
+        r = self.run_plan(bytes(data), bytes(data), b"\x00" * 1000)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("BTIF region is blank", r.stdout)
 
     def test_same_file_for_both_backups_refused(self):
         with tempfile.TemporaryDirectory() as d:

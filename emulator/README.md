@@ -14,6 +14,12 @@ repository; supply your own packages locally (`*.fwsc`/`*.bin` are gitignored).
 
 Build/test: `cargo test --release` in this directory. Panel scenarios:
 `tools/panel-scenarios.py` (firmware paths via environment variables).
+FLIPSIDE chip-path checks (`FLIPSIDE_BIN=/path/flipside.bin`):
+`tools/realtime-check.py`, `tools/morph-check.py`, and
+`tools/switch-stress-check.py` (rapid preset/scene switching via
+panel and USB-MIDI: halves pace, starved halves, UI frames, freeze
+recovery). The fm1-emu report's `N starved` is the count of audio
+halves the firmware did not refill in time (fm1-soc `refill`).
 
 ---
 
@@ -29,7 +35,7 @@ try a firmware before you install it, write one without a synth on the desk, or 
 pick a firmware, press Start, play with the computer keyboard, the mouse, a touch screen or
 a MIDI keyboard.
 
-[![The emulated FM-1's front panel running fifteen of the firmwares in turn](docs/media/firmwares.gif)](https://joakimeriksson.github.io/fm1-emu/)
+[![The emulated FM-1's front panel running fifteen of the firmwares in turn](https://github.com/joakimeriksson/fm1-emu/blob/main/docs/media/firmwares.gif)](https://joakimeriksson.github.io/fm1-emu/)
 
 With sound: nine of the firmwares in 50 seconds.
 
@@ -67,7 +73,7 @@ Hub's copy of the recovery image M-VAVE publishes under Apache-2.0 in its
 are our own list, `web/firmwares-own.json`: add a firmware there, and the tool appends it. The page
 also lists, last and marked as not yet run here, whatever else the Hub has a package for, so a new
 firmware is playable the day it is published. **The list, each firmware with its author and a
-link that opens it on the page: [docs/FIRMWARES.md](docs/FIRMWARES.md).** (`?fw=` takes the Hub's ids
+link that opens it on the page: [docs/FIRMWARES.md](https://github.com/joakimeriksson/fm1-emu/blob/main/docs/FIRMWARES.md).** (`?fw=` takes the Hub's ids
 too; `&embed=1` shows only the device and its controls, for a window on another site;
 `?package=URL` plays a package from another site (https, with CORS on) that the list doesn't have,
 `&name=` naming it: other hubs' "Try", older versions; `?chip=uc25hq80` gives the FM-1 the flash
@@ -109,7 +115,7 @@ MIDI controller it is (screen, buttons, pads, keys; it names the chord you hold)
 keys play its DX7 synth from this emulator's own bank (the factory patches are not in the package; the
 notes also go to USB / Bluetooth MIDI), slower than real time in the browser so far.
 
-Its firmwares, each with its author: [docs/FIRMWARES.md](docs/FIRMWARES.md#the-smk-37).
+Its firmwares, each with its author: [docs/FIRMWARES.md](https://github.com/joakimeriksson/fm1-emu/blob/main/docs/FIRMWARES.md#the-smk-37).
 
 ## On your computer
 
@@ -133,7 +139,7 @@ memory dumps). It also takes `--usb`: a cable to a host, headless -- the SIE ans
 resets and enumerates the device, and the report ends with the captured device/configuration/
 string descriptors in hex (`FM1_USB_TRACE` logs the transactions).
 Both take `--flaky-core1 RATE [--seed N]`: the second core misreads RAM now and then, as on
-some units, to test a firmware's fallback to one core ([docs/stock-firmware.md](docs/stock-firmware.md#a-flaky-core-1---flaky-core1-fm1_socflaky)).
+some units, to test a firmware's fallback to one core ([docs/stock-firmware.md](https://github.com/joakimeriksson/fm1-emu/blob/main/docs/stock-firmware.md#a-flaky-core-1---flaky-core1-fm1_socflaky)).
 `fm1-live --flash FILE` keeps the flash chip (saved presets, samples) in FILE between runs: read
 at the start if it is there, written back at the end. `FM1_FLASH_CUT=N` cuts the power half way
 through the Nth erase or page program, to see what a firmware makes of a half-written save.
@@ -246,7 +252,7 @@ other synth:
 
 **What it does:**
 - **The firmware:** **Load firmware / save…** in the plugin’s window picks a `.fwsc` package: any
-  community firmware ([docs/FIRMWARES.md](docs/FIRMWARES.md) links each author's) or M-VAVE's own. An SMK-37 package
+  community firmware ([docs/FIRMWARES.md](https://github.com/joakimeriksson/fm1-emu/blob/main/docs/FIRMWARES.md) links each author's) or M-VAVE's own. An SMK-37 package
   gets the SMK-37's panel.
 - **Playing it:** MIDI from the DAW plays it, as through the FM-1's MIDI IN. A *MIDI channel*
   setting moves all notes to one channel; M-VAVE's firmware listens on 2. The panel is the
@@ -309,7 +315,7 @@ DAW that only scans `C:\Program Files\Common Files`.
 `Common Files` and in the per-user folders, where the release's `INSTALL.txt` and
 `tools\build_plugin.ps1` put it):
 
-[![Three FM-1 tracks in Waveform Free on Windows: a Scintilla pad, a Felucca bass and lead](docs/media/plugin-windows-waveform.gif)](docs/media/plugin-windows-waveform.gif)
+[![Three FM-1 tracks in Waveform Free on Windows: a Scintilla pad, a Felucca bass and lead](https://github.com/joakimeriksson/fm1-emu/blob/main/docs/media/plugin-windows-waveform.gif)](https://github.com/joakimeriksson/fm1-emu/blob/main/docs/media/plugin-windows-waveform.gif)
 
 1. *Track → Create New Track*, then the **+** at the right end of the track: *Plugins → fm1-emu → FM-1*.
 2. Click the *FM-1* box on the track to open its window, then *Load firmware / save…* and pick a
@@ -358,9 +364,11 @@ its first users, the rounds that made it work there, and what fm1-dock's probes 
   and the plugin), `fm1-plugin` (the CLAP plugin, and the AU and VST3 made of it; outside the
   workspace, with its own `Cargo.lock`)
 - `web/`: the page; `web/fwsc.js` unpacks the update packages
-- `docs/`: the hardware notes (`recon.md`), the instruction set (`isa-notes.md`), M-VAVE's
-  firmware (`stock-firmware.md`), the `FM1_*` environment variables (`environment.md`); `PLAN.md`
-  is the work log
+- `docs/`: upstream fm1-emu hardware notes (`recon.md`), instruction set
+  (`isa-notes.md`), M-VAVE firmware (`stock-firmware.md`) and `FM1_*`
+  environment variables (`environment.md`) — not vendored in this repo,
+  see [upstream docs](https://github.com/joakimeriksson/fm1-emu/tree/main/docs);
+  locally only `docs/ble-radio.md` and `POCKETAMP.md`
 - `tools/`, `probes/`: ISA extraction, benchmarks, differential test programs
 - `fm1-sid/`: the SID study and player firmware, [joakimeriksson/fm1-sid](https://github.com/joakimeriksson/fm1-sid) as a submodule
   (its own README; `git submodule update --init` after a plain clone)

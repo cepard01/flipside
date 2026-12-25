@@ -165,6 +165,17 @@ int flip_lcd_backlight(uint32_t pct);
 #define FLIP_FLASH_SECTOR     4096u
 #define FLIP_FLASH_PAGE       256u
 
+/* The ONLY range running firmware may program/erase: the preset
+ * journal. Everything else is read-only at runtime -- boot head,
+ * app image, stock VM, and above all the per-unit tail
+ * [0xBD000,0x100000) (BTIF radio identity/calibration, OTP/USER,
+ * USR factory bundle, key_mac). Erasing BTIF can permanently lose
+ * Bluetooth calibration/identity; no runtime path needs it.
+ * docs/bluetooth-calibration.md, docs/flash-safety.md. */
+#define FLIP_FLASH_WRITABLE_BASE 0x65000u
+#define FLIP_FLASH_WRITABLE_END  0xA5000u
+#define FLIP_FLASH_BTIF_BASE     0xBD000u
+
 /* Read from flash. Returns 0 on success, <0 on NULL buf (len > 0)
  * or any range outside [0, FLIP_FLASH_SIZE] (overflow-safe: addr
  * near UINT32_MAX is rejected, never wrapped). len = 0 is a
@@ -176,8 +187,8 @@ int flip_flash_read(uint32_t addr, uint8_t *buf, uint32_t len);
  * parts wrap/fault there): chunk writes at page boundaries. */
 int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len);
 
-/* Erase one aligned 4 KiB sector to 0xFF. Unaligned or out-of-range
- * addr returns <0. */
+/* Erase one aligned 4 KiB sector to 0xFF, inside the writable
+ * fence only. Unaligned, out-of-range or protected addr <0. */
 int flip_flash_erase_sector(uint32_t addr);
 
 /* ========================================================================

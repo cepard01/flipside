@@ -40,13 +40,30 @@ test('editor is a single self-contained file with honest transports', () => {
     assert.ok(html.includes(needle), 'missing: ' + needle);
 });
 
+test('version mirrors /VERSION everywhere (drift guard)', () => {
+  const root = (p) => readFileSync(join(here, '..', '..', p), 'utf8');
+  const version = root('VERSION').trim();
+  assert.match(version, /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/,
+    'VERSION is semver');
+  assert.equal(F.FLIPSIDE_VERSION, version, 'editor const');
+  assert.ok(html.includes('v' + version), 'editor header shows version');
+  assert.ok(fw('include/flip_version.h')
+    .includes('#define FLIP_VERSION_STRING "' + version + '"'),
+    'firmware header');
+  assert.ok(root('README.md').includes('v' + version), 'README');
+  assert.ok(root('CHANGELOG.md').includes('[' + version + ']'),
+    'CHANGELOG entry');
+  assert.ok(F.buildDiagnostics({}).includes('version: v' + version),
+    'diagnostics carry version');
+});
+
 test('metadata mirrors firmware sources (drift guard)', () => {
   const paramC = fw('dsp/flip_param.c');
   const rows = [...paramC.matchAll(
     /\{\s*FLIP_PID_\w+,\s*FLIP_MOD_\w+,\s*"(\w+)",\s*(-?\d+),\s*([^,]+),\s*([^,]+),/g)];
   assert.equal(rows.length, F.PID_COUNT);
   const counts = { FLIP_DELAY_MODEL_COUNT: 9, FLIP_REVERB_MODEL_COUNT: 8,
-                   FLIP_AMP_MODEL_COUNT: 20, FLIP_MOD_MODEL_COUNT: 9,
+                   FLIP_AMP_MODEL_COUNT: 20, FLIP_MOD_MODEL_COUNT: 13,
                    FLIP_CAB_MODEL_COUNT: 21, FLIP_CAB_BUILTIN_COUNT: 20, FLIP_DRIVE_MODEL_COUNT: 7,
                    FLIP_PITCH_MODE_COUNT: 8, FLIP_PITCH_SCALE_COUNT: 3,
                    FLIP_AUTO_SHAPE_COUNT: 5, FLIP_AUTO_SYNC_COUNT: 7,
@@ -701,6 +718,21 @@ test('NAM A2-Lite subset parse, quantize and mock upload', async () => {
                    [false, -1, 0]);
   assert.ok(html.includes('id="nam-lib"'));
   assert.ok(html.includes('id="btn-nam-select"'));
+  /* In-chain explicit UI: banner over the chain, the DRIVE
+     position renders as the active NAM block/pedal, AMP stays
+     greyed with an amber edge, status line names the
+     unavailable blocks (st.inchain asserted above). */
+  for (const needle of ['id="nam-inchain-banner"',
+                        'NAM IN-CHAIN -',
+                        'DRIVE/AMP unavailable',
+                        'IN-CHAIN ON - DRIVE/AMP unavailable',
+                        "classList.toggle('nam-off'",
+                        "classList.toggle('nam-on'",
+                        "namShown?'NAM'",
+                        '.block.nam-off{',
+                        '.block.nam-on{',
+                        'border-color:var(--amber)'])
+    assert.ok(html.includes(needle), 'missing: ' + needle);
   /* Corrupt binary is rejected by the mock commit CRC. */
   const corrupt = Uint8Array.from(built.binary);
   corrupt[500] ^= 0xFF;
@@ -713,12 +745,14 @@ test('looper: status/file codecs + mock transport/undo/transfer', async () => {
   assert.equal(F.CMD.GET_LOOP, 0x59);
   assert.equal(F.CMD.SET_LOOP, 0x5A);
   assert.equal(F.CMD.LOOP_CHUNK, 0x5B);
-  assert.deepEqual(F.FOOT_ACTIONS.slice(-17),
+  assert.deepEqual(F.FOOT_ACTIONS.slice(-22),
                    ['LOOP UNDO', 'LOOP REDO', 'LOOP STOP',
                     'DRUMS', 'DRUM PAT', 'PITCH', 'PITCH MODE',
                     'KEYS ARP', 'KEYS TIMBRE', 'AUTO LFO',
                     'AUTO ENV', 'FREEZE', 'MOMENT MOD',
-                    'MOMENT DRV', 'RELIEVE', 'WHAMMY', 'KEYS MODE']);
+                    'MOMENT DRV', 'RELIEVE', 'WHAMMY', 'KEYS MODE',
+                    'STOMP A', 'STOMP B', 'STOMP C', 'STOMP D',
+                    'BOARD']);
   assert.ok(html.includes('id="loop-status"'));
   assert.ok(html.includes('id="btn-loop-download"'));
   /* .flloop roundtrip + corruption rejection. */
@@ -983,6 +1017,50 @@ test('automation: params, AU record extension, mock GET/SET', async () => {
   foot.actions = [27, 28, 5, 6];
   const foot2 = await client.setFootswitch(foot);
   assert.deepEqual(foot2.actions, [27, 28, 5, 6]);
+});
+
+test('mock loopback: pedalboard stomp/swap/assign/model', async () => {
+  for (const needle of ['id="pedal-sec"', 'id="pedal-grid"',
+                        'Pedalboard (16 stompboxes)', 'STOMP A-D'])
+    assert.ok(html.includes(needle), 'missing: ' + needle);
+  const client = new F.EditorClient(new F.MockTransport());
+  let pb = await client.getPedalboard();
+  assert.deepEqual(pb.slots, [...Array(16).keys()]);
+  assert.deepEqual(pb.fsSlot, [2, 4, 6, 7]);
+  /* Stomp DRIVE (slot 2) flips its LED bit and back. */
+  const driveBit = (pb.onMask >> 2) & 1;
+  pb = await client.setPedalboard(F.PEDAL_SUBOP.STOMP, 2, 0);
+  assert.equal((pb.onMask >> 2) & 1, driveBit ^ 1);
+  pb = await client.setPedalboard(F.PEDAL_SUBOP.STOMP, 2, 0);
+  assert.equal((pb.onMask >> 2) & 1, driveBit);
+  /* Swap DRIVE<->DLY: footswitch A assignment follows DRIVE. */
+  pb = await client.setPedalboard(F.PEDAL_SUBOP.SWAP, 2, 6);
+  assert.equal(pb.slots[6], 2);
+  assert.equal(pb.fsSlot[0], 6);
+  /* Assign + model cycle + show. */
+  pb = await client.setPedalboard(F.PEDAL_SUBOP.ASSIGN_FS, 0, 6);
+  assert.equal(pb.fsSlot[0], 6);
+  const model = pb.models[6];
+  pb = await client.setPedalboard(F.PEDAL_SUBOP.CYCLE_MODEL, 6, 0);
+  assert.equal(pb.models[6], (model + 1) % F.MODELS[4].length);
+  pb = await client.setPedalboard(F.PEDAL_SUBOP.SHOW, 1, 0);
+  assert.equal(pb.slots[6], 2);
+  /* Duplicate-target layout and bad slot reject whole. */
+  const bad = { slots: Array(16).fill(0), fsSlot: [2, 4, 6, 7] };
+  await assert.rejects(
+    () => client.setPedalboard(F.PEDAL_SUBOP.LAYOUT, 0, 0, bad),
+    /ERROR/);
+  await assert.rejects(
+    () => client.setPedalboard(F.PEDAL_SUBOP.STOMP, 16, 0), /ERROR/);
+  pb = await client.getPedalboard();
+  assert.equal(pb.slots[6], 2, 'layout unchanged after rejects');
+  /* Footswitch STOMP A-D + BOARD actions are assignable. */
+  const foot = await client.getFootswitch();
+  foot.actions = [35, 36, 37, 38];
+  foot.holdActions = [39, 0, 0, 0];
+  const foot2 = await client.setFootswitch(foot);
+  assert.deepEqual(foot2.actions, [35, 36, 37, 38]);
+  assert.deepEqual(foot2.holdActions, [39, 0, 0, 0]);
 });
 
 test('library: preset/IR entries, file roundtrip, tamper rejection', () => {
@@ -1342,4 +1420,288 @@ test('install choice: pending -> backup keeps, stock seeds 80', async () => {
   for (const needle of ['id="install-sec"', 'id="btn-install-stock"',
                         'id="btn-install-backup"', 'first install'])
     assert.ok(html.includes(needle), 'missing: ' + needle);
+});
+
+test('SysEx reassembly is capped at the largest legal frame', () => {
+  /* MAX_PAYLOAD frame -> exactly MAX_SYSEX on the wire, and it
+   * still roundtrips; one byte more is rejected whole. */
+  const max = F.requestSysex(F.CMD.BACKUP, new Uint8Array(F.MAX_PAYLOAD));
+  assert.equal(max.length, F.MAX_SYSEX);
+  assert.equal(F.MAX_SYSEX, 304);
+  assert.equal(F.decodeFrame(F.sysexToFrame(max)).payload.length,
+               F.MAX_PAYLOAD);
+  const over = new Uint8Array(F.MAX_SYSEX + 1);
+  over.set(max); over[over.length - 1] = 0xF7;
+  assert.throws(() => F.sysexToFrame(over), /> 304/);
+  /* USB-MIDI RX: an endless F0.. stream (no F7) is dropped at
+   * the cap instead of buffering forever, then resyncs. */
+  const rx = new F.UsbMidiSysexRx();
+  const endless = new Uint8Array([0xF0, 0x46, 0x53,
+    ...new Array(600).fill(0x41)]);
+  for (const p of F.sysexToUsbMidiPackets(endless))
+    assert.equal(rx.feed(p), null);
+  assert.equal(rx.buf.length, 0, 'oversize buffer dropped');
+  assert.equal(rx.active, false);
+  let out = null;
+  for (const p of F.sysexToUsbMidiPackets(max)) out = rx.feed(p) || out;
+  assert.deepEqual(out, max, 'valid max frame after oversize drop');
+});
+
+test('WebMidiTransport with fake ports: split, junk, cap, close', async () => {
+  const sent = [];
+  const output = { send: (b) => sent.push(Uint8Array.from(b)) };
+  const listeners = new Map();
+  const input = {
+    addEventListener: (t, fn) => listeners.set(t, fn),
+    removeEventListener: (t, fn) => {
+      if (listeners.get(t) === fn) listeners.delete(t);
+    },
+  };
+  const emit = (data) => listeners.get('midimessage')({ data });
+  const t = new F.WebMidiTransport(output, input);
+  const got = [];
+  t.onSysex = (m) => got.push(m);
+  const ping = F.requestSysex(F.CMD.PING, []);
+  t.send(ping);
+  assert.deepEqual(sent, [ping]);
+  /* Junk before F0 ignored; one SysEx split across messages,
+   * two in a single message, both delivered whole. */
+  emit(Uint8Array.from([0x90, 60, 100, 0xF7]));
+  emit(ping.subarray(0, 4));
+  assert.equal(got.length, 0);
+  emit(Uint8Array.from([...ping.subarray(4), ...ping]));
+  assert.deepEqual(got, [ping, ping]);
+  /* Oversize stream dropped at the cap; next F0 resyncs. */
+  emit(Uint8Array.from([0xF0, ...new Array(400).fill(0x41)]));
+  assert.equal(t.buf.length, 0, 'oversize buffer dropped');
+  emit(Uint8Array.from([0x41, 0xF7, ...ping]));
+  assert.deepEqual(got, [ping, ping, ping]);
+  /* Full client roundtrip through the fake ports + mock device. */
+  const device = new F.MockDevice();
+  output.send = (b) => emit(device.handleSysex(Uint8Array.from(b)));
+  const client = new F.EditorClient(t, { timeoutMs: 2000 });
+  assert.equal((await client.ping()).pidCount, F.PID_COUNT);
+  t.close();
+  assert.equal(listeners.size, 0, 'close removes the listener');
+});
+
+test('WebUsbTransport with fake device: pump, send, errors, close', async () => {
+  const tick = () => new Promise((r) => setImmediate(r));
+  const logs = [];
+  const inQueue = [];
+  let pendingIn = null;
+  const outWrites = [];
+  let released = 0, closed = 0;
+  const device = {
+    transferIn: (ep, len) => {
+      assert.equal(ep, F.USB_EP_MIDI_IN);
+      assert.equal(len, 64);
+      if (inQueue.length) return Promise.resolve(inQueue.shift());
+      return new Promise((resolve) => { pendingIn = resolve; });
+    },
+    transferOut: (ep, data) => {
+      assert.equal(ep, F.USB_EP_MIDI_OUT);
+      outWrites.push(Uint8Array.from(data));
+      return Promise.resolve({ status: 'ok' });
+    },
+    releaseInterface: async (iface) => {
+      assert.equal(iface, F.USB_IF_MIDI); released++;
+    },
+    close: async () => {
+      closed++;
+      if (pendingIn) { const r = pendingIn; pendingIn = null;
+        r({ data: new DataView(new ArrayBuffer(0)) }); }
+    },
+  };
+  const feedIn = (bytes) => {
+    const result = { data: new DataView(
+      Uint8Array.from(bytes).buffer) };
+    if (pendingIn) { const r = pendingIn; pendingIn = null; r(result); }
+    else inQueue.push(result);
+  };
+  const t = new F.WebUsbTransport(device,
+    (msg, cls) => logs.push([msg, cls]));
+  const got = [];
+  t.onSysex = (m) => got.push(m);
+  /* Reply packets split across two bulk reads (with a CC packet
+   * interleaved) reassemble into one SysEx. */
+  const reply = F.requestSysex(F.CMD.RESPONSE, [1, 0, 62, 0, 0]);
+  const packets = F.sysexToUsbMidiPackets(reply)
+    .flatMap((p) => [...p]);
+  feedIn([0x0B, 0xB0, 7, 100, ...packets.slice(0, 8)]);
+  await tick();
+  assert.equal(got.length, 0);
+  feedIn(packets.slice(8));
+  await tick();
+  assert.deepEqual(got, [reply]);
+  /* Send packetises onto the OUT endpoint. */
+  const ping = F.requestSysex(F.CMD.PING, []);
+  t.send(ping);
+  assert.deepEqual([...outWrites[0]],
+    F.sysexToUsbMidiPackets(ping).flatMap((p) => [...p]));
+  /* Write failure is logged, not thrown into the client. */
+  device.transferOut = () => Promise.reject(new Error('stall'));
+  t.send(ping);
+  await tick();
+  assert.ok(logs.some(([m, c]) =>
+    /WebUSB write failed: stall/.test(m) && c === 'err'));
+  /* Close releases + closes the device and stops the pump. */
+  t.close();
+  await tick(); await tick();
+  assert.deepEqual([released, closed], [1, 1]);
+  /* Read failure on a live transport is logged once. */
+  const dead = { transferIn: () => Promise.reject(new Error('gone')),
+                 transferOut: async () => {},
+                 releaseInterface: async () => {},
+                 close: async () => {} };
+  const logs2 = [];
+  const t2 = new F.WebUsbTransport(dead,
+    (msg, cls) => logs2.push([msg, cls]));
+  await tick();
+  assert.ok(logs2.some(([m, c]) =>
+    /WebUSB read stopped: gone/.test(m) && c === 'err'));
+  t2.close();
+});
+
+/* Headless DOM smoke: no jsdom/headless browser (the editor has
+ * zero dependencies and so do its tests). A minimal element stub
+ * is built from the ids actually present in the HTML, both
+ * scripts run against it, and the mock-connect flow is clicked
+ * through. This catches missing/renamed ids, duplicate ids,
+ * top-level UI crashes and a broken render/connect path; it does
+ * not check layout or real-browser APIs (WebMIDI/WebUSB are
+ * faked above, canvas/clipboard/share stay unexercised). */
+test('DOM smoke: scripts boot, ids unique, mock connect renders', async () => {
+  const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length, 'duplicate element ids');
+  const uiSrc = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  for (const m of uiSrc.matchAll(/\$\('([^']+)'\)/g))
+    assert.ok(ids.includes(m[1]), 'UI looks up missing id: ' + m[1]);
+
+  class El {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.children = []; this.parent = null;
+      this.listeners = new Map(); this.dataset = {};
+      this.style = {}; this.files = []; this.value = '';
+      this.checked = false; this.disabled = false;
+      this.hidden = false; this.textContent = '';
+      this.scrollTop = 0; this.scrollHeight = 0;
+      this._classes = new Set(); this._qs = {};
+      const classes = this._classes;
+      this.classList = {
+        toggle: (n, force) => {
+          if (force === undefined) force = !classes.has(n);
+          if (force) classes.add(n); else classes.delete(n);
+          return force;
+        },
+        add: (n) => classes.add(n),
+        remove: (n) => classes.delete(n),
+        contains: (n) => classes.has(n),
+      };
+    }
+    get className() { return [...this._classes].join(' '); }
+    set className(v) {
+      this._classes.clear();
+      for (const n of String(v).split(/\s+/).filter(Boolean))
+        this._classes.add(n);
+    }
+    set innerHTML(v) { this._html = v; if (!v) this.children = []; }
+    get innerHTML() { return this._html || ''; }
+    get firstChild() { return this.children[0] || null; }
+    get options() {
+      return this.children.filter((c) => c.tagName === 'OPTION');
+    }
+    appendChild(c) { c.parent = this; this.children.push(c); return c; }
+    append(...cs) { for (const c of cs) this.appendChild(c); }
+    removeChild(c) {
+      this.children = this.children.filter((x) => x !== c); return c;
+    }
+    addEventListener(t, fn) {
+      if (!this.listeners.has(t)) this.listeners.set(t, []);
+      this.listeners.get(t).push(fn);
+    }
+    dispatch(t, ev = {}) {
+      for (const fn of this.listeners.get(t) || []) fn(ev);
+    }
+    setAttribute(n, v) { this['attr_' + n] = v; }
+    getAttribute(n) { return this['attr_' + n]; }
+    querySelector(sel) {
+      if (!this._qs[sel]) this._qs[sel] = new El(sel);
+      return this._qs[sel];
+    }
+    getContext() {
+      return new Proxy({}, { get: () => () => {}, set: () => true });
+    }
+    click() { this.dispatch('click', {}); }
+  }
+  const byId = new Map(ids.map((id) => {
+    const el = new El('div'); el.id = id; return [id, el];
+  }));
+  const created = [];
+  const documentStub = {
+    activeElement: null,
+    addEventListener: () => {},
+    getElementById: (id) => byId.get(id) || null,
+    createElement: (tag) => {
+      const el = new El(tag); created.push(el); return el;
+    },
+    createTextNode: (text) => {
+      const el = new El('#text'); el.textContent = text; return el;
+    },
+    querySelectorAll: (selector) => {
+      const parts = selector.split(',').map((s) => s.trim());
+      return created.filter((el) => parts.some((part) => {
+        const m = part.match(/^#([\w-]+)\s+(\w+)$/);
+        if (!m || el.tagName !== m[2].toUpperCase()) return false;
+        for (let p = el.parent; p; p = p.parent)
+          if (p.id === m[1]) return true;
+        return false;
+      }));
+    },
+  };
+  const store = new Map();
+  const sandbox = {
+    document: documentStub,
+    navigator: {}, /* no WebMIDI/WebUSB: honest-note path */
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+    confirm: () => true,
+    prompt: () => null,
+    console,
+    setTimeout, clearTimeout,
+  };
+  const run = new Function(...Object.keys(sandbox),
+    coreSrc + '\n' + uiSrc);
+  run(...Object.values(sandbox));
+  const $id = (id) => byId.get(id);
+  /* Boot render: 80 preset buttons, chain blocks, ready log. */
+  assert.equal($id('preset-grid').children.length, F.PRESET_COUNT);
+  assert.equal($id('chain').children.length, F.BLOCKS.length);
+  assert.ok($id('log').children.some((l) =>
+    /FLIPSIDE editor ready/.test(l.textContent)));
+  assert.ok($id('log').children.some((l) =>
+    /no WebMIDI/.test(l.textContent)), 'honest no-WebMIDI note');
+  assert.equal($id('btn-refresh').disabled, true,
+               'device controls disabled before connect');
+  /* Click mock connect and let the async refresh settle. */
+  $id('btn-mock').click();
+  for (let i = 0; i < 200 &&
+       !/connected/.test($id('status').innerHTML); i++)
+    await new Promise((r) => setTimeout(r, 5));
+  assert.match($id('status').innerHTML, /connected/);
+  assert.match($id('status').innerHTML, /62 PIDs/);
+  assert.equal($id('now-slot').textContent, 'P01');
+  assert.equal($id('now-name').textContent, 'SUNDAY CLEAN');
+  assert.equal($id('btn-refresh').disabled, false);
+  assert.ok($id('preset-grid').children[0].classList
+    .contains('current'));
+  assert.ok($id('log').children.some((l) =>
+    /PING ok/.test(l.textContent)));
+  /* Disconnect returns to the honest not-connected state. */
+  $id('btn-disconnect').click();
+  assert.equal($id('btn-refresh').disabled, true);
+  assert.equal($id('now-slot').textContent, 'P--');
 });

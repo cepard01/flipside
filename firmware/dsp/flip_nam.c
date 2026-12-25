@@ -25,12 +25,6 @@
 #include "flip_tools.h" /* looper arena */
 #include <string.h>
 
-#ifdef FLIP_CHIP_JIELI
-#define FLIP_POOL __attribute__((section(".pool"), aligned(32)))
-#else
-#define FLIP_POOL
-#endif
-
 #define NAM_HIST_SAMPLES 6354u
 #define NAM_STAGE_OFFSET 65536u /* arena tail, clear of history */
 #define NAM_ACT_CLAMP 16383     /* Q11: +-8.0 (minus 1 LSB) */
@@ -66,7 +60,12 @@ typedef struct {
     uint8_t reserved[3];
 } nam_state_t;
 
-static FLIP_POOL int16_t nam_w[FLIP_NAM_WEIGHTS];
+/* Resident weights in plain .bss (72 KiB RAM window), not
+ * POOL: POOL capacity is 368,384 B and flip_fx + fb + loop_buf
+ * leave only ~320 B free, while cross .bss uses ~31 KiB of
+ * 72 KiB (QA audit 2026-12-25, docs/memory-map.md). The 37.2 KiB
+ * activation history still overlays the looper arena. */
+static int16_t nam_w[FLIP_NAM_WEIGHTS];
 static int8_t nam_exp[FLIP_NAM_GROUPS];
 static flip_nam_status_t nam_status;
 static volatile bool nam_dedicated_flag;

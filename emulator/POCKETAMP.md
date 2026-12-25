@@ -36,8 +36,10 @@ waiting on Pedro are listed at the end.
 - SARADC: volume pot ch 2, battery ch 9 (near-full default)
 - Flash 1 MiB, app area 0x4000..0xA5000, entry 0x02000120
 
-Per-peripheral grades (modeled / stored / UNVERIFIED / absent) and
-per-firmware results: [docs/pocketamp-fidelity.md](docs/pocketamp-fidelity.md).
+Per-peripheral fidelity (modeled / stored / UNVERIFIED / absent) is
+graded in [Limits / UNVERIFIED](#limits--unverified) below and in the
+continuation notes; the checks that pin it are the chip-* stages in
+[`../firmware/docs/test-matrix.md`](../firmware/docs/test-matrix.md).
 
 ## Quickstart (clean checkout)
 

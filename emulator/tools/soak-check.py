@@ -33,7 +33,10 @@ def combined_script(ms, ble):
     pins = ["PA3", "PH6", "PA1", "PH8", "PA0", "PH9"]
     t, i = 1500, 0
     while t < ms - 2000:
-        keys.append(f"{t}:{pins[i % len(pins)]}")
+        # Explicit 60 ms tap: a bare --keys tap is 150 ms, which
+        # PH8 (HOME) reads as a long-press in CHAIN (save dialog,
+        # navigation stalls; measured 2026-12-25).
+        keys.append(f"{t}-{t + 60}:{pins[i % len(pins)]}")
         if i % 3 == 0:
             keys.append(f"{t + 400}:enc0:{'+12' if i % 6 == 0 else '-12'}")
         if i % 4 == 0:

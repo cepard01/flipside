@@ -51,7 +51,7 @@ from scratch for this project (no stock/Onyx/Pendel code):
 ## Note detection for thirds
 
 Octave/fifth modes need no detection. Diatonic thirds reuse the
-tuner capture (2048-sample window, 1024-sample hop, analysis in
+tuner capture (1536-sample window, 1024-sample hop, analysis in
 the main loop, never in the ISR): while a third is active the
 capture runs even off the TUNER screen, and each confident
 result is handed to the DSP. Consequences, honestly:

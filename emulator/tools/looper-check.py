@@ -27,7 +27,10 @@ MS = 9000
 HALVES_FLOOR = 5800
 FRAMES_FLOOR = 30
 TAIL_PEAK_FLOOR = 500
-KEYS = ("800:PH8,1100:PH8,1400:PH8,1700:PH8,"
+# Explicit 60 ms HOME taps: a bare 150 ms tap reads as a HOME
+# long-press in CHAIN (save dialog) and navigation stalls there,
+# so the run never reached LOOPER (measured 2026-12-25).
+KEYS = ("800-860:PH8,1100-1160:PH8,1400-1460:PH8,1700-1760:PH8,"
         "2000:di:440,2300:PH6,3500:PH6,3800:PH6,5000:PH6,"
         "5300:di:0x0")
 SNAPS = [(1900, "looper-empty"), (5600, "looper-play")]

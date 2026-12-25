@@ -375,6 +375,181 @@ int main(void)
     step(0, 0);
     CHECK(flip_app_preset_dirty(), "chord with closed bank is safe");
 
+    /* Pedalboard mode (docs/pedalboard.md): pure logic, app
+     * stomp/assign/swap, editor payload, persistence in bank
+     * slot 122, panel entry, and switching stress. */
+    {
+        flip_pedalboard_t pb;
+        flip_pedalboard_default(&pb);
+        bool pure = flip_pedalboard_valid(&pb) &&
+            sizeof(pb) == 20 &&
+            pb.fs_slot[0] == FLIP_PEDAL_DRIVE &&
+            pb.fs_slot[3] == FLIP_PEDAL_REVERB;
+        flip_pedalboard_t bad = pb;
+        bad.slot_target[1] = bad.slot_target[0]; /* duplicate */
+        pure = pure && !flip_pedalboard_valid(&bad);
+        bad = pb; bad.fs_slot[0] = 16;
+        pure = pure && !flip_pedalboard_valid(&bad);
+        /* Swap: footswitch assignment follows the pedal. */
+        pure = pure && flip_pedalboard_swap(&pb, 2, 7) &&
+            pb.slot_target[7] == FLIP_PEDAL_DRIVE &&
+            pb.fs_slot[0] == 7 && flip_pedalboard_valid(&pb);
+        /* Geometry: 16 unique boxes inside 240x240. */
+        bool geom = true;
+        for (uint8_t i = 0; i < FLIP_PEDAL_SLOTS; i++) {
+            int x, y, w, h;
+            flip_pedalboard_rect(i, &x, &y, &w, &h);
+            if (x < 0 || y < 0 || x + w > 240 || y + h > 240)
+                geom = false;
+            for (uint8_t j = 0; j < i; j++) {
+                int x2, y2, w2, h2;
+                flip_pedalboard_rect(j, &x2, &y2, &w2, &h2);
+                if (x == x2 && y == y2) geom = false;
+            }
+        }
+        /* Every target stomps on/off; split extras open path B
+         * so the stomp is audible, never a dead LED. */
+        flip_fx_params_t fx;
+        memset(&fx, 0, sizeof(fx));
+        fx.split.eq_mid = 50;
+        bool tog = true;
+        for (uint8_t t = 0; t < FLIP_PEDAL_TARGET_COUNT; t++) {
+            bool was_on = flip_pedalboard_target_on(&fx, t);
+            tog = tog && flip_pedalboard_toggle(&fx, t) &&
+                flip_pedalboard_target_on(&fx, t) == !was_on &&
+                flip_pedalboard_target_audible(&fx, t) == !was_on;
+            tog = tog && flip_pedalboard_toggle(&fx, t) &&
+                flip_pedalboard_target_on(&fx, t) == was_on;
+        }
+        /* Model cycling wraps on existing model sets. */
+        fx.drive_model = FLIP_DRIVE_MODEL_COUNT - 1;
+        tog = tog && flip_pedalboard_cycle_model(&fx, FLIP_PEDAL_DRIVE) &&
+            fx.drive_model == 0 &&
+            !flip_pedalboard_cycle_model(&fx, FLIP_PEDAL_GATE);
+        fx.split.mod_model = 0; fx.split.mode = 0;
+        tog = tog && flip_pedalboard_cycle_model(&fx, FLIP_PEDAL_MOD_B) &&
+            fx.split.mod_model == FLIP_SPLIT_MOD_TREMOLO &&
+            fx.split.mode == 1;
+        CHECK(pure && geom && tog,
+              "pedalboard pure logic: valid/swap/geometry/toggle/model");
+
+        boot_fresh();
+        flip_emu_set_virtual_clock(true);
+        const flip_pedalboard_t *cfg = flip_app_pedalboard();
+        bool app_ok = flip_pedalboard_valid(cfg) &&
+            cfg->slot_target[2] == FLIP_PEDAL_DRIVE;
+        bool drive_before =
+            (flip_app_current_preset()->fx.enabled & FLIP_FX_DRIVE) != 0;
+        app_ok = app_ok && flip_app_pedalboard_stomp_fs(0) == 0 &&
+            ((flip_app_current_preset()->fx.enabled & FLIP_FX_DRIVE) != 0) ==
+                !drive_before && flip_app_preset_dirty();
+        app_ok = app_ok && flip_app_pedalboard_stomp(99) == -1 &&
+            flip_app_pedalboard_assign_fs(4, 0) == -1;
+        /* Assign + swap, save, reboot: layout survives (slot 122). */
+        app_ok = app_ok && flip_app_pedalboard_assign_fs(0, 6) == 0 &&
+            flip_app_pedalboard_swap(2, 6) == 0 &&
+            flip_app_pedalboard()->fs_slot[0] == 2 &&
+            flip_app_pedalboard_save() == 0;
+        reboot();
+        cfg = flip_app_pedalboard();
+        app_ok = app_ok && cfg->slot_target[6] == FLIP_PEDAL_DRIVE &&
+            cfg->slot_target[2] == FLIP_PEDAL_DELAY &&
+            cfg->fs_slot[0] == 2;
+        CHECK(app_ok, "pedalboard stomp/assign/swap persist slot 122");
+
+        /* Editor GET/SET_PEDALBOARD: layout, stomp subop, and a
+         * duplicate-target layout rejected whole. */
+        flip_proto_msg_t msg;
+        uint8_t rc = 0, out[64];
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = FLIP_CMD_GET_PEDALBOARD; msg.len = 0;
+        int n = flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        bool ed = n == 40 && rc == FLIP_CMD_RESPONSE &&
+            out[6] == FLIP_PEDAL_DRIVE && out[16] == 2;
+        msg.cmd = FLIP_CMD_SET_PEDALBOARD; msg.len = 3;
+        msg.payload[0] = 1; msg.payload[1] = 6; msg.payload[2] = 0;
+        bool drv_before =
+            (flip_app_current_preset()->fx.enabled & FLIP_FX_DRIVE) != 0;
+        n = flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        ed = ed && n == 40 &&
+            ((flip_app_current_preset()->fx.enabled & FLIP_FX_DRIVE) != 0) ==
+                !drv_before;
+        msg.len = 23; msg.payload[0] = 0;
+        memset(msg.payload + 3, 0, 20); /* all GATE: invalid */
+        n = flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        ed = ed && rc == FLIP_CMD_ERROR &&
+            flip_app_pedalboard()->slot_target[6] == FLIP_PEDAL_DRIVE;
+        CHECK(ed, "editor GET/SET_PEDALBOARD + invalid layout rejected");
+
+        /* Panel: HOME -> CHAIN, long PARA opens the board,
+         * encoder selects, PUSH stomps, PARA cycles model,
+         * L/R swaps, long PUSH assigns footswitch, HOME back. */
+        go_home();
+        tap(FLIP_BTN_HOME); /* CHAIN */
+        step(FLIP_BTN_PARA, 0);
+        flip_emu_advance_ms(700);
+        step(FLIP_BTN_PARA, 0);
+        step(0, 0);
+        bool panel = flip_app_ui_mode() == UI_PEDALBOARD;
+        step(0, 2); /* select slot 2 (DELAY after swap above) */
+        panel = panel && flip_app_ui_stub()->pedal_sel == 2;
+        bool dly_on =
+            (flip_app_current_preset()->fx.enabled & FLIP_FX_DELAY) != 0;
+        tap(FLIP_BTN_PUSH); /* stomp (deferred to release) */
+        panel = panel &&
+            ((flip_app_current_preset()->fx.enabled & FLIP_FX_DELAY) != 0) ==
+                !dly_on;
+        uint8_t dly_model = flip_app_current_preset()->fx.delay_model;
+        tap(FLIP_BTN_PARA); /* cycle delay model */
+        panel = panel &&
+            flip_app_current_preset()->fx.delay_model ==
+                (uint8_t)((dly_model + 1u) % FLIP_DELAY_MODEL_COUNT);
+        tap(FLIP_BTN_RIGHT); /* swap slot 2 <-> 3, cursor follows */
+        panel = panel && flip_app_ui_stub()->pedal_sel == 3 &&
+            flip_app_pedalboard()->slot_target[3] == FLIP_PEDAL_DELAY;
+        step(FLIP_BTN_PUSH, 0);
+        flip_emu_advance_ms(700);
+        step(FLIP_BTN_PUSH, 0);
+        step(0, 0);
+        panel = panel && flip_app_pedalboard()->fs_slot[0] == 3;
+        tap(FLIP_BTN_HOME); /* sub-screen: back to CHAIN */
+        panel = panel && flip_app_ui_mode() == UI_CHAIN;
+        CHECK(panel, "panel pedalboard: entry/stomp/model/swap/assign");
+
+        /* Switching stress: 20000 double-stomps across all
+         * slots (each pair is its own inverse) plus footswitch
+         * stomps and audio blocks; layout stays a valid
+         * permutation and a final double-stomp of every slot
+         * changes nothing. */
+        uint32_t rng = 0x9E3779B9u;
+        static int16_t in_l[FLIP_BLOCK_SIZE], in_r[FLIP_BLOCK_SIZE];
+        static int16_t out_l[FLIP_BLOCK_SIZE], out_r[FLIP_BLOCK_SIZE];
+        for (uint32_t i = 0; i < FLIP_BLOCK_SIZE; i++)
+            in_l[i] = in_r[i] = (int16_t)(i * 97 - 1500);
+        for (int i = 0; i < 20000; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            uint8_t slot = (uint8_t)((rng >> 24) & 15u);
+            (void)flip_app_pedalboard_stomp(slot);
+            (void)flip_app_pedalboard_stomp(slot); /* inverse */
+            if ((i & 0x3FF) == 0)
+                (void)flip_app_pedalboard_stomp_fs(
+                    (uint8_t)((rng >> 20) & 3u));
+            if (i % 100 == 0)
+                flip_app_process_block(in_l, in_r, out_l, out_r,
+                                       FLIP_BLOCK_SIZE);
+        }
+        bool stress = flip_pedalboard_valid(flip_app_pedalboard());
+        flip_fx_params_t mid = flip_app_current_preset()->fx;
+        for (uint8_t slot = 0; slot < FLIP_PEDAL_SLOTS; slot++) {
+            (void)flip_app_pedalboard_stomp(slot);
+            (void)flip_app_pedalboard_stomp(slot);
+        }
+        stress = stress &&
+            memcmp(&mid, &flip_app_current_preset()->fx,
+                   sizeof(mid)) == 0;
+        CHECK(stress, "pedalboard switching stress 20k stomps + audio");
+    }
+
     flip_emu_set_flash_persistent(false);
     flip_hal_deinit();
     printf(failures ? "RESULT: %d FAILURES\n"

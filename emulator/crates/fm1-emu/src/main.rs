@@ -910,10 +910,11 @@ fn main() -> ExitCode {
             if blocks {
                 // the block runner does not count interrupts or ISR time per instruction
                 println!(
-                    "time {} ms, {} audio halves ({} samples)",
+                    "time {} ms, {} audio halves ({} samples), {} starved",
                     soc.periph.ms(),
                     soc.periph.audio_halves,
-                    soc.periph.audio.len() / 2
+                    soc.periph.audio.len() / 2,
+                    soc.refill.starved
                 );
                 println!(
                     "cpu1: {} instructions, {} cycles skipped as idle",
@@ -928,11 +929,12 @@ fn main() -> ExitCode {
                     (busy[1] + busy[2]) as f64 / (soc.periph.ms().max(1) as f64 / 1000.0) / 1e6
                 );
                 println!(
-                    "time {} ms, {} interrupts, {} audio halves ({} samples)",
+                    "time {} ms, {} interrupts, {} audio halves ({} samples), {} starved",
                     soc.periph.ms(),
                     irq_count,
                     soc.periph.audio_halves,
-                    soc.periph.audio.len() / 2
+                    soc.periph.audio.len() / 2,
+                    soc.refill.starved
                 );
                 let mut by: Vec<_> = irq_by.iter().collect();
                 by.sort_by(|a, b| b.1.cmp(a.1));

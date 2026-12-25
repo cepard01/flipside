@@ -18,6 +18,7 @@
 #include "flip_keys.h"
 #include "flip_telemetry.h"
 #include "flip_nam.h"
+#include "flip_version.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -118,12 +119,14 @@ static bool bank_open = false;
 /* Reserved bank slots for global (non-preset) records. The app
  * exposes presets 0..79 of the 128-slot journal; NAM capture
  * library = 6 captures x 6 records at 80..91 + 96..119, meta
- * (active capture) at 120, 121..122 spare (below), 92 = looper
+ * (active capture) at 120, 121 = install choice, 122 =
+ * pedalboard layout, 92 = looper
  * config/metadata, 93 = drums, 94 = KEYS config, 95 =
  * boot/safe-mode record, 123 = user cab IR, 124 = BLE bonds
  * (flip_ble_bond.h, not in backup), 125 = footswitch,
  * 126 = global EQ, 127 = setlist. */
 #define FLIP_BANK_SLOT_INSTALL 121u
+#define FLIP_BANK_SLOT_PEDALBOARD 122u
 #define FLIP_BANK_SLOT_NAM_META 120u
 #define FLIP_BANK_SLOT_LOOPER 92u
 #define FLIP_BANK_SLOT_DRUM 93u
@@ -134,6 +137,12 @@ static bool bank_open = false;
 #define FLIP_BANK_SLOT_GLOBAL_EQ 126u
 #define FLIP_BANK_SLOT_SETLIST 127u
 static flip_footswitch_t footswitch_cfg;
+/* Pedalboard layout (flip_pedalboard.h): 20 B global config,
+ * bank slot 122, debounced save like global EQ/setlist. */
+static flip_pedalboard_t pedalboard_cfg;
+static bool pedal_save_pending = false;
+static uint32_t pedal_save_deadline_ms = 0;
+static uint8_t pedal_fs_next = 0; /* long-PUSH assign rotation */
 static bool fs_save_pending = false;
 static uint32_t fs_save_deadline_ms = 0;
 static bool master_mute = false; /* runtime footswitch MUTE */
@@ -782,6 +791,7 @@ static void morph_apply_live(bool preset_switch)
                                flip_morph_permille(&morph),
                                &morph_cfg, &morph_live);
     morph.applied_q16 = morph.smooth_q16;
+    morph.apply_wait = 0; /* rate-limit spacing from this apply */
     if (preset_switch)
         flip_fx_preset_switch(&flip_fx, &morph_live);
     else
@@ -950,6 +960,34 @@ void flip_app_morph_config_reset(void)
         preset_dirty = true;
     morph_cfg = def;
     morph_apply_live(false);
+}
+
+/* Pedalboard stomp/model (flip_pedalboard.h): edits side A
+ * like every panel edit, heard through morph, dirty. */
+int flip_app_pedalboard_stomp(uint8_t slot)
+{
+    if (slot >= FLIP_PEDAL_SLOTS) return -1;
+    if (flip_pedalboard_toggle(&current_preset.fx,
+                               pedalboard_cfg.slot_target[slot])) {
+        preset_dirty = true;
+        morph_apply_live(false);
+    }
+    return 0;
+}
+int flip_app_pedalboard_stomp_fs(uint8_t sw)
+{
+    if (sw >= FLIP_PEDAL_FS_COUNT) return -1;
+    return flip_app_pedalboard_stomp(pedalboard_cfg.fs_slot[sw]);
+}
+int flip_app_pedalboard_cycle_model(uint8_t slot)
+{
+    if (slot >= FLIP_PEDAL_SLOTS) return -1;
+    if (flip_pedalboard_cycle_model(
+            &current_preset.fx, pedalboard_cfg.slot_target[slot])) {
+        preset_dirty = true;
+        morph_apply_live(false);
+    }
+    return 0;
 }
 
 int flip_app_scene_select(uint8_t scene)
@@ -1270,6 +1308,92 @@ static bool setlist_parse(const uint8_t *buf, uint8_t *count,
     memcpy(entries, buf + 8, c);
     return true;
 }
+/* Pedalboard record in bank slot 122 (the last spare):
+ * "FLPB" | ver=1 | slot_target[16] | fs_slot[4] |
+ * crc32(first 25) LE | zeros. Absent/corrupt/invalid ->
+ * default board. Not in backup v3 (124 kinds frozen): the
+ * layout is re-creatable in seconds on device/editor and
+ * adding a kind would renumber nothing but break the v3
+ * record count every shipped editor validates. */
+static void pedalboard_serialize(uint8_t *buf)
+{
+    memset(buf, 0, FLIP_PRESET_SERIAL_SIZE);
+    memcpy(buf, "FLPB", 4);
+    buf[4] = 1;
+    memcpy(buf + 5, pedalboard_cfg.slot_target, FLIP_PEDAL_SLOTS);
+    memcpy(buf + 21, pedalboard_cfg.fs_slot, FLIP_PEDAL_FS_COUNT);
+    rec_put32(buf + 25, flip_crc32(buf, 25));
+}
+static bool pedalboard_parse(const uint8_t *buf,
+                             flip_pedalboard_t *cfg)
+{
+    if (memcmp(buf, "FLPB", 4) != 0 || buf[4] != 1) return false;
+    if (flip_crc32(buf, 25) != rec_get32(buf + 25)) return false;
+    memcpy(cfg->slot_target, buf + 5, FLIP_PEDAL_SLOTS);
+    memcpy(cfg->fs_slot, buf + 21, FLIP_PEDAL_FS_COUNT);
+    return flip_pedalboard_valid(cfg);
+}
+static void pedalboard_load(void)
+{
+    flip_pedalboard_default(&pedalboard_cfg);
+    flip_pedalboard_t cfg;
+    if (bank_open &&
+        flip_bank_read(&bank, FLIP_BANK_SLOT_PEDALBOARD, serial_buf,
+                       sizeof(serial_buf)) ==
+            FLIP_PRESET_SERIAL_SIZE &&
+        pedalboard_parse(serial_buf, &cfg))
+        pedalboard_cfg = cfg;
+    pedal_save_pending = false;
+    pedal_fs_next = 0;
+}
+int flip_app_pedalboard_save(void)
+{
+    if (!bank_open) return -1;
+    pedalboard_serialize(serial_buf);
+    if (flip_bank_write(&bank, FLIP_BANK_SLOT_PEDALBOARD,
+                        serial_buf, sizeof(serial_buf)) != 0)
+        return -1;
+    pedal_save_pending = false;
+    return 0;
+}
+static void pedalboard_schedule_save(void)
+{
+    pedal_save_pending = true;
+    pedal_save_deadline_ms = flip_hal_ms() + 2000u;
+}
+const flip_pedalboard_t *flip_app_pedalboard(void)
+{ return &pedalboard_cfg; }
+int flip_app_pedalboard_set(const flip_pedalboard_t *cfg,
+                            bool save_now)
+{
+    if (!flip_pedalboard_valid(cfg)) return -1;
+    if (memcmp(cfg, &pedalboard_cfg, sizeof(*cfg)) == 0)
+        return 0;
+    pedalboard_cfg = *cfg;
+    if (save_now) (void)flip_app_pedalboard_save();
+    else pedalboard_schedule_save();
+    return 0;
+}
+int flip_app_pedalboard_assign_fs(uint8_t sw, uint8_t slot)
+{
+    if (sw >= FLIP_PEDAL_FS_COUNT || slot >= FLIP_PEDAL_SLOTS)
+        return -1;
+    if (pedalboard_cfg.fs_slot[sw] == slot) return 0;
+    pedalboard_cfg.fs_slot[sw] = slot;
+    pedalboard_schedule_save();
+    return 0;
+}
+int flip_app_pedalboard_swap(uint8_t a, uint8_t b)
+{
+    flip_pedalboard_t cfg = pedalboard_cfg;
+    if (!flip_pedalboard_swap(&cfg, a, b)) return -1;
+    return flip_app_pedalboard_set(&cfg, false);
+}
+void flip_app_pedalboard_show(bool show)
+{
+    ui_mode = show ? UI_PEDALBOARD : UI_CHAIN;
+    if (!show) ui_stub.chain_move = false;
+}
 /* Footswitch record in reserved bank slot 125: "FLFS" | ver |
  * action[4] | expr_cc | expr_pid u16 LE | hold_action[4] |
  * expr_min | expr_max | expr_curve | morph_cc |
@@ -1464,7 +1588,8 @@ const char *flip_app_footswitch_action_name(uint8_t action)
         "DRUM PAT", "PITCH", "PITCH MODE", "KEYS ARP",
         "KEYS TIMBRE", "AUTO LFO", "AUTO ENV", "FREEZE",
         "MOMENT MOD", "MOMENT DRV", "RELIEVE", "WHAMMY",
-        "KEYS MODE"
+        "KEYS MODE", "STOMP A", "STOMP B", "STOMP C",
+        "STOMP D", "BOARD"
     };
     return action < FLIP_FS_ACTION_COUNT ? names[action] : "?";
 }
@@ -2574,6 +2699,7 @@ void flip_app_init(void)
     if (!safemode.safe) ir_load(); /* user IR (slot 123) */
     global_eq_load();
     setlist_load();
+    pedalboard_load(); /* slot 122; default board if absent */
     flip_tools_init();
     flip_keys_init();
     flip_nam_init();
@@ -3209,6 +3335,14 @@ static void footswitch_action(uint8_t action)
     case FLIP_FS_KEYS_NEXT: flip_app_keys_next_timbre(); break;
     case FLIP_FS_KEYS_MODE:
         flip_app_keys_set_dedicated(!keys_dedicated);
+        break;
+    case FLIP_FS_STOMP_A: case FLIP_FS_STOMP_B:
+    case FLIP_FS_STOMP_C: case FLIP_FS_STOMP_D:
+        (void)flip_app_pedalboard_stomp_fs(
+            (uint8_t)(action - FLIP_FS_STOMP_A));
+        break;
+    case FLIP_FS_PEDALBOARD:
+        flip_app_pedalboard_show(ui_mode != UI_PEDALBOARD);
         break;
     case FLIP_FS_AUTO_LFO: flip_app_auto_lfo_toggle(); break;
     case FLIP_FS_AUTO_ENV: flip_app_auto_env_toggle(); break;
@@ -4185,6 +4319,22 @@ static int keys_status_payload(uint8_t *out, uint32_t out_cap)
 /* Footswitch editor payload (51 B current, flip_proto.h):
  * legacy 19 B prefix + double_action[4] + switch_cc[4] +
  * learn 8 x (cc, pid u16 LE). */
+/* GET_PEDALBOARD payload (40 B, flip_app.h): layout + heard
+ * LED masks (morph-live) + per-slot model IDs. */
+static int pedalboard_payload(uint8_t *out, uint32_t out_cap)
+{
+    if (out_cap < 40) return -1;
+    memcpy(out, pedalboard_cfg.slot_target, FLIP_PEDAL_SLOTS);
+    memcpy(out + 16, pedalboard_cfg.fs_slot, FLIP_PEDAL_FS_COUNT);
+    put_u16le(out + 20,
+              flip_pedalboard_on_mask(&pedalboard_cfg, &morph_live));
+    put_u16le(out + 22, flip_pedalboard_audible_mask(
+                            &pedalboard_cfg, &morph_live));
+    for (int i = 0; i < FLIP_PEDAL_SLOTS; i++)
+        out[24 + i] = flip_pedalboard_model_id(
+            &current_preset.fx, pedalboard_cfg.slot_target[i]);
+    return 40;
+}
 static int footswitch_payload(uint8_t *out)
 {
     memcpy(out, footswitch_cfg.action, FLIP_FOOTSWITCH_COUNT);
@@ -4394,6 +4544,40 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
         out[2] = FLIP_FACTORY_PRESET_SET_VERSION;
         out[3] = flip_app_stored_preset_count();
         return 4;
+    }
+    case FLIP_CMD_GET_PEDALBOARD:
+        return pedalboard_payload(out, out_cap);
+    case FLIP_CMD_SET_PEDALBOARD: {
+        if (msg->len < 3) break;
+        uint8_t subop = msg->payload[0], a = msg->payload[1],
+                b = msg->payload[2];
+        bool ok = true;
+        switch (subop) {
+        case 0: { /* whole layout, saves at once */
+            if (msg->len < 23) { ok = false; break; }
+            flip_pedalboard_t cfg;
+            memcpy(cfg.slot_target, msg->payload + 3,
+                   FLIP_PEDAL_SLOTS);
+            memcpy(cfg.fs_slot, msg->payload + 19,
+                   FLIP_PEDAL_FS_COUNT);
+            ok = flip_app_pedalboard_set(&cfg, true) == 0;
+            break;
+        }
+        case 1: ok = flip_app_pedalboard_stomp(a) == 0; break;
+        case 2:
+            ok = flip_app_pedalboard_assign_fs(a, b) == 0;
+            if (ok) (void)flip_app_pedalboard_save();
+            break;
+        case 3:
+            ok = flip_app_pedalboard_swap(a, b) == 0;
+            if (ok) (void)flip_app_pedalboard_save();
+            break;
+        case 4: ok = flip_app_pedalboard_cycle_model(a) == 0; break;
+        case 5: flip_app_pedalboard_show(a != 0); break;
+        default: ok = false; break;
+        }
+        if (!ok) break;
+        return pedalboard_payload(out, out_cap);
     }
     case FLIP_CMD_GET_MORPH:
         return morph_status_payload(out, out_cap);
@@ -4962,7 +5146,8 @@ static const char *mod_model_name(uint8_t m)
 {
     static const char *names[FLIP_MOD_MODEL_COUNT] = {
         "CHORUS", "PHASER", "TREMOLO", "FLANGER",
-        "VIBRATO", "ROTARY", "AUTO-WAH", "DOUBLER", "OBI WAH"
+        "VIBRATO", "ROTARY", "AUTO-WAH", "DOUBLER", "OBI WAH",
+        "RING MOD", "BITCRUSHER", "SLICER", "LO-FI RADIO"
     };
     return names[m < FLIP_MOD_MODEL_COUNT ? m : 0];
 }
@@ -5440,7 +5625,7 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
     if ((pressed & FLIP_BTN_PUSH) && encoder_delta == 0 &&
         (ui_mode == UI_HOME || ui_mode == UI_STAGE ||
          ui_mode == UI_CHAIN || ui_mode == UI_SETLIST ||
-         ui_mode == UI_SCENE)) {
+         ui_mode == UI_SCENE || ui_mode == UI_PEDALBOARD)) {
         push_deferred = true; push_long_fired = false;
         push_down_ms = now_ms;
         pressed &= ~FLIP_BTN_PUSH;
@@ -5474,6 +5659,14 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
         } else if (ui_mode == UI_SCENE) {
             /* Long PUSH in SCENE: capture side A into morph B. */
             flip_app_morph_capture_b();
+        } else if (ui_mode == UI_PEDALBOARD) {
+            /* Long PUSH: assign selected pedal to the next
+             * footswitch in rotation A->B->C->D (footer shows
+             * the A-D tags on their pedals). */
+            (void)flip_app_pedalboard_assign_fs(
+                pedal_fs_next, ui_stub.pedal_sel);
+            pedal_fs_next = (uint8_t)((pedal_fs_next + 1u) &
+                                      (FLIP_PEDAL_FS_COUNT - 1u));
         } else {
         memcpy(rename_buf, current_preset.name, FLIP_PRESET_NAME_LEN);
         memcpy(rename_orig, current_preset.name, FLIP_PRESET_NAME_LEN);
@@ -5493,7 +5686,8 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
         if (!push_long_fired) pressed |= FLIP_BTN_PUSH;
     }
     if ((pressed & FLIP_BTN_PARA) && encoder_delta == 0 &&
-        ui_mode == UI_SCENE) {
+        (ui_mode == UI_SCENE || ui_mode == UI_CHAIN ||
+         ui_mode == UI_PEDALBOARD)) {
         para_deferred = true; para_long_fired = false;
         para_down_ms = now_ms;
         pressed &= ~FLIP_BTN_PARA;
@@ -5501,7 +5695,10 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
     if (para_deferred && (buttons & FLIP_BTN_PARA) &&
         !para_long_fired && now_ms - para_down_ms >= FLIP_LONG_MS) {
         para_long_fired = true;
-        flip_app_morph_set_auto(morph.mode != FLIP_MORPH_AUTO);
+        if (ui_mode == UI_SCENE)
+            flip_app_morph_set_auto(morph.mode != FLIP_MORPH_AUTO);
+        else /* CHAIN <-> PEDALBOARD: two views of one chain */
+            flip_app_pedalboard_show(ui_mode == UI_CHAIN);
     }
     if (para_deferred && !(buttons & FLIP_BTN_PARA)) {
         para_deferred = false;
@@ -5522,7 +5719,8 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
     bool chord_suppress = false;
     if (!chord) {
         save_chord_latched = false;
-    } else if (ui_mode == UI_CHAIN || ui_mode == UI_PARAM) {
+    } else if (ui_mode == UI_CHAIN || ui_mode == UI_PARAM ||
+               ui_mode == UI_PEDALBOARD) {
         chord_suppress = true;
         if (!save_chord_latched) {
             save_chord_latched = true;
@@ -5573,6 +5771,7 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             UI_KEYS,     /* PITCH */
             UI_AUTO,     /* KEYS */
             UI_SETTINGS, /* AUTO */
+            UI_CHAIN,    /* PEDALBOARD (sub-screen of CHAIN) */
         };
         ui_mode_t prev = ui_mode;
         ui_mode = cycle_next[ui_mode];
@@ -5609,6 +5808,9 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             break;
         }
         case UI_PARAM: ui_mode = UI_CHAIN; break;
+        case UI_PEDALBOARD: /* PUSH stomps the selected pedal */
+            (void)flip_app_pedalboard_stomp(ui_stub.pedal_sel);
+            break;
         case UI_PRESETS:
             request_preset(ui_stub.presets_sel);
             break;
@@ -5743,6 +5945,14 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             case UI_MODEL:
                 toggle_block(model_block); /* mockup L/R on/off */
                 break;
+            case UI_PEDALBOARD: { /* L/R swaps pedal with neighbour */
+                uint8_t to = (uint8_t)((ui_stub.pedal_sel + lr +
+                                        FLIP_PEDAL_SLOTS) %
+                                       FLIP_PEDAL_SLOTS);
+                (void)flip_app_pedalboard_swap(ui_stub.pedal_sel, to);
+                ui_stub.pedal_sel = to;
+                break;
+            }
             case UI_METRO:
                 /* L/R selects the edited row (BPM / DRUMS /
                  * LEVEL / SWING / FILL, like LOOPER chips);
@@ -5825,7 +6035,10 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
             }
         }
         if (pressed & FLIP_BTN_PARA) {
-            if (ui_mode == UI_CHAIN)
+            if (ui_mode == UI_PEDALBOARD)
+                (void)flip_app_pedalboard_cycle_model(
+                    ui_stub.pedal_sel);
+            else if (ui_mode == UI_CHAIN)
                 open_model(chain_row_module(ui_stub.chain_sel));
             else if (ui_mode == UI_MODEL)
                 open_model((uint8_t)((model_block + 1u) % 8u));
@@ -6219,6 +6432,14 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
                 st->output_gain_pct);
             break;
         }
+        case UI_PEDALBOARD: { /* encoder selects the pedal */
+            int sel = (int)ui_stub.pedal_sel +
+                      (int)clamp_delta(encoder_delta);
+            sel %= FLIP_PEDAL_SLOTS;
+            if (sel < 0) sel += FLIP_PEDAL_SLOTS;
+            ui_stub.pedal_sel = (uint8_t)sel;
+            break;
+        }
         case UI_TUNER: break; /* shell: nothing to edit */
         default: flip_app_edit_param(encoder_delta); break;
         }
@@ -6516,7 +6737,7 @@ static const char *ui_mode_label(ui_mode_t m)
         "LOOPER", "SCENE", "SETTINGS", "STAGE", "PRESETS",
         "MODEL", "RENAME", "GLOBAL EQ", "SETLIST",
         "CONNECT", "SYSTEM", "NAM", "MORPH", "PITCH", "KEYS",
-        "AUTO"
+        "AUTO", "PEDALBOARD"
     };
     return labels[m];
 }
@@ -6572,6 +6793,10 @@ static void render_statusbar(void)
         const flip_nam_status_t *st = flip_nam_status();
         in_pct = (uint32_t)st->peak_in * 100u / 32768u;
         out_pct = (uint32_t)st->peak_out * 100u / 32768u;
+        snprintf(alerts, sizeof(alerts), "NAM");
+    } else if (flip_nam_inchain()) {
+        /* In-chain lite sounding: same NAM alert, peaks stay
+         * the FX chain's (NAM feeds it, tails still run). */
         snprintf(alerts, sizeof(alerts), "NAM");
     }
     if (flip_looper_state() == FLIP_LOOP_REC ||
@@ -6669,7 +6894,7 @@ static void render_header(void)
             "", "PRESET NAME", "5-BAND", "ORDERED",
             "BLE / FOOTSWITCH", "ABOUT", "A2-LITE DEDICATED",
             "PER-BLOCK", "HARMONIZER", "FM SYNTH + ARP",
-            "LFO + ENVELOPE"
+            "LFO + ENVELOPE", "16 STOMP"
         };
         const char *title = ui_mode_label(ui_mode);
         const char *sub = subs[ui_mode];
@@ -6742,6 +6967,93 @@ static void render_footer(const char *left, const char *right)
     int base = ui_cap_baseline(&FONT_ARCH500_9, FB_H - 26, 20);
     hint_group(20, base, left);
     hint_group(FB_W - 20 - hint_group_w(right), base, right);
+}
+
+/* NAM in-chain explicit UI: the DSP skips DRIVE (module 2) and
+ * AMP (module 3) while in-chain lite sounds (flip_fx nam_insert).
+ * The capture itself must be visible in the chain, so the first
+ * DRIVE/AMP position in preset order renders as an active NAM
+ * block (capture name underneath); the other position stays
+ * grey/faint with an amber edge -- never red (mockup token rule).
+ * Preset state is untouched: edits still land and are heard
+ * again when in-chain switches off. */
+static bool nam_inchain_block(uint8_t mod)
+{
+    return flip_nam_inchain() && (mod == 2 || mod == 3);
+}
+/* Module whose chain position the NAM block occupies: the first
+ * of DRIVE/AMP in preset order (0xFF when not in-chain). */
+static uint8_t nam_shown_module(void)
+{
+    if (!flip_nam_inchain()) return 0xFFu;
+    uint8_t order[8];
+    chain_order(order);
+    for (int i = 0; i < 8; i++)
+        if (order[i] == 2 || order[i] == 3) return order[i];
+    return 0xFFu;
+}
+static bool nam_shown_block(uint8_t mod)
+{
+    return mod == nam_shown_module();
+}
+static bool nam_ghost_block(uint8_t mod)
+{
+    return nam_inchain_block(mod) && !nam_shown_block(mod);
+}
+/* Capture label for the NAM block's model line. */
+static const char *nam_capture_label(char *buf, size_t cap)
+{
+    const flip_nam_status_t *st = flip_nam_status();
+    if (st->loaded && st->name[0])
+        snprintf(buf, cap, "%s", st->name);
+    else
+        snprintf(buf, cap, "A2-LITE");
+    return buf;
+}
+/* Encoder/PARA cursor sits on a DRIVE/AMP block in this screen. */
+static bool nam_inchain_focused(void)
+{
+    if (!flip_nam_inchain()) return false;
+    switch (ui_mode) {
+    case UI_HOME: case UI_STAGE: case UI_CHAIN:
+        /* The NAM block itself needs no warning; only the
+         * remaining ghost DRIVE/AMP position does. */
+        return nam_ghost_block(
+            chain_row_module(ui_stub.chain_sel));
+    case UI_PEDALBOARD: {
+        /* Ghost pedal = second DRIVE/AMP slot in board order;
+         * the first one renders as the NAM pedal. */
+        int seen = 0;
+        for (int slot = 0; slot < FLIP_PEDAL_SLOTS; slot++) {
+            uint8_t t = pedalboard_cfg.slot_target[slot];
+            if (t != FLIP_PEDAL_DRIVE && t != FLIP_PEDAL_AMP)
+                continue;
+            if (++seen == 2)
+                return (int)(ui_stub.pedal_sel & 15u) == slot;
+        }
+        return false;
+    }
+    case UI_MODEL:
+        return model_block == 2 || model_block == 3;
+    default:
+        return false;
+    }
+}
+/* Bottom popup pill, persistent while the cursor stays on the
+ * ghost DRIVE/AMP block (unlike the timed hint pill, no deadline):
+ * drawn after the screen body in flip_app_render_ui, so it
+ * replaces the hint pill in the same rect while focused. */
+static void render_nam_inchain_popup(void)
+{
+    if (!nam_inchain_focused()) return;
+    static const char msg[] =
+        "NAM IN-CHAIN - DRIVE/AMP unavailable";
+    ui_rrect(12, FB_H - 26, FB_W - 24, 20, 4, UI_COL_FOOTER);
+    ui_rrect_outline(12, FB_H - 26, FB_W - 24, 20, 4, UI_COL_AMBER);
+    int w = ui_text_w(&FONT_ARCH500_9, msg, 0);
+    ui_text((FB_W - w) / 2,
+            ui_cap_baseline(&FONT_ARCH500_9, FB_H - 26, 20),
+            &FONT_ARCH500_9, msg, UI_COL_AMBER, 0);
 }
 
 /* Meters (mockup): 3px teal tracks, dB readout, CLIP label+LED. */
@@ -6824,6 +7136,10 @@ static void render_home(void)
                 preset->fx.mod_model == FLIP_MOD_FLANGER ? "FLANGE" :
                 preset->fx.mod_model == FLIP_MOD_VIBRATO ? "VIBRA" :
                 preset->fx.mod_model == FLIP_MOD_AUTO_WAH ? "WAH" :
+                preset->fx.mod_model == FLIP_MOD_RING_MOD ? "RING" :
+                preset->fx.mod_model == FLIP_MOD_BITCRUSHER ? "CRUSH" :
+                preset->fx.mod_model == FLIP_MOD_SLICER ? "SLICE" :
+                preset->fx.mod_model == FLIP_MOD_LOFI_RADIO ? "LO-FI" :
                 mod_model_name(preset->fx.mod_model);
     {   /* HOME block is 38px inner: short cab labels only. */
         static const char *cab_short[FLIP_CAB_MODEL_COUNT] = {
@@ -6860,22 +7176,43 @@ static void render_home(void)
             int x = 34 + col * 51;
             bool on = (preset->fx.enabled & fx_ind[mod].bit) != 0;
             bool sel = chain_row_module(ui_stub.chain_sel) == mod;
-            ui_rrect(x, y, 41, 36, 4, UI_COL_PANEL);
+            /* NAM in-chain: first DRIVE/AMP position is the
+             * active NAM block; the other is ghosted (no panel
+             * fill, grey text) with an amber edge. The cyan
+             * inner outline still marks the encoder cursor. */
+            bool nam_shown = nam_shown_block(mod);
+            bool nam_off = nam_ghost_block(mod);
+            if (nam_shown) on = true;
+            ui_rrect(x, y, 41, 36, 4,
+                     nam_off ? UI_COL_BG : UI_COL_PANEL);
             ui_rrect_outline(x, y, 41, 36, 4,
+                             nam_off ? UI_COL_AMBER :
                              sel ? UI_COL_CYAN : UI_COL_LINE);
             if (sel) ui_rrect_outline(x + 1, y + 1, 39, 34, 3,
                                       UI_COL_CYAN);
-            ui_rect(x + 1, y + 5, 2, 26, on ? UI_COL_TEAL : UI_COL_EDGE);
-            const char *label = fx_ind[mod].label;
+            ui_rect(x + 1, y + 5, 2, 26,
+                    nam_off ? UI_COL_AMBER :
+                    on ? UI_COL_TEAL : UI_COL_EDGE);
+            const char *label = nam_shown ? "NAM" : fx_ind[mod].label;
             /* One weight down from variant C (Pedro: too thick);
              * gamma levels kept, so stems stay visible at 9/10px.
              * Tracking 0: measured width == drawn width, centered. */
             int lw = ui_text_w(&FONT_ARCH500_10, label, 0);
             ui_text(x + (41 - lw) / 2, y + 16, &FONT_ARCH500_10, label,
+                    nam_off ? UI_COL_DIM :
                     sel ? UI_COL_CYAN : on ? UI_COL_INK : UI_COL_DIM, 0);
-            int mw = ui_text_w(&FONT_ARCH500_9, models[mod], 0);
+            char cap_buf[16];
+            const char *model = nam_shown
+                ? nam_capture_label(cap_buf, sizeof(cap_buf))
+                : models[mod];
+            int mw = ui_text_w(&FONT_ARCH500_9, model, 0);
+            while (mw > 38 && cap_buf[0] && nam_shown) {
+                cap_buf[strlen(cap_buf) - 1] = '\0';
+                mw = ui_text_w(&FONT_ARCH500_9, cap_buf, 0);
+            }
             ui_text(x + 3 + (38 - mw) / 2, y + 27, &FONT_ARCH500_9, /* clear of teal edge */
-                    models[mod],
+                    model,
+                    nam_off ? UI_COL_FAINT :
                     sel ? UI_COL_INK : on ? UI_COL_DIM : UI_COL_DIM, 0);
             if (col < 3) {
                 const char *arrow = row == 0 ? "\xE2\x80\xBA" : "\xE2\x80\xB9";
@@ -6907,18 +7244,25 @@ static void render_home(void)
     ui_rect(12, 165, FB_W - 24, 1, UI_COL_LINE);
     int bx = 12;
     int pbase = ui_cap_baseline(&FONT_ARCH500_9, 141, 24);
+    /* A DRIVE/AMP param is not heard while NAM in-chain sounds:
+     * grey the card like the block (value itself stays editable). */
+    bool nam_off = nam_inchain_block(param_module(selected_param));
     ui_text(bx, pbase, &FONT_ARCH500_9,
-            param_block_name[selected_param], UI_COL_CYAN, 0);
+            param_block_name[selected_param],
+            nam_off ? UI_COL_DIM : UI_COL_CYAN, 0);
     bx += ui_text_w(&FONT_ARCH500_9, param_block_name[selected_param], 0);
     snprintf(buf, sizeof(buf), " \xC2\xB7 %s", param_short[selected_param]);
-    ui_text(bx, pbase, &FONT_ARCH500_9, buf, UI_COL_DIM, 0);
+    ui_text(bx, pbase, &FONT_ARCH500_9, buf,
+            nam_off ? UI_COL_FAINT : UI_COL_DIM, 0);
     snprintf(buf, sizeof(buf), "%d", value);
     int vw = ui_text_w(&FONT_PLEX500_14, buf, 0);
     ui_text(228 - vw, ui_cap_baseline(&FONT_PLEX500_14, 141, 24),
-            &FONT_PLEX500_14, buf, UI_COL_INK, 0);
+            &FONT_PLEX500_14, buf,
+            nam_off ? UI_COL_DIM : UI_COL_INK, 0);
     /* Grid: label zone 12..84, bar 92..196, value right at 228. */
     ui_bar(92, 151, 104, 4,
-           (uint32_t)((value * 100) / bar_max), UI_COL_CYAN);
+           (uint32_t)((value * 100) / bar_max),
+           nam_off ? UI_COL_EDGE : UI_COL_CYAN);
     render_meters(170);
     /* Info-strip: BPM / scene / EXP / VOL (EXP % once a pedal
      * event arrives; em dash before that, never faked). */
@@ -6988,6 +7332,16 @@ static void ui_state_pill(int y, int h, bool on)
     ui_text(228 - tw, base, &FONT_PLEX500_9, txt,
             on ? UI_COL_TEAL : UI_COL_DIM, 0);
 }
+/* NAM in-chain state pill: hollow amber dot + NAM, in the ON/OFF
+ * pill's geometry. The preset enable bit is not shown here --
+ * a teal ON would claim DRIVE/AMP sound while NAM replaces them. */
+static void ui_state_pill_nam(int y, int h)
+{
+    int tw = ui_text_w(&FONT_PLEX500_9, "NAM", 0);
+    int base = ui_cap_baseline(&FONT_PLEX500_9, y, h);
+    ui_rrect_outline(228 - tw - 9, base - 5, 5, 5, 1, UI_COL_AMBER);
+    ui_text(228 - tw, base, &FONT_PLEX500_9, "NAM", UI_COL_AMBER, 0);
+}
 static void ui_text_right(int right, int baseline,
                           const ui_font_t *f, const char *txt,
                           flip_color_t c)
@@ -7013,32 +7367,51 @@ static void render_chain(void)
         uint8_t mod = row < 8 ? order[row] : 8;
         bool on = mod >= 8 ||
                   (preset->fx.enabled & block_info[mod].bit) != 0;
+        bool nam_shown = nam_shown_block(mod);
+        bool nam_off = nam_ghost_block(mod);
+        if (nam_shown) on = true;
         ui_row_bg(y, 18, sel);
+        if (nam_off) {
+            /* Amber edge over the row's left bar; a 1px cyan
+             * line beside it keeps the cursor visible. */
+            ui_rect(12, y, 2, 18, UI_COL_AMBER);
+            if (sel) ui_rect(14, y, 1, 18, UI_COL_CYAN);
+        }
         snprintf(buf, sizeof(buf), "%02d", row + 1);
         ui_text(18, ui_cap_baseline(&FONT_PLEX500_9, y, 18),
-                &FONT_PLEX500_9, buf, UI_COL_DIM, 0);
-        const char *label = mod < 8 ? block_info[mod].label : "MASTER";
+                &FONT_PLEX500_9, buf,
+                nam_off ? UI_COL_FAINT : UI_COL_DIM, 0);
+        const char *label = nam_shown ? "NAM" :
+                            mod < 8 ? block_info[mod].label : "MASTER";
         int base = ui_cap_baseline(&FONT_ARCH600_12, y, 18);
         ui_text(42, base, &FONT_ARCH600_12, label,
+                nam_off ? UI_COL_DIM :
                 sel ? UI_COL_CYAN : on ? UI_COL_INK : UI_COL_DIM, 0);
         int x = 42 + ui_text_w(&FONT_ARCH600_12, label, 0) + 6;
-        const char *model = model_name(mod, model_current(mod));
+        char cap_buf[FLIP_NAM_NAME_LEN + 1];
+        const char *model = nam_shown
+            ? nam_capture_label(cap_buf, sizeof(cap_buf))
+            : model_name(mod, model_current(mod));
         ui_text(x, ui_cap_baseline(&FONT_ARCH400_9, y, 18),
-                &FONT_ARCH400_9, model, UI_COL_DIM, 0);
+                &FONT_ARCH400_9, model,
+                nam_off ? UI_COL_FAINT : UI_COL_DIM, 0);
         /* Value: the selected param when it lives in this block,
          * else the block primary. CAB shows none. */
         int8_t primary = mod < 8 ? block_info[mod].primary
                                  : FLIP_PARAM_MASTER;
         int disp = param_module(selected_param) == mod
                        ? selected_param : primary;
-        if (disp >= 0 && !(ui_stub.chain_move && sel)) {
+        if (disp >= 0 && !nam_shown &&
+            !(ui_stub.chain_move && sel)) {
             snprintf(buf, sizeof(buf), "%d",
                      flip_app_param_value((uint8_t)disp));
             ui_text_right(188, ui_cap_baseline(&FONT_PLEX500_11, y, 18),
                           &FONT_PLEX500_11, buf,
+                          nam_off ? UI_COL_DIM :
                           sel ? UI_COL_INK : UI_COL_DIM);
         }
-        if (mod < 8) ui_state_pill(y, 18, on);
+        if (nam_off) ui_state_pill_nam(y, 18);
+        else if (mod < 8) ui_state_pill(y, 18, on);
         if (ui_stub.chain_move && sel)
             ui_text_right(188, ui_cap_baseline(&FONT_PLEX500_9, y, 18),
                           &FONT_PLEX500_9, "MOVE", UI_COL_AMBER);
@@ -7055,8 +7428,125 @@ static void render_chain(void)
                  "**enc** block \xC2\xB7 BLK %u/%d",
                  (unsigned)flip_fx_block_count(&preset->fx),
                  FLIP_BLOCK_MAX);
-        render_footer(left, "**vol-/+** model \xC2\xB7 **hold** move");
+        render_footer(left, "**hold para** board");
     }
+}
+
+/* PEDALBOARD (docs/pedalboard.md): 4x4 stompboxes, serpentine
+ * signal flow, over the existing blocks. LED teal = on and
+ * audible (heard morph-live params), amber = armed but path B
+ * off, dark = off; cyan outline = cursor; A-D tag = footswitch
+ * assignment. Name 10px + model 9px per box (51x36). */
+static const char *pedal_model_label(uint8_t target, char *buf,
+                                     size_t cap)
+{
+    const flip_fx_params_t *fx = &current_preset.fx;
+    if (target < 8) return model_name(target, model_current(target));
+    switch (target) {
+    case FLIP_PEDAL_PITCH: return flip_pitch_mode_name(fx->pitch.mode);
+    case FLIP_PEDAL_SPLIT: return amp_model_name(fx->split.amp_model);
+    case FLIP_PEDAL_DRIVE2:
+        return drive_model_name(fx->split.drive2_model);
+    case FLIP_PEDAL_MOD_B: {
+        static const char *lite[FLIP_SPLIT_MOD_COUNT] = {
+            "OFF", "TREMOLO", "PHASER", "WAH"
+        };
+        return lite[fx->split.mod_model < FLIP_SPLIT_MOD_COUNT
+                        ? fx->split.mod_model : 0];
+    }
+    case FLIP_PEDAL_GATE_B: return "THRESH";
+    case FLIP_PEDAL_COMP_B: return "LEVEL";
+    case FLIP_PEDAL_EQ_B:
+        snprintf(buf, cap, "%+d", (int)fx->split.eq_mid - 50);
+        return buf;
+    default: return flip_auto_shape_name(fx->auto_cfg.lfo_shape);
+    }
+}
+static void render_pedalboard(void)
+{
+    char buf[16];
+    /* First DRIVE/AMP pedal in board order becomes the NAM
+     * pedal while in-chain sounds; the second stays ghost. */
+    int nam_slot = -1;
+    if (flip_nam_inchain())
+        for (int i = 0; i < FLIP_PEDAL_SLOTS; i++) {
+            uint8_t t = pedalboard_cfg.slot_target[i];
+            if (t == FLIP_PEDAL_DRIVE || t == FLIP_PEDAL_AMP) {
+                nam_slot = i;
+                break;
+            }
+        }
+    for (uint8_t slot = 0; slot < FLIP_PEDAL_SLOTS; slot++) {
+        int x, y, w, h;
+        flip_pedalboard_rect(slot, &x, &y, &w, &h);
+        uint8_t target = pedalboard_cfg.slot_target[slot];
+        bool on = flip_pedalboard_target_on(&morph_live, target);
+        bool audible =
+            flip_pedalboard_target_audible(&morph_live, target);
+        bool sel = slot == ui_stub.pedal_sel;
+        /* NAM in-chain: first DRIVE/AMP pedal is the active
+         * NAM pedal (teal LED); the other is ghosted with an
+         * amber edge and a hollow amber LED (not the filled
+         * amber of an armed-but-inaudible split pedal); cyan
+         * inner outline still marks the cursor. */
+        bool nam_shown = (int)slot == nam_slot;
+        bool nam_off = nam_inchain_block(target) && !nam_shown;
+        if (nam_shown) { on = true; audible = true; }
+        if (audible && !nam_off) ui_rrect(x, y, w, h, 3, UI_COL_PANEL);
+        ui_rrect_outline(x, y, w, h, 3,
+                         nam_off ? UI_COL_AMBER :
+                         sel ? UI_COL_CYAN
+                             : audible ? UI_COL_TEAL : UI_COL_EDGE);
+        if (nam_off && sel)
+            ui_rrect_outline(x + 1, y + 1, w - 2, h - 2, 2,
+                             UI_COL_CYAN);
+        /* Footswitch tag A-D, top-left. */
+        for (int i = 0; i < FLIP_PEDAL_FS_COUNT; i++) {
+            if (pedalboard_cfg.fs_slot[i] != slot) continue;
+            char tag[2] = { (char)('A' + i), '\0' };
+            ui_text(x + 3, y + 10, &FONT_PLEX500_9, tag,
+                    nam_off ? UI_COL_FAINT : UI_COL_CYAN, 0);
+        }
+        /* LED, top-right. */
+        if (nam_off)
+            ui_rrect_outline(x + w - 8, y + 3, 5, 5, 2, UI_COL_AMBER);
+        else
+            ui_rrect(x + w - 8, y + 3, 5, 5, 2,
+                     audible ? UI_COL_TEAL
+                             : on ? UI_COL_AMBER : UI_COL_EDGE);
+        const char *name = nam_shown ? "NAM"
+                                     : flip_pedalboard_name(target);
+        int nw = ui_text_w(&FONT_ARCH600_10, name, 0);
+        ui_text(x + (w - nw) / 2, y + 20, &FONT_ARCH600_10, name,
+                nam_off ? UI_COL_DIM :
+                sel ? UI_COL_CYAN : on ? UI_COL_INK : UI_COL_DIM, 0);
+        char cap_buf[16];
+        const char *model = nam_shown
+            ? nam_capture_label(cap_buf, sizeof(cap_buf))
+            : pedal_model_label(target, buf, sizeof(buf));
+        char trunc[16];
+        snprintf(trunc, sizeof(trunc), "%s", model);
+        int mw = ui_text_w(&FONT_ARCH400_9, trunc, 0);
+        while (mw > w - 4 && trunc[0]) {
+            trunc[strlen(trunc) - 1] = '\0';
+            mw = ui_text_w(&FONT_ARCH400_9, trunc, 0);
+        }
+        ui_text(x + (w - mw) / 2, y + 31, &FONT_ARCH400_9, trunc,
+                nam_off || !on ? UI_COL_FAINT : UI_COL_DIM, 0);
+        /* Cable stub to the next pedal in signal order. */
+        if (slot + 1 < FLIP_PEDAL_SLOTS) {
+            int nx, ny, nw2, nh2;
+            flip_pedalboard_rect((uint8_t)(slot + 1), &nx, &ny,
+                                 &nw2, &nh2);
+            if (ny == y) /* same row: 4 px gap */
+                ui_rect(nx > x ? x + w : nx + nw2, y + h / 2, 4, 1,
+                        UI_COL_LINE);
+            else /* row end: drop down the shared column */
+                ui_rect(x + w / 2, y + h, 1, 4, UI_COL_LINE);
+        }
+    }
+    render_footer("**push** stomp \xC2\xB7 **para** model",
+                  "**L/R** move \xC2\xB7 **hold** FS");
 }
 
 /* Preset slot name/sub without loading it: saved record name
@@ -7146,7 +7636,9 @@ static void render_model(void)
         "LFO volume pulse", "Short comb sweep",
         "Full-wet pitch wobble", "Rotating speaker swirl",
         "Envelope filter sweep", "Stereo widening copy",
-        "Random jump wah per beat"
+        "Random jump wah per beat", "Carrier sideband clang",
+        "Held samples, few bits", "Rhythmic gate pattern",
+        "Small-speaker band dirt"
     };
     static const char *cab_desc[FLIP_CAB_MODEL_COUNT] = {
         "Balanced 2x12 FIR", "Dark tight 1x12 FIR",
@@ -7183,6 +7675,11 @@ static void render_model(void)
     int n = model_count(model_block);
     bool on = model_block >= 8 ||
               (preset->fx.enabled & block_info[model_block].bit) != 0;
+    /* NAM in-chain: the whole DRIVE/AMP model list is dimmed
+     * (grey text, amber row edge + NAM pill, popup below);
+     * picking a model still edits the preset, unheard until
+     * in-chain switches off. */
+    bool nam_off = nam_inchain_block(model_block);
     int row_h = n >= 6 ? 25 : n >= 4 ? 34 : n == 3 ? 44 : 64;
     /* Long lists (20 amps, 21 cabs) scroll in a 5-row window
      * that follows the selection; short lists show whole. */
@@ -7197,8 +7694,13 @@ static void render_model(void)
         bool sel = i == ui_stub.model_sel;
         bool active = i == model_current(model_block);
         ui_row_bg(y, row_h, sel);
+        if (nam_off) {
+            ui_rect(12, y, 2, row_h, UI_COL_AMBER);
+            if (sel) ui_rect(14, y, 1, row_h, UI_COL_CYAN);
+        }
         const char *name = model_name(model_block, (uint8_t)i);
         ui_text(18, y + row_h / 2 - 2, &FONT_ARCH600_12, name,
+                nam_off ? UI_COL_DIM :
                 sel ? UI_COL_CYAN : UI_COL_INK, 0);
         ui_text(18, y + row_h / 2 + 12, &FONT_ARCH400_9,
                 model_block == 2 ? drive_desc[i] :
@@ -7208,11 +7710,11 @@ static void render_model(void)
                 model_block == 6 ? delay_desc[i] :
                 model_block == 7 ? reverb_desc[i] :
                                    block_desc[model_block],
-                UI_COL_DIM, 0);
+                nam_off ? UI_COL_FAINT : UI_COL_DIM, 0);
         if (active)
             ui_text_right(228, y + row_h / 2 - 2, &FONT_PLEX500_9,
                           "ACTIVE",
-                          UI_COL_TEAL);
+                          nam_off ? UI_COL_AMBER : UI_COL_TEAL);
     }
     /* Params summary + block state, mockup .model-params. */
     int y = LIST_TOP + visible * row_h + 8;
@@ -7232,8 +7734,10 @@ static void render_model(void)
                  (int)ui_stub.model_sel + 1, n);
     else
         snprintf(buf, sizeof(buf), "No editable parameter yet");
-    ui_text(12, y + 9, &FONT_PLEX500_9, buf, UI_COL_DIM, 0);
-    if (model_block < 8) ui_state_pill(y, 12, on);
+    ui_text(12, y + 9, &FONT_PLEX500_9, buf,
+            nam_off ? UI_COL_FAINT : UI_COL_DIM, 0);
+    if (nam_off) ui_state_pill_nam(y, 12);
+    else if (model_block < 8) ui_state_pill(y, 12, on);
     render_footer("**enc** model \xC2\xB7 **L/R** on/off",
                   "**vol-/+** block \xC2\xB7 **push** apply");
 }
@@ -8091,8 +8595,14 @@ static void render_stage(void)
     for (int i = 0; i < 8; i++) {
         bool on = (preset->fx.enabled &
                    block_info[order[i]].bit) != 0;
-        ui_rrect(12 + i * 14, 140, 6, 6, 1,
-                 on ? UI_COL_TEAL : UI_COL_EDGE);
+        /* NAM in-chain: NAM position dot teal (sounding), the
+         * ghost DRIVE/AMP dot hollow amber. */
+        if (nam_ghost_block(order[i]))
+            ui_rrect_outline(12 + i * 14, 140, 6, 6, 1, UI_COL_AMBER);
+        else
+            ui_rrect(12 + i * 14, 140, 6, 6, 1,
+                     on || nam_shown_block(order[i])
+                         ? UI_COL_TEAL : UI_COL_EDGE);
         if (order[i] == chain_row_module(ui_stub.chain_sel))
             ui_rrect_outline(10 + i * 14, 138, 10, 10, 2,
                              UI_COL_CYAN); /* encoder cursor */
@@ -8123,10 +8633,15 @@ static void render_stage(void)
 
 static void render_rename(void)
 {
-    /* 15 char cells, cursor underlined cyan. */
+    /* 15 char cells, cursor underlined cyan. Cells past the
+     * first NUL are blank: the name buffer can hold residue
+     * from a longer previous preset name (snprintf only
+     * terminates, it does not clear the tail). */
+    bool ended = false;
     for (int i = 0; i < 15; i++) {
         int x = 15 + i * 14;
-        char c[2] = { rename_buf[i] ? rename_buf[i] : ' ', '\0' };
+        if (!rename_buf[i]) ended = true;
+        char c[2] = { ended ? ' ' : rename_buf[i], '\0' };
         bool sel = i == rename_cursor;
         if (sel) ui_rrect(x - 2, 92, 13, 30, 2, UI_COL_PANEL);
         ui_text(x, 112, &FONT_ARCH600_14, c,
@@ -8451,7 +8966,7 @@ static void render_system(void)
         "FLASH", "BACKUP", "BLE RADIO", "USB", "CPU", "BOOT"
     };
     static const char *subs_fixed[FLIP_SYSTEM_COUNT] = {
-        "FLIPSIDE build", "", "", "Stock scale estimate",
+        "", "", "", "Stock scale estimate",
         "Charge trend + USB model",
         "No chip write proven", "Editor chunked records",
         "Endpoint in app, RF unverif", "USB-MIDI + audio",
@@ -8460,11 +8975,14 @@ static void render_system(void)
     };
     char bank_sub[32];
     char batt_sub[32];
+    char ver_sub[32];
     battery_sub(batt_sub, sizeof(batt_sub));
     const char *subs_p[FLIP_SYSTEM_COUNT];
     char values[FLIP_SYSTEM_COUNT][20];
     for (int i = 0; i < FLIP_SYSTEM_COUNT; i++)
         subs_p[i] = subs_fixed[i];
+    snprintf(ver_sub, sizeof(ver_sub), "Build %s", FLIP_GIT_HASH);
+    subs_p[0] = ver_sub;
     subs_p[1] = current_preset.name;
     if (bank_open)
         snprintf(bank_sub, sizeof(bank_sub),
@@ -8476,7 +8994,7 @@ static void render_system(void)
                  "Factory presets only");
     subs_p[2] = bank_sub;
     subs_p[3] = batt_sub;
-    snprintf(values[0], 20, "%s", FLIP_GIT_HASH);
+    snprintf(values[0], 20, "v%s", FLIP_VERSION_STRING);
     snprintf(values[1], 20, "P%02u/%02u", flip_preset_slot + 1,
              FLIP_USER_PRESET_COUNT);
     snprintf(values[2], 20, "%s", bank_open ? "OPEN" : "CLOSED");
@@ -8589,8 +9107,12 @@ void flip_app_render_ui(void)
     case UI_PITCH: render_pitch(); break;
     case UI_KEYS: render_keys(); break;
     case UI_AUTO: render_auto(); break;
+    case UI_PEDALBOARD: render_pedalboard(); break;
     default: render_home(); break;
     }
+    /* Persistent NAM in-chain popup over the timed hint pill
+     * while DRIVE/AMP is focused (no deadline, see helper). */
+    render_nam_inchain_popup();
     if (dialog_kind) render_dialog();
     /* VOL overlay over every screen (pot move or VOL-/+):
      * mockup .overlay panel, thin bar. */
@@ -8659,6 +9181,9 @@ int flip_app_main_iter(void)
     if (geq_save_pending &&
         (int32_t)(geq_save_deadline_ms - flip_hal_ms()) <= 0)
         (void)flip_app_global_eq_save();
+    if (pedal_save_pending &&
+        (int32_t)(pedal_save_deadline_ms - flip_hal_ms()) <= 0)
+        (void)flip_app_pedalboard_save();
     if (setlist_save_pending &&
         (int32_t)(setlist_save_deadline_ms - flip_hal_ms()) <= 0)
         (void)flip_app_setlist_save();

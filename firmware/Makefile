@@ -219,6 +219,41 @@ $(AUDIT_SAN_BIN): $(AUDIT_SRCS)
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(AUDIT_SRCS) -lm
 
+# Deterministic seeded fuzzing of the external-input parsers
+# (proto/pack7, BLE LL/stack/GATT/MIDI, backup/restore, NAM
+# validate, SBC/A2DP, USB host descriptors): mutated valid
+# seeds + random, exact-size heap buffers so ASan catches
+# over-reads. Full app link (editor backup path), like audit.
+FUZZ_BIN := $(BUILDDIR)/flip_fuzz_test
+FUZZ_SRCS := $(filter-out tests/flip_test.c,$(TEST_SRCS)) \
+             tests/flip_fuzz_test.c
+$(FUZZ_BIN): $(FUZZ_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(FUZZ_SRCS) -lm
+FUZZ_SAN_BIN := $(BUILDDIR)/flip_fuzz_test_san
+$(FUZZ_SAN_BIN): $(FUZZ_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(FUZZ_SRCS) -lm
+
+# Rapid preset/scene/morph switching stress: thousands of
+# switches at block rate through the real app + DSP, gap/
+# click/DC/tail gates plus block + switch CPU timing and
+# host memory growth.
+STRESS_BIN := $(BUILDDIR)/flip_switch_stress_test
+STRESS_SRCS := $(filter-out tests/flip_test.c,$(TEST_SRCS)) \
+               tests/flip_switch_stress_test.c
+$(STRESS_BIN): $(STRESS_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -o $@ $(STRESS_SRCS) -lm
+STRESS_SAN_BIN := $(BUILDDIR)/flip_switch_stress_test_san
+$(STRESS_SAN_BIN): $(STRESS_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(STRESS_SRCS) -lm
+
 # BLE ATT/GATT server + A2DP/SBC unpacker: standalone, app MIDI/
 # editor handlers stubbed in the test (decoder itself is real).
 GATT_A2DP_BIN := $(BUILDDIR)/flip_ble_gatt_a2dp_test
@@ -230,6 +265,14 @@ GATT_A2DP_SRCS := $(APPDIR)/flip_ble_gatt.c $(APPDIR)/flip_ble_stack.c $(APPDIR)
 $(GATT_A2DP_BIN): $(GATT_A2DP_SRCS)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(HOST_CFLAGS) -o $@ $(GATT_A2DP_SRCS) -lm
+# Same suite under ASan/UBSan: ATT/GATT + A2DP parse external
+# input, so they belong in the sanitizer gate too.
+GATT_A2DP_SAN_BIN := $(BUILDDIR)/flip_ble_gatt_a2dp_test_san
+$(GATT_A2DP_SAN_BIN): $(GATT_A2DP_SRCS)
+	@$(MKDIR) $(dir $@)
+	$(CC) $(HOST_CFLAGS) -O1 -fno-omit-frame-pointer \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -o $@ $(GATT_A2DP_SRCS) -lm
 
 # Portable BLE LL/L2CAP/SMP stack: standalone loopback test.
 BLE_STACK_BIN := $(BUILDDIR)/flip_ble_stack_test
@@ -551,7 +594,8 @@ $(PARITY_BIN): $(PARITY_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -o $@ $(PARITY_SRCS) \
 	    $(HOST_LDFLAGS)
 
-test: $(GAP_BIN) $(AUTO_BIN) $(KEYS_BIN) $(PITCH_BIN) $(IR85_BIN) $(DRUM_BIN) $(LOOPER_BIN) $(NAM_BIN) $(TLM_BIN) $(TEST_BIN) $(AUDIT_BIN) $(GATT_A2DP_BIN) $(BLE_STACK_BIN) $(BLE_RADIO_BIN) $(BLE_BLOCK_D_BIN) $(BLE_BLOCK_G_BIN) $(SBC_DECODE_BIN) $(COEXIST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(PARITY_BIN) $(HOST_BIN) $(POWER_BIN) $(USB_HOST_BIN)
+test: $(FUZZ_BIN) $(STRESS_BIN) $(GAP_BIN) $(AUTO_BIN) $(KEYS_BIN) $(PITCH_BIN) $(IR85_BIN) $(DRUM_BIN) $(LOOPER_BIN) $(NAM_BIN) $(TLM_BIN) $(TEST_BIN) $(AUDIT_BIN) $(GATT_A2DP_BIN) $(BLE_STACK_BIN) $(BLE_RADIO_BIN) $(BLE_BLOCK_D_BIN) $(BLE_BLOCK_G_BIN) $(SBC_DECODE_BIN) $(COEXIST_BIN) $(HAL_TEST_BIN) $(STORE_HAL_BIN) $(SCRIPT_BIN) $(BANK_APP_BIN) $(PARITY_BIN) $(HOST_BIN) $(POWER_BIN) $(USB_HOST_BIN)
+	./$(STRESS_BIN)
 	./$(GAP_BIN)
 	./$(AUTO_BIN)
 	./$(KEYS_BIN)
@@ -562,6 +606,7 @@ test: $(GAP_BIN) $(AUTO_BIN) $(KEYS_BIN) $(PITCH_BIN) $(IR85_BIN) $(DRUM_BIN) $(
 	./$(NAM_BIN)
 	./$(TEST_BIN)
 	./$(AUDIT_BIN)
+	./$(FUZZ_BIN)
 	./$(GATT_A2DP_BIN)
 	./$(BLE_STACK_BIN)
 	./$(POWER_BIN)
@@ -586,6 +631,7 @@ test: $(GAP_BIN) $(AUTO_BIN) $(KEYS_BIN) $(PITCH_BIN) $(IR85_BIN) $(DRUM_BIN) $(
 	./$(HOST_BIN) --di $(BUILDDIR)/di_test.wav --render $(BUILDDIR)/render2.wav --preset 1 > $(BUILDDIR)/render2.log
 	cmp $(BUILDDIR)/render1.wav $(BUILDDIR)/render2.wav
 	grep -q "hash" $(BUILDDIR)/render1.log && echo "ok: DI render deterministic (byte-identical)"
+	@mkdir -p $(BUILDDIR)/screens && ./$(HOST_BIN) --headless --dump-screens $(BUILDDIR)/screens > $(BUILDDIR)/screens.log 2>&1 && test "$$(ls $(BUILDDIR)/screens/*.ppm | wc -l)" -ge 22 && echo "ok: dump-screens covers all UI screens (mode-asserted)"
 	./$(HOST_BIN) --headless --frames 90 --live-mock $(BUILDDIR)/di_test.wav --live-channel auto --live-gain 6 --live-meter 0.1 --preset 1 > $(BUILDDIR)/live_mock.log 2>&1; grep -q "LIVE pedalboard\|LIVE mock" $(BUILDDIR)/live_mock.log && grep -q "live meter" $(BUILDDIR)/live_mock.log && grep -q "live final" $(BUILDDIR)/live_mock.log && grep -q "live stats" $(BUILDDIR)/live_mock.log && echo "ok: live mock ring -> DSP + meter"
 
 # Sanitizers: ASan+UBSan host test (memory safety / UB gate).
@@ -627,7 +673,9 @@ $(PARITY_SAN_BIN): $(PARITY_SRCS)
 	$(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -O1 -fno-omit-frame-pointer \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -o $@ $(PARITY_SRCS) $(HOST_LDFLAGS)
-test-sanitize: $(GAP_SAN_BIN) $(AUTO_SAN_BIN) $(KEYS_SAN_BIN) $(PITCH_SAN_BIN) $(IR85_SAN_BIN) $(DRUM_SAN_BIN) $(LOOPER_SAN_BIN) $(NAM_SAN_BIN) $(TLM_SAN_BIN) $(AUDIT_SAN_BIN) $(BLE_STACK_SAN_BIN) $(BLE_RADIO_SAN_BIN) $(BLE_BLOCK_D_SAN_BIN) $(BLE_BLOCK_G_SAN_BIN) $(SBC_DECODE_SAN_BIN) $(COEXIST_SAN_BIN) $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN) $(PARITY_SAN_BIN) $(POWER_SAN_BIN) $(USB_HOST_SAN_BIN)
+test-sanitize: $(FUZZ_SAN_BIN) $(GATT_A2DP_SAN_BIN) $(STRESS_SAN_BIN) $(GAP_SAN_BIN) $(AUTO_SAN_BIN) $(KEYS_SAN_BIN) $(PITCH_SAN_BIN) $(IR85_SAN_BIN) $(DRUM_SAN_BIN) $(LOOPER_SAN_BIN) $(NAM_SAN_BIN) $(TLM_SAN_BIN) $(AUDIT_SAN_BIN) $(BLE_STACK_SAN_BIN) $(BLE_RADIO_SAN_BIN) $(BLE_BLOCK_D_SAN_BIN) $(BLE_BLOCK_G_SAN_BIN) $(SBC_DECODE_SAN_BIN) $(COEXIST_SAN_BIN) $(SAN_BIN) $(HAL_SAN_BIN) $(STORE_HAL_SAN_BIN) $(SCRIPT_SAN_BIN) $(BANK_APP_SAN_BIN) $(PARITY_SAN_BIN) $(POWER_SAN_BIN) $(USB_HOST_SAN_BIN)
+	./$(GATT_A2DP_SAN_BIN)
+	./$(STRESS_SAN_BIN)
 	./$(GAP_SAN_BIN)
 	./$(AUTO_SAN_BIN)
 	./$(KEYS_SAN_BIN)
@@ -637,6 +685,7 @@ test-sanitize: $(GAP_SAN_BIN) $(AUTO_SAN_BIN) $(KEYS_SAN_BIN) $(PITCH_SAN_BIN) $
 	./$(LOOPER_SAN_BIN)
 	./$(NAM_SAN_BIN)
 	./$(AUDIT_SAN_BIN)
+	./$(FUZZ_SAN_BIN)
 	./$(BLE_STACK_SAN_BIN)
 	./$(POWER_SAN_BIN)
 	./$(USB_HOST_SAN_BIN)
@@ -676,7 +725,7 @@ analyze:
 	if echo 'int main(void){return 0;}' | \
 	    $(CC) -fanalyzer -x c - -c -o /dev/null >/dev/null 2>&1; then \
 	    echo "analyze: gcc -fanalyzer over portable + emu + tests"; \
-	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c tests/flip_bank_app_test.c tests/flip_panel_parity_test.c tests/flip_ble_radio_test.c tests/flip_ble_stack_test.c tests/flip_ble_gatt_a2dp_test.c tests/flip_preset_ui_audit_test.c tests/flip_ble_block_d_test.c tests/flip_ble_block_g_test.c tests/flip_power_test.c tests/flip_usb_host_test.c tests/flip_telemetry_test.c tests/flip_nam_test.c tests/flip_looper_test.c tests/flip_drum_test.c tests/flip_pitch_test.c tests/flip_keys_test.c tests/flip_auto_test.c tests/flip_ir85_test.c tests/flip_bt_coexist_test.c; do \
+	    for f in $(HOST_SRCS) tests/flip_test.c tests/flip_hal_test.c tests/flip_store_hal_test.c tests/flip_scripted_input_test.c tests/flip_bank_app_test.c tests/flip_panel_parity_test.c tests/flip_ble_radio_test.c tests/flip_ble_stack_test.c tests/flip_ble_gatt_a2dp_test.c tests/flip_preset_ui_audit_test.c tests/flip_ble_block_d_test.c tests/flip_ble_block_g_test.c tests/flip_power_test.c tests/flip_usb_host_test.c tests/flip_telemetry_test.c tests/flip_nam_test.c tests/flip_looper_test.c tests/flip_drum_test.c tests/flip_pitch_test.c tests/flip_keys_test.c tests/flip_auto_test.c tests/flip_ir85_test.c tests/flip_bt_coexist_test.c tests/flip_switch_stress_test.c tests/flip_fuzz_test.c; do \
 	        $(CC) $(HOST_CFLAGS) -DFLIP_EMU_NO_MAIN -fanalyzer -Werror \
 	            -c $$f -o /dev/null || exit 1; \
 	    done; \
@@ -721,6 +770,8 @@ HEADERS := $(wildcard $(INCDIR)/*.h $(APPDIR)/*.h $(DSPDIR)/*.h \
                       $(EMUDIR)/*.h hal/*.h)
 $(HOST_OBJS) $(CROSS_OBJS) \
 $(TEST_BIN) $(SAN_BIN) $(AUDIT_BIN) $(AUDIT_SAN_BIN) \
+$(FUZZ_BIN) $(FUZZ_SAN_BIN) \
+$(STRESS_BIN) $(STRESS_SAN_BIN) \
 $(GATT_A2DP_BIN) $(BLE_STACK_BIN) $(BLE_STACK_SAN_BIN) \
 $(POWER_BIN) $(POWER_SAN_BIN) $(USB_HOST_BIN) $(USB_HOST_SAN_BIN) \
 $(TLM_BIN) $(TLM_SAN_BIN) $(SBC_DECODE_BIN) $(SBC_DECODE_SAN_BIN) \

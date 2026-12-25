@@ -5,7 +5,9 @@
  *
  * Original fixed-point implementation. Tuner range 65..1200 Hz
  * (low C2-ish to above high E string harmonics' fundamental),
- * 2048-sample capture at 44118 Hz (~46 ms), hop 1024. Analysis is
+ * 2048-sample capture ring at 44118 Hz, newest 1536 samples
+ * (~35 ms, over two periods at the 65 Hz floor) analyzed per
+ * 1024-sample hop. Analysis is
  * main-loop only (flip_tools_poll); the ISR only copies samples.
  *
  * License: GPL-3.0-only (see LICENSE)
@@ -15,7 +17,13 @@
 #include "flip_hal.h"
 #include <string.h>
 
-#define CAP_LEN 2048u
+#define CAP_LEN 2048u   /* capture ring (power of two) */
+#define WIN_LEN 1536u   /* analysis window: newest samples.
+                         * 2048 made the autocorrelation starve
+                         * the TUNER render (28 LCD frames/6 s
+                         * on the chip emulator, floor 30);
+                         * 1536 cuts ~30% of its MACs and still
+                         * spans >2 periods at 65 Hz. */
 #define CAP_HOP 1024u
 #define LAG_MIN (FLIP_SAMPLE_RATE / 1200u)        /* 36 */
 #define LAG_MAX (FLIP_SAMPLE_RATE / 65u)          /* 678 */
@@ -28,11 +36,14 @@
 #define FLIP_POOL
 #endif
 /* Ring buffer: ISR writes one sample at a time (never copies);
- * the main loop snapshots the newest CAP_LEN samples in order.
+ * the main loop snapshots the newest WIN_LEN samples in order.
  * A snapshot racing the ISR may mix in a few newer samples at the
  * wrap -- harmless for a periodic signal, and impossible in the
- * deterministic host/emulator runs. */
-static FLIP_POOL int16_t cap[CAP_LEN];
+ * deterministic host/emulator runs. Plain .bss (72 KiB RAM
+ * window, the interrupt-touched region), not POOL: POOL has
+ * only ~320 B free at HEAD (QA audit 2026-12-25,
+ * docs/memory-map.md); loop_buf below stays in POOL. */
+static int16_t cap[CAP_LEN];
 static volatile uint32_t cap_pos;
 static volatile uint32_t cap_since; /* samples since last analysis */
 static volatile bool cap_ready;
@@ -265,7 +276,7 @@ void flip_tools_audio(const int16_t *in_l, const int16_t *in_r,
             if (in_r) mono += in_r[i];
             cap[cap_pos] = (int16_t)(mono / 2);
             cap_pos = (cap_pos + 1u) & (CAP_LEN - 1u);
-            if (++cap_since >= CAP_LEN) cap_ready = true;
+            if (++cap_since >= WIN_LEN) cap_ready = true;
         }
         if (metro_on) {
             uint8_t beat_now = grid_click ? q_beat : metro_beat;
@@ -354,16 +365,18 @@ static int16_t cents_of(uint32_t num, uint32_t den)
     return (int16_t)(sign * (int32_t)((frac * 1200u) >> 16));
 }
 
-static void analyze(const int16_t *buf)
+/* buf is the poll snapshot; analyze scales it in place (below),
+ * so it is not const and must not be the live capture ring. */
+static void analyze(int16_t *buf)
 {
     int32_t mean = 0;
     uint32_t peak = 0;
-    for (uint32_t i = 0; i < CAP_LEN; i++) {
+    for (uint32_t i = 0; i < WIN_LEN; i++) {
         mean += buf[i];
         uint32_t a = buf[i] < 0 ? (uint32_t)-buf[i] : (uint32_t)buf[i];
         if (a > peak) peak = a;
     }
-    mean /= (int32_t)CAP_LEN;
+    mean /= (int32_t)WIN_LEN;
     result.level = (uint16_t)(peak > 32768u ? 32768u : peak);
     if (peak < LEVEL_GATE) {
         result.valid = false;
@@ -372,73 +385,94 @@ static void analyze(const int16_t *buf)
     /* Normalized autocorrelation per lag, Q15 confidence.
      * score = corr / sqrt(e_head * e_tail), computed as
      * sqrt((corr/e_head) * (corr/e_tail)) in Q15 fixed-point. */
-    static int32_t conf[LAG_MAX + 2];
-    int32_t best = 0;
-    /* e_head/e_tail slide by one sample per lag, so maintain them
-     * incrementally instead of re-summing both energies inside the
-     * correlation loop (2 of its 3 int64 MACs). The integers are
-     * identical to the direct sums, so conf/pick/freq are unchanged;
-     * the saving is main-loop time -- at a 1024-sample hop the
-     * direct form starved the TUNER screen to 28 LCD frames/6 s on
-     * the chip emulator (tools-check floor 30, other screens 62). */
-    int64_t e_head = 0, e_tail = 0;
-    for (uint32_t i = 0; i < CAP_LEN - LAG_MIN; i++) {
-        int32_t a = (int32_t)buf[i] - mean;
-        e_head += (int64_t)a * a;
+    /* conf2[lag] = Q15 of conf^2. Peak picking runs on conf2
+     * (monotonic in conf, same local maxima; the 0.96 threshold
+     * squares to 576/625) and only the three values around the
+     * pick get the integer sqrt back to conf for parabolic
+     * interpolation -- a sqrt per lag was measurable main-loop
+     * time on the TUNER screen. */
+    static int32_t conf2[LAG_MAX + 2];
+    int32_t best2 = 0;
+    /* Mean-subtract and scale in place so the correlation sums
+     * fit int32: scaled peak <= 384, so |sample| <= 768 (the
+     * mean is bounded by the peak) and every corr/energy sum is
+     * <= 1500 * 768^2 < 2^31. That turns the ~1.1M-iteration
+     * inner loop from int64 MACs (plus two mean subtractions per
+     * iteration) into plain int32 MACs. The normalized conf is
+     * scale-invariant; the only loss is amplitude quantization
+     * to ~9 bits, far inside the host suite's cents tolerance.
+     * Without this the analysis starved the TUNER screen to
+     * 28 LCD frames/6 s on the chip emulator (tools-check floor
+     * 30, other screens 61); e_head/e_tail also slide by one
+     * sample per lag instead of re-summing inside the loop. */
+    uint32_t scale_shift = 0;
+    while ((peak >> scale_shift) > 384u) scale_shift++;
+    int32_t round = scale_shift ? (1 << (scale_shift - 1u)) : 0;
+    for (uint32_t i = 0; i < WIN_LEN; i++) {
+        int32_t d = (int32_t)buf[i] - mean;
+        buf[i] = (int16_t)(d >= 0 ? (d + round) >> scale_shift
+                                  : -((-d + round) >> scale_shift));
     }
-    for (uint32_t i = LAG_MIN; i < CAP_LEN; i++) {
-        int32_t b = (int32_t)buf[i] - mean;
-        e_tail += (int64_t)b * b;
-    }
+    int32_t e_head = 0, e_tail = 0;
+    for (uint32_t i = 0; i < WIN_LEN - LAG_MIN; i++)
+        e_head += (int32_t)buf[i] * buf[i];
+    for (uint32_t i = LAG_MIN; i < WIN_LEN; i++)
+        e_tail += (int32_t)buf[i] * buf[i];
     for (uint32_t lag = LAG_MIN; lag <= LAG_MAX; lag++) {
-        int64_t corr = 0;
-        uint32_t n = CAP_LEN - lag;
-        for (uint32_t i = 0; i < n; i++) {
-            int32_t a = (int32_t)buf[i] - mean;
-            int32_t b = (int32_t)buf[i + lag] - mean;
-            corr += (int64_t)a * b;
-        }
-        int32_t c = 0;
+        int32_t corr = 0;
+        uint32_t n = WIN_LEN - lag;
+        const int16_t *a = buf, *b = buf + lag;
+        uint32_t i = 0;
+        for (; i + 4u <= n; i += 4u, a += 4, b += 4)
+            corr += (int32_t)a[0] * b[0] + (int32_t)a[1] * b[1] +
+                    (int32_t)a[2] * b[2] + (int32_t)a[3] * b[3];
+        for (; i < n; i++)
+            corr += (int32_t)*a++ * *b++;
+        int32_t c2 = 0;
         if (corr > 0 && e_head > 0 && e_tail > 0) {
-            int64_t r1 = (corr << 15) / e_head; /* <= ~32768 */
-            int64_t r2 = (corr << 15) / e_tail;
-            int64_t conf2 = (r1 * r2) >> 15;    /* Q15 of conf^2 */
-            if (conf2 > 32768) conf2 = 32768;
-            /* Integer sqrt back to Q15 conf: parabolic peak
-             * interpolation on conf^2 is biased toward longer
-             * lags (measured -14 cents at 452 Hz). */
-            uint32_t v = (uint32_t)conf2 << 15, root = 0;
-            for (uint32_t bit = 1u << 15; bit; bit >>= 1) {
-                uint32_t trial = root + bit;
-                if ((uint64_t)trial * trial <= v) root = trial;
-            }
-            c = (int32_t)root;
+            int64_t r1 = ((int64_t)corr << 15) / e_head;
+            int64_t r2 = ((int64_t)corr << 15) / e_tail;
+            int64_t v = (r1 * r2) >> 15;        /* Q15 of conf^2 */
+            c2 = v > 32768 ? 32768 : (int32_t)v;
         }
-        conf[lag] = c;
-        if (c > best) best = c;
+        conf2[lag] = c2;
+        if (c2 > best2) best2 = c2;
         if (lag < LAG_MAX) { /* slide both energies to lag + 1 */
-            int32_t ah = (int32_t)buf[n - 1] - mean;
-            int32_t at = (int32_t)buf[lag] - mean;
-            e_head -= (int64_t)ah * ah;
-            e_tail -= (int64_t)at * at;
+            e_head -= (int32_t)buf[n - 1] * buf[n - 1];
+            e_tail -= (int32_t)buf[lag] * buf[lag];
         }
     }
     /* First strong local peak wins over a later octave-down peak. */
     uint32_t pick = 0;
-    int32_t thresh = (best * 24) / 25; /* 0.96 of best */
+    int32_t thresh = (best2 * 576) / 625; /* 0.96^2 of best2 */
     for (uint32_t lag = LAG_MIN + 1; lag < LAG_MAX; lag++) {
-        if (conf[lag] >= thresh && conf[lag] >= conf[lag - 1] &&
-            conf[lag] >= conf[lag + 1]) {
+        if (conf2[lag] >= thresh && conf2[lag] >= conf2[lag - 1] &&
+            conf2[lag] >= conf2[lag + 1]) {
             pick = lag;
             break;
         }
     }
-    if (!pick || conf[pick] < CONF_MIN_Q15) {
+    /* CONF_MIN_Q15 squared, in conf2 units. */
+    if (!pick || conf2[pick] <
+                     (CONF_MIN_Q15 * CONF_MIN_Q15) / 32768) {
         result.valid = false;
         return;
     }
-    /* Parabolic interpolation around the peak, Q10 lag. */
-    int32_t y0 = conf[pick - 1], y1 = conf[pick], y2 = conf[pick + 1];
+    /* Parabolic interpolation around the peak, Q10 lag, on conf
+     * (not conf2: interpolation on conf^2 is biased toward
+     * longer lags, measured -14 cents at 452 Hz). Integer sqrt
+     * of the three conf2 values around the pick. */
+    int32_t yv[3];
+    for (int k = 0; k < 3; k++) {
+        uint32_t v = (uint32_t)conf2[pick - 1u + (uint32_t)k] << 15;
+        uint32_t root = 0;
+        for (uint32_t bit = 1u << 15; bit; bit >>= 1) {
+            uint32_t trial = root + bit;
+            if ((uint64_t)trial * trial <= v) root = trial;
+        }
+        yv[k] = (int32_t)root;
+    }
+    int32_t y0 = yv[0], y1 = yv[1], y2 = yv[2];
     int32_t denom = y0 - 2 * y1 + y2;
     int32_t shift_q10 = 0;
     if (denom < 0) {
@@ -466,11 +500,13 @@ static void analyze(const int16_t *buf)
 const flip_tuner_result_t *flip_tools_poll(void)
 {
     if (cap_ready) {
-        static int16_t snap[CAP_LEN];
-        uint32_t start = cap_pos; /* oldest sample */
-        for (uint32_t i = 0; i < CAP_LEN; i++)
+        static int16_t snap[WIN_LEN];
+        /* Newest WIN_LEN samples, oldest first. */
+        uint32_t start = (cap_pos + CAP_LEN - WIN_LEN) &
+                         (CAP_LEN - 1u);
+        for (uint32_t i = 0; i < WIN_LEN; i++)
             snap[i] = cap[(start + i) & (CAP_LEN - 1u)];
-        cap_since = CAP_LEN - CAP_HOP;
+        cap_since = WIN_LEN - CAP_HOP;
         cap_ready = false;
         analyze(snap);
     }

@@ -34,7 +34,10 @@ import argparse, functools, os, re, subprocess, sys, tempfile
 print = functools.partial(print, flush=True)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MS = 3200
-CHAIN = "800:PH8"  # HOME -> CHAIN, where the chord saves
+# Explicit 60 ms HOME tap: a bare --keys tap is 150 ms, perceived
+# as a HOME long-press in CHAIN (save dialog, navigation stalls;
+# measured 2026-12-25, see morph-check.py / tools-check.py).
+CHAIN = "800-860:PH8"  # HOME -> CHAIN, where the chord saves
 
 
 def chord(t0, hold=400, skew=0, first="PA1", bounce=()):
@@ -74,8 +77,8 @@ CASES += [
     # chord held while entering CHAIN arms nothing; released and
     # pressed again in CHAIN it saves
     ("held-entering-then-repress",
-     f"{chord(1000, hold=1000)},1400:PH8,{chord(2300)}", True),
-    ("held-entering-only", f"{chord(1000, hold=1000)},1400:PH8", False),
+     f"{chord(1000, hold=1000)},1400-1460:PH8,{chord(2300)}", True),
+    ("held-entering-only", f"{chord(1000, hold=1000)},1400-1460:PH8", False),
 ]
 
 

@@ -95,7 +95,9 @@ def main():
         if flip and os.path.exists(flip):
             xip = os.path.join(d, "xip.bin")
             open(xip, "wb").write(b"\0" * 0x120 + open(flip, "rb").read())
-            save_keys = "800:PH8,1200-1600:PA1,1200-1600:PA3"
+            # 60 ms HOME tap: bare 150 ms reads as long-press in
+            # CHAIN (save dialog) and the chord may not save.
+            save_keys = "800-860:PH8,1200-1600:PA1,1200-1600:PA3"
             rc, out = run(emu, flipside_argv(xip, keys=save_keys)
                           + ["--flash-out", "saved.bin"], d)
             saved = open(os.path.join(d, "saved.bin"), "rb").read()

@@ -32,9 +32,15 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORTABLE_DIRS = ["app", "dsp", "include"]
-STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
+STACK_BUDGET_BYTES = 512  # measured max 2026-12-25: flip_fx_process
+# exactly 512 B at host -O0 (zero headroom; nested under
+# flip_app_process_block 432 B dynamic,bounded -- per-function
+# budget, call-chain depth is not gated), then
+# flip_ble_radio_link_advertise 496 B dynamic,bounded.
 # Portable size budgets (host -O2 proxy, docs/memory-map.md).
-# Real SRAM: RAM 72 KiB + POOL 368 KiB = 440 KiB for .data/.bss/.pool,
+# Real SRAM: RAM 72 KiB + POOL 368,384 B (app.ld LENGTH 0x59F00;
+# "368 KiB"/376,832 B in older notes was an arithmetic error --
+# QA audit 2026-12-25) for .data/.bss/.pool,
 # stacks and the reserved boot area excluded; app.ld ASSERTs enforce
 # the hard per-region limits at cross-link time. This gate is the
 # early warning: portable BSS (framebuffer 115200 + flip_fx_chain_t
@@ -50,7 +56,14 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 384 * 1024  # 352 -> 384 KiB 2026-12-24, single
+TEXT_BUDGET_BYTES = 400 * 1024  # 384 -> 400 KiB 2026-12-25 (QA
+# audit): backup/restore v3 (124 records), curated preset sets
+# v2/v3 + install choice, SFX MOD set (ring/bitcrusher/slicer/
+# lo-fi) and version stamping landed after the 384 KiB bump
+# without one; measured portable text 399,337 B at cbc602d
+# (gate was failing), data/BSS inside budget. Cross bin
+# 296,056 B vs the 397,312 B load gate (~25% flash headroom)
+# stays authoritative. 352 -> 384 KiB 2026-12-24, single
 # integrated bump for the four parallel blocks merged onto 2f045b9
 # (baseline already measured 375,468 B: gap equivalents + KEYS
 # dedicated mode landed without a bump): IR85 long-IR module

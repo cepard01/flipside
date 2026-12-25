@@ -210,3 +210,19 @@ bottom so amount edits are heard against the current sweep.
   the panel from TIMER1 at 1 ms, above the audio ISR's
   priority, one step per full detent, buttons debounced with
   latched press edges (`hal/hal_jieli.c` `panel_sample`).
+- Realtime apply cost (2026-12-25): a CC24 sweep starved
+  3424/8051 DMA halves (42%) in the chip emulator — not the
+  interpolation arithmetic, but `flip_fx_set_params` redesigning
+  23 biquads, the 64-tap cab FIR (128 sin/cos in double) and
+  ~11 `pow()` coefficients on every 32-frame block while the
+  position smoothed. Fixed in three layers, all bit-identical
+  in result: `set_params` dirty-checks coefficient groups
+  against the applied params (cab FIR/biquads only on cab-model
+  change, channels share one design), morph applies are
+  rate-limited to one per 128 frames at ≥5 permille movement
+  (endpoints bypass), and `flip_morph_advance`/interpolation
+  are fixed-point with cached coefficients (no division per
+  block, no int64 division per PID). Proven by
+  `emulator/tools/switch-stress-check.py` (all scenarios
+  starved=0) plus host equivalence tests (incremental applies
+  == fresh-init coefficients).

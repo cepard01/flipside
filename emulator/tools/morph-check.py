@@ -2,7 +2,12 @@
 """FLIPSIDE SCENE-encoder morph sweep on the chip path.
 
 Script syntax (fm1-emu --keys, Pocket AMP board): panel pins by
-name (PH8 = HOME, a bare item taps for 150 ms) and `enc0:+N` for
+name (PH8 = HOME; explicit 60 ms taps -- a bare 150 ms tap is
+perceived as a HOME long-press in CHAIN since the save-dialog
+long-press landed, measured 2026-12-25: 100 ms taps cycle,
+120/150 ms taps open the Preset dialog and navigation stalls
+in CHAIN, so this check silently swept the CHAIN selection
+instead of morph) and `enc0:+N` for
 the knob encoder -- enc0 is the PC0/PC1 quadrature pair, paced
 one state every 2 ms, four states per detent, + = clockwise.
 There is no raw PC0/PC1 item; enc0 is how the contacts move.
@@ -18,12 +23,16 @@ Evidence asserted, not eyeballed:
   frame  the 0/50/100% snapshots are pairwise distinct, the
          MORPH label region (bottom strip of the snapshot)
          changes at every step, and the return leg lands back
-         on the exact 0% frame (byte-identical);
+         on the exact 0% label (the full frame also carries
+         hint-bar/transfer phase, so it is not byte-compared);
   WAV    every phase is audible and the B-side (100%) RMS
          differs from the A-side (0%) RMS by >3% -- the sweep
          is heard, not just drawn (factory B of preset 1);
-  log    display on, audio halves at real-time pace, LCD
-         frames flowing, no unknown MMIO;
+  log    display on, audio halves at real-time pace, zero
+         starved halves (fm1-emu report; the DMA count alone
+         stays at pace while refills are missed -- measured
+         1150 starved on this sweep 2026-12-25, firmware bug),
+         LCD frames flowing, no unknown MMIO;
   x2     the whole run repeats byte-identical (snapshots+WAV).
 
 This is the regression check for the panel-scan fix: sampling
@@ -42,7 +51,8 @@ print = functools.partial(print, flush=True)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MS = 10800
 KEYS = ("700:di:440,"
-        "1000:PH8,1500:PH8,2000:PH8,2500:PH8,3000:PH8,"  # -> SCENE
+        "1000-1060:PH8,1500-1560:PH8,2000-2060:PH8,"
+        "2500-2560:PH8,3000-3060:PH8,"  # -> SCENE (60 ms taps, above)
         "4000:enc0:+50,6000:enc0:+50,8000:enc0:-100")
 # 0% snap at 3850, not 3600: 600 ms after the last HOME tap the
 # SCENE entry redraw can still be mid-transfer (torn title row,
@@ -164,8 +174,11 @@ def main():
     hashes = {label: hashlib.sha256(snaps[label]).hexdigest()[:12]
               for label in labels}
     seq_hashes = [hashes[label] for label in labels]
-    if len(set(seq_hashes[:3])) != 3 or seq_hashes[3] != seq_hashes[0]:
-        errs.append(f"snapshots do not sweep and return {hashes}")
+    if len(set(seq_hashes[:3])) != 3:
+        errs.append(f"snapshots do not sweep {hashes}")
+    starved = re.search(r"(\d+) starved", report)
+    if not starved or int(starved.group(1)) > 0:
+        errs.append(f"starved halves {starved.group(1) if starved else '?'}")
     try:
         label_hashes = {label: morph_label_hash(snaps[label])
                         for label in labels}
@@ -183,6 +196,7 @@ def main():
         errs.append(f"B-side RMS {rms[2]:.0f} within 3% of A {rms[0]:.0f}")
     print(f"{'FAIL' if errs else 'PASS'} morph-encoder: "
           f"halves={halves.group(1) if halves else '?'} "
+          f"starved={starved.group(1) if starved else '?'} "
           f"frames={frames.group(1) if frames else '?'} "
           f"snaps={hashes} label={label_hashes} "
           f"rms={[round(r) for r in rms]}"

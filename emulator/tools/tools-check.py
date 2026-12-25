@@ -40,6 +40,20 @@ tail must swing hard versus the identical run without PUSH
 (assignable automation really moving a parameter on the chip
 path; docs/automation.md).
 
+Panel taps are explicit 60 ms holds (tap() below): a bare
+--keys tap is 150 ms, which the firmware perceives as a HOME
+long-press in CHAIN (save dialog; navigation stalls there and
+every scenario silently runs on the wrong screen -- measured
+2026-12-25, see morph-check.py). With bare taps this check
+reported pitch P440/P220 identical on/off (PUSH opened PARAM,
+the harmonizer never engaged) and auto swing 2.33 vs 1.58
+(encoder edits in CHAIN, not AUTO). 60 ms taps reach the named
+screens: pitch ratio 0.2200 vs 0.0007 off, auto swing 7.61 vs
+1.30 off. (Tuner 28 frames was separate and real: TUNER was
+reached, but the int64 autocorrelation over a 2048 window
+starved the render; fixed in flip_tools.c -- int32 scaled
+correlation, conf^2 peak picking, 1536 window -- now 35.)
+
     FLIPSIDE_BIN=/path/flipside.bin python3 tools/tools-check.py
 """
 import math, os, re, struct, subprocess, sys, tempfile
@@ -47,6 +61,16 @@ import math, os, re, struct, subprocess, sys, tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MS = 6000
 HALVES_FLOOR = 3814  # same floor as realtime-check.py
+
+
+def tap(t, pin):
+    """Explicit 60 ms panel tap at t ms (see docstring: a bare
+    150 ms tap reads as a HOME long-press and stalls in CHAIN)."""
+    return f"{t}-{t + 60}:{pin}"
+
+
+def home(*times):
+    return ",".join(tap(t, "PH8") for t in times)
 
 
 def run(emu, xip, keys, ms=MS, extra=()):
@@ -107,13 +131,12 @@ def main():
         fh.write(b"\0" * 0x120 + open(fw, "rb").read())
     ok = True
     try:
-        h, f, p, _t, _s = run(emu, xip, "800:PH8,1100:PH8,1400:di:440")
+        h, f, p, _t, _s = run(emu, xip, home(800, 1100) + ",1400:di:440")
         good = h >= HALVES_FLOOR and f >= 30 and p >= 500
         ok &= good
         print(f"{'PASS' if good else 'FAIL'} tuner DI440: {h} halves, "
               f"{f} lcd frames, wav peak {p}")
-        h, f, click_peak, _t, _s = run(emu, xip,
-                                    "800:PH8,1100:PH8,1400:PH8")
+        h, f, click_peak, _t, _s = run(emu, xip, home(800, 1100, 1400))
         good = h >= HALVES_FLOOR and f >= 30 and click_peak >= 4000
         ok &= good
         print(f"{'PASS' if good else 'FAIL'} metronome click: {h} halves, "
@@ -122,15 +145,17 @@ def main():
         # Keys are ms from boot; loop records ~1.2 s, then the
         # second half of the WAV is loop-only over silence.
         h, f, p, t, _s = run(emu, xip,
-                         "800:PH8,1100:PH8,1400:PH8,1700:PH8,"
-                         "2000:di:440,2300:PH6,3500:PH6,3800:di:0x0")
+                         home(800, 1100, 1400, 1700) +
+                         ",2000:di:440," + tap(2300, "PH6") + "," +
+                         tap(3500, "PH6") + ",3800:di:0x0")
         good = h >= HALVES_FLOOR and f >= 30 and t >= 500
         ok &= good
         print(f"{'PASS' if good else 'FAIL'} looper DI440 loop: "
               f"{h} halves, {f} lcd frames, wav tail peak {t}")
         # DRUMS: HOME x3 -> METRO, RIGHT -> DRUMS row, PUSH start.
         h, f, p, _t, _s = run(emu, xip,
-                          "800:PH8,1100:PH8,1400:PH8,1700:PA3,2000:PH6")
+                          home(800, 1100, 1400) + "," +
+                          tap(1700, "PA3") + "," + tap(2000, "PH6"))
         # Chip pot trim scales click and drums alike, so assert
         # the backing peak clearly above the click-only peak.
         good = (h >= HALVES_FLOOR and f >= 30 and p >= 7000
@@ -140,10 +165,10 @@ def main():
               f"halves, {f} lcd frames, wav peak {p}")
         # PITCH: HOME x7 -> PITCH, PUSH on (OCT UP) over DI 220;
         # control run identical without the PUSH.
-        keys = ("800:di:220,1000:PH8,1500:PH8,2000:PH8,2500:PH8,"
-                "3000:PH8,3500:PH8,4000:PH8")
+        keys = "800:di:220," + home(*[1000 + 500 * i
+                                        for i in range(7)])
         _h, _f, _p, _t, off = run(emu, xip, keys, ms=10000)
-        h, f, p, _t, on = run(emu, xip, keys + ",4500:PH6", ms=10000)
+        h, f, p, _t, on = run(emu, xip, keys + "," + tap(4500, "PH6"), ms=10000)
         tail_off = off[len(off) * 2 // 3:]
         tail_on = on[len(on) * 2 // 3:]
         ratio_off = (seg_power(tail_off, 440) /
@@ -159,8 +184,8 @@ def main():
               f"P440/P220 off={ratio_off:.4f} on={ratio_on:.4f}")
         # KEYS: HOME x8 -> KEYS, PUSH arp on, held chord via
         # scripted USB-MIDI (note-ons only, arp cycles it).
-        keys = ",".join(f"{800 + 500 * i}:PH8" for i in range(8))
-        keys += ",4800:PH6"
+        keys = home(*[800 + 500 * i for i in range(8)])
+        keys += "," + tap(4800, "PH6")
         midi = "5200:903c64,5400:904064,5600:904364"
         h, f, p, t, _s = run(emu, xip, keys, ms=10000,
                              extra=("--usb", "--usb-midi", midi))
@@ -174,26 +199,27 @@ def main():
         # 100 -> MASTER with RIGHT/LEFT row selects + enc0, DI
         # 220 constant; control run is identical without PUSH.
         keys = ["800:di:220"]
-        keys += [f"{1000 + 500 * i}:PH8" for i in range(9)]
+        keys += [tap(1000 + 500 * i, "PH8") for i in range(9)]
         keys += [
-            "5500:PA3", "5800:PA3",      # RATE row
+            tap(5500, "PA3"), tap(5800, "PA3"),      # RATE row
             "6100:enc0:+65",             # rate 35 -> 100 (12 Hz)
-            "6900:PA3", "7200:PA3",      # DEPTH row
+            tap(6900, "PA3"), tap(7200, "PA3"),      # DEPTH row
             "7500:enc0:+50",             # depth 50 -> 100
-            "8300:PA3",                  # TARGET row
+            tap(8300, "PA3"),                  # TARGET row
             # Discrete rows step once per encoder event, so
             # space the detents instead of sending +3/+2 bursts
             # (the panel poll may aggregate a burst into one
             # direction step).
             "8600:enc0:+1", "8900:enc0:+1", "9200:enc0:+1",
             # delay_mix -> reverb_mix -> reverb_decay -> master
-            "9500:PA1", "9800:PA1", "10100:PA1", "10400:PA1",
+            tap(9500, "PA1"), tap(9800, "PA1"),
+            tap(10100, "PA1"), tap(10400, "PA1"),
             "10700:enc0:+1", "11000:enc0:+1",
             # SINE -> TRI -> SQUARE
         ]
         base = ",".join(keys)
         _h, _f, _p, _t, off = run(emu, xip, base, ms=15000)
-        h, f, p, _t, on = run(emu, xip, base + ",11300:PH6",
+        h, f, p, _t, on = run(emu, xip, base + "," + tap(11300, "PH6"),
                               ms=15000)
         swing_off = rms_swing(off, 12000)
         swing_on = rms_swing(on, 12000)

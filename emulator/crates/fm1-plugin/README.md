@@ -100,7 +100,7 @@ per-user folders by default, so the plugin shows up after their next plugin scan
 ## Releases
 
 The plugin is released with the rest of the emulator (`.github/workflows/release.yml`, on a tag
-`v<version>`; [docs/releases/README.md](../../docs/releases/README.md) has the steps). Its
+`v<version>`; [docs/releases/README.md](https://github.com/joakimeriksson/fm1-emu/blob/main/docs/releases/README.md) has the steps). Its
 version, in this crate's `Cargo.toml`, is the workspace's. On an Apple silicon runner the
 workflow:
 1. runs the tests;

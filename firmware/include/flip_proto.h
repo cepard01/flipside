@@ -107,6 +107,12 @@ enum {
      * slots, destructive; 2 = keep slots for backup restore)
      * replies with the GET payload. See flip_app.h. */
     FLIP_CMD_GET_INSTALL = 0x69, FLIP_CMD_SET_INSTALL,
+    /* Pedalboard (flip_pedalboard.h, docs/pedalboard.md):
+     * GET -> [slot_target[16], fs_slot[4], on_mask u16 LE,
+     * audible_mask u16 LE, model_id[16]] (40 B); SET
+     * [subop, a, b, config[20] for subop 0] (subops at
+     * flip_app_pedalboard in flip_app.h), reply is GET. */
+    FLIP_CMD_GET_PEDALBOARD = 0x6B, FLIP_CMD_SET_PEDALBOARD,
     FLIP_CMD_RESPONSE = 0x7E,
     FLIP_CMD_ERROR = 0x7F
 };

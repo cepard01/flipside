@@ -11,16 +11,14 @@
 #include "flip_app.h" /* KEYS controller disconnect event */
 #include <string.h>
 
-/* Big state lives in the chip POOL region like flip_fx/fb;
- * on host the section attribute is a no-op. */
-#ifdef FLIP_CHIP_JIELI
-#define FLIP_POOL __attribute__((section(".pool"), aligned(32)))
-#else
-#define FLIP_POOL
-#endif
-
-FLIP_POOL static flip_ble_radio_endpoint_t ble_ep;
-FLIP_POOL static flip_ble_bond_store_t ble_bonds;
+/* Endpoint + bonds live in plain .bss (the 72 KiB RAM window),
+ * not POOL: POOL capacity is 368,384 B (app.ld 0x59F00, not
+ * 368 KiB) and flip_fx + fb + loop_buf leave only ~320 B of it
+ * free, while cross .bss uses ~31 KiB of 72 KiB. QA audit
+ * 2026-12-25, docs/memory-map.md. Both regions are zeroed at
+ * boot (hal_jieli.c flip_cstart), so semantics are unchanged. */
+static flip_ble_radio_endpoint_t ble_ep;
+static flip_ble_bond_store_t ble_bonds;
 static flip_ble_gatt_t ble_gatt;
 static uint8_t ble_adv[FLIP_BLE_ADV_DATA_MAX];
 static uint8_t ble_adv_len;

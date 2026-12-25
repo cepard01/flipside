@@ -15,6 +15,8 @@ otherwise: **FLIPSIDE has never been flashed to real hardware.**
 | [ultrarig-gap-map.md](ultrarig-gap-map.md) | Clean-room feature comparison and remaining gaps, labelled partial where partial |
 | [architecture.md](architecture.md) | Architecture and base invariants (portable source, HAL split) |
 | [release-checklist.md](release-checklist.md) | Gate any future release must pass |
+| [releasing.md](releasing.md) | Semver policy, tag plan, draft release notes |
+| [bluetooth-calibration.md](bluetooth-calibration.md) | BTIF calibration fence, radio-off/BLE user-build plan |
 | [test-matrix.md](test-matrix.md) | Test matrix, preset/UI audit, evidence conventions |
 
 ## Features (beyond stock)
@@ -28,6 +30,7 @@ otherwise: **FLIPSIDE has never been flashed to real hardware.**
 | [pitch.md](pitch.md) | Harmonizer, whammy and retune modes |
 | [keys.md](keys.md) | KEYS synth and dedicated piano/synth mode |
 | [automation.md](automation.md) | Assignable LFO + envelope automation |
+| [pedalboard.md](pedalboard.md) | Pedalboard mode: 16 stompboxes over existing blocks, assignable slots + footswitch stomps |
 | [dsp-quality.md](dsp-quality.md) | DSP quality measurements and budgets |
 | [ir85.md](ir85.md) | 85 ms long IR: partitioned-convolution DSP proven standalone, integration blockers |
 

@@ -72,7 +72,8 @@ def main():
     if stock and os.path.exists(stock):
         ok &= scenario(emu, "stock-panel", [
             "--fast", "--fwsc", os.path.abspath(stock), "--ms", "4000",
-            "--keys", "1000:PA3,1300:di:440,2000:PH8",
+            # 60 ms PH8 tap (bare tap = 150 ms HOME long-press)
+            "--keys", "1000:PA3,1300:di:440,2000-2060:PH8",
             "--wav", "out.wav"], args.runs)
     else:
         print("SKIP stock-panel: $STOCK_FWSC unset/missing")

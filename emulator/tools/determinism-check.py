@@ -98,7 +98,8 @@ def main():
             "--fast", "--fwsc", os.path.abspath(stock), "--ms", "4000",
             "--snap", "1900,3900", "--wav", "out.wav",
             "--flash-out", "flash.bin", "--usb-data",
-            "--keys", "1000:PA3,1300:di:440,2000:PH8",
+            # 60 ms PH8 tap (bare tap = 150 ms HOME long-press)
+            "--keys", "1000:PA3,1300:di:440,2000-2060:PH8",
             "--ble-peer", "2200:connect,2400:midi:903c64,"
                           "2600:midi:803c00,3000:disconnect"])
     else:

@@ -1172,6 +1172,9 @@ int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
      * Real parts wrap or fault there; callers chunk at
      * FLIP_FLASH_PAGE, which is portable across parts. */
     if (len > FLIP_FLASH_PAGE - (addr % FLIP_FLASH_PAGE)) return -1;
+    /* Calibration fence: runtime writes only in the journal. */
+    if (addr < FLIP_FLASH_WRITABLE_BASE ||
+        addr + len > FLIP_FLASH_WRITABLE_END) return -1;
     for (uint32_t i = 0; i < len; i++) {
         emu_flash[addr + i] &= buf[i];  /* 1->0 only, no erase */
     }
@@ -1181,7 +1184,9 @@ int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
 int flip_flash_erase_sector(uint32_t addr)
 {
     if (addr % FLIP_FLASH_SECTOR != 0 ||
-        addr > FLIP_FLASH_SIZE - FLIP_FLASH_SECTOR) {
+        addr > FLIP_FLASH_SIZE - FLIP_FLASH_SECTOR ||
+        addr < FLIP_FLASH_WRITABLE_BASE ||
+        addr + FLIP_FLASH_SECTOR > FLIP_FLASH_WRITABLE_END) {
         return -1;
     }
     memset(emu_flash + addr, 0xFF, FLIP_FLASH_SECTOR);
@@ -1802,34 +1807,55 @@ static int emu_render_di(const char *in_path, const char *out_path,
 
 
 /* Deterministic screen dumps: walk every screen with scripted
- * taps and dump one PPM per screen (docs/emulator.md). */
+ * gestures and dump one PPM per screen (docs/emulator.md).
+ * The walk covers all UI_MODE_COUNT screens and asserts the
+ * mode after each step, so a new screen or a navigation change
+ * fails here instead of silently mislabelling frames (the walk
+ * once stopped at 17 screens while the UI had grown to 22).
+ * Step encoding: positive = tap that button, negative = hold
+ * that button 700 ms (long-press). */
 static int emu_dump_screens(const char *dir)
 {
-    static const struct { const char *name; uint32_t taps[3]; } walk[] = {
-        { "home",     { 0, 0, 0 } },
-        { "chain",    { FLIP_BTN_HOME, 0, 0 } },
-        { "model",    { FLIP_BTN_PARA, 0, 0 } },
-        { "param",    { FLIP_BTN_PUSH, FLIP_BTN_PUSH, 0 } },
-        { "tuner",    { FLIP_BTN_PUSH, FLIP_BTN_HOME, 0 } },
-        { "metro",    { FLIP_BTN_HOME, 0, 0 } },
-        { "looper",   { FLIP_BTN_HOME, 0, 0 } },
-        { "scene",    { FLIP_BTN_HOME, 0, 0 } },
-        { "morph",    { FLIP_BTN_HOME, 0, 0 } },
-        { "settings", { FLIP_BTN_HOME, 0, 0 } },
-        { "stage",    { FLIP_BTN_HOME, 0, 0 } },
-        { "presets",  { FLIP_BTN_HOME, 0, 0 } },
-        { "global-eq", { FLIP_BTN_HOME, 0, 0 } },
-        { "setlist",  { FLIP_BTN_HOME, 0, 0 } },
-        { "connect",  { FLIP_BTN_HOME, 0, 0 } },
-        { "system",   { FLIP_BTN_HOME, 0, 0 } },
-        { "nam",      { FLIP_BTN_HOME, 0, 0 } },
+    static const struct {
+        const char *name; ui_mode_t mode; int32_t steps[3];
+    } walk[] = {
+        { "home",       UI_HOME,       { 0, 0, 0 } },
+        { "chain",      UI_CHAIN,      { FLIP_BTN_HOME, 0, 0 } },
+        { "param",      UI_PARAM,      { FLIP_BTN_PUSH, 0, 0 } },
+        { "pedalboard", UI_PEDALBOARD,
+          { FLIP_BTN_PUSH, -(int32_t)FLIP_BTN_PARA, 0 } },
+        { "model",      UI_MODEL,
+          { -(int32_t)FLIP_BTN_PARA, FLIP_BTN_PARA, 0 } },
+        { "tuner",      UI_TUNER,
+          { FLIP_BTN_PUSH, FLIP_BTN_HOME, 0 } },
+        { "metro",      UI_METRO,      { FLIP_BTN_HOME, 0, 0 } },
+        { "looper",     UI_LOOPER,     { FLIP_BTN_HOME, 0, 0 } },
+        { "scene",      UI_SCENE,      { FLIP_BTN_HOME, 0, 0 } },
+        { "morph",      UI_MORPH,      { FLIP_BTN_HOME, 0, 0 } },
+        { "pitch",      UI_PITCH,      { FLIP_BTN_HOME, 0, 0 } },
+        { "keys",       UI_KEYS,       { FLIP_BTN_HOME, 0, 0 } },
+        { "auto",       UI_AUTO,       { FLIP_BTN_HOME, 0, 0 } },
+        { "settings",   UI_SETTINGS,   { FLIP_BTN_HOME, 0, 0 } },
+        { "stage",      UI_STAGE,      { FLIP_BTN_HOME, 0, 0 } },
+        { "presets",    UI_PRESETS,    { FLIP_BTN_HOME, 0, 0 } },
+        { "global-eq",  UI_GLOBAL_EQ,  { FLIP_BTN_HOME, 0, 0 } },
+        { "setlist",    UI_SETLIST,    { FLIP_BTN_HOME, 0, 0 } },
+        { "connect",    UI_CONNECT,    { FLIP_BTN_HOME, 0, 0 } },
+        { "system",     UI_SYSTEM,     { FLIP_BTN_HOME, 0, 0 } },
+        { "nam",        UI_NAM,        { FLIP_BTN_HOME, 0, 0 } },
+        { "rename",     UI_RENAME,
+          { FLIP_BTN_HOME, -(int32_t)FLIP_BTN_PUSH, 0 } },
     };
-    /* Extra gate frames after the walk: unsaved dialog, rename
-     * (long PUSH), DLY model list (HOME enc=block, PUSH=model). */
+    _Static_assert(sizeof(walk) / sizeof(walk[0]) == UI_MODE_COUNT,
+                   "dump-screens walk must cover every UI screen");
     for (size_t i = 0; i < sizeof(walk) / sizeof(walk[0]); i++) {
-        for (int t = 0; t < 3 && walk[i].taps[t]; t++)
-            if (flip_emu_gesture_tap(walk[i].taps[t]) < 0)
-                return -1;
+        for (int t = 0; t < 3 && walk[i].steps[t]; t++) {
+            int32_t step = walk[i].steps[t];
+            int rc = step > 0
+                ? flip_emu_gesture_tap((uint32_t)step)
+                : flip_emu_gesture_hold((uint32_t)-step, 700);
+            if (rc < 0) return -1;
+        }
         if (strcmp(walk[i].name, "setlist") == 0) {
             /* Ordered list with a live position for the frame. */
             const uint8_t entries[5] = { 0, 2, 1, 3, 5 };
@@ -1843,6 +1869,12 @@ static int emu_dump_screens(const char *dir)
             flip_app_set_global_eq(&eq, false);
         }
         flip_app_main_iter();
+        if (flip_app_ui_mode() != walk[i].mode) {
+            flip_log("emu: screen %s expected mode %d, got %d\n",
+                     walk[i].name, (int)walk[i].mode,
+                     (int)flip_app_ui_mode());
+            return -1;
+        }
         char path[512];
         snprintf(path, sizeof(path), "%s/%s.ppm", dir, walk[i].name);
         if (emu_dump_ppm(path) < 0) return -1;
@@ -1851,9 +1883,11 @@ static int emu_dump_screens(const char *dir)
         if (strcmp(walk[i].name, "setlist") == 0)
             flip_app_load_preset(0); /* restore for extra frames */
     }
+    /* Extra gate frames after the walk: model lists, param,
+     * unsaved dialog, rename, chain-move. */
     {
         char path[512];
-        (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* -> HOME */
+        (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* rename cancel -> HOME */
         (void)flip_emu_gesture_encoder(1); /* DRIVE -> AMP block */
         (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* MODEL AMP */
         flip_app_main_iter();
@@ -1877,8 +1911,8 @@ static int emu_dump_screens(const char *dir)
         (void)flip_emu_gesture_tap(FLIP_BTN_PUSH); /* back CHAIN */
         (void)flip_emu_gesture_tap(FLIP_BTN_HOME); /* TUNER */
         /* Walk HOME cycle back to HOME for the dialog frames
-         * (TUNER..NAM = 13 taps). */
-        for (int k = 0; k < 13; k++)
+         * (TUNER..NAM->HOME = 16 taps). */
+        for (int k = 0; k < 16; k++)
             (void)flip_emu_gesture_tap(FLIP_BTN_HOME);
         (void)flip_emu_gesture_tap(FLIP_BTN_PLUS); /* dirty */
         (void)flip_emu_gesture_tap(FLIP_BTN_RIGHT); /* dialog */

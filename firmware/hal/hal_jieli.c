@@ -1498,6 +1498,10 @@ int flip_flash_write(uint32_t addr, const uint8_t *buf, uint32_t len)
     /* NOR page rule: a single HAL write must not cross a 256 B page
      * (same contract as the emulator HAL, cycle 12). */
     if ((addr & 0xFFu) + len > 256u) return -1;
+    /* Calibration fence: runtime writes only in the journal;
+     * BTIF/OTP/USR/key_mac and head/app/VM are never written. */
+    if (addr < FLIP_FLASH_WRITABLE_BASE ||
+        addr + len > FLIP_FLASH_WRITABLE_END) return -1;
     return fl_write(addr, buf, len);
 }
 
@@ -1505,6 +1509,8 @@ int flip_flash_erase_sector(uint32_t addr)
 {
     uint32_t took = 0;
     if (addr >= FM1_FLASH_XIP_SIZE || (addr & 0xFFFu)) return -1;
+    if (addr < FLIP_FLASH_WRITABLE_BASE ||
+        addr + FLIP_FLASH_SECTOR > FLIP_FLASH_WRITABLE_END) return -1;
     return fl_erase4k(addr, &took);
 }
 
