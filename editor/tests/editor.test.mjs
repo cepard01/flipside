@@ -268,7 +268,7 @@ test('mock loopback: ping/preset/params/select', async () => {
   assert.deepEqual(ping, { version: 1, slot: 0, pidCount: 62, irLen: 0 });
   const preset = await client.getPreset();
   assert.equal(preset.slot, 0);
-  assert.equal(preset.name, 'CLEAN');
+  assert.equal(preset.name, 'SUNDAY CLEAN');
   assert.equal(preset.dirty, false);
   assert.equal(await client.setParam(3, 250), 100, 'clamped echo');
   assert.equal(await client.getParam(3), 100);
@@ -276,7 +276,7 @@ test('mock loopback: ping/preset/params/select', async () => {
   await assert.rejects(() => client.getParam(99), /ERROR/);
   assert.equal(await client.selectPreset(4), 4);
   const p4 = await client.getPreset();
-  assert.equal(p4.name, 'GLASS LAKE');
+  assert.equal(p4.name, 'DOTTED GRACE');
   assert.equal(p4.dirty, false, 'select discards edits');
   const all = await client.getAllParams();
   assert.equal(all.length, 62);

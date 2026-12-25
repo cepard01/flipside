@@ -291,15 +291,15 @@ typedef struct {
     uint8_t delay_model, reverb_model, space;
 } factory_entry_t;
 static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
-    /* P05..P12 clean / ambient */
-    { "GLASS LAKE",     FLIP_AMP_CHIME,    FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 20, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
-    { "WARM ROOM",      FLIP_AMP_WARM,     FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 25, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
-    { "JAZZ CLUB",      FLIP_AMP_JAZZ,     FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 18, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   1 },
+    /* P05..P12 worship / clean (church + show) */
+    { "DOTTED GRACE",   FLIP_AMP_CHIME,    FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 20, FLIP_MOD_CHORUS,  FLIP_DELAY_DOTTED,   FLIP_REVERB_HALL,   2 },
+    { "WARM HYMN",      FLIP_AMP_WARM,     FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 25, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "QUIET PRAYER",      FLIP_AMP_JAZZ,     FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 18, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   1 },
     { "SURF BREAK",     FLIP_AMP_SURF,     FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 30, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
-    { "ACOUSTIC AIR",   FLIP_AMP_ACOUSTIC, FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 15, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  2 },
+    { "ACOUSTIC LIVE",   FLIP_AMP_ACOUSTIC, FLIP_CAB_AIR_2X12,      FLIP_DRIVE_BOOST, 15, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  2 },
     { "PORCH LIGHT",    FLIP_AMP_TWEED,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    35, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_SPRING, 1 },
-    { "CLEAN STACK",    FLIP_AMP_CLEAN,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_BOOST, 35, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   0 },
-    { "MIDNIGHT CLEAN", FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 22, FLIP_MOD_VIBRATO,  FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  2 },
+    { "SHOW CLEAN",    FLIP_AMP_CLEAN,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_BOOST, 35, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   0 },
+    { "AMBIENT PAD",    FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 22, FLIP_MOD_CHORUS,   FLIP_DELAY_DOTTED,   FLIP_REVERB_SHIMMER,2 },
     /* P13..P20 edge / blues */
     { "EDGE OF TOWN",   FLIP_AMP_EDGE,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    45, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
     { "BLUES PORCH",    FLIP_AMP_BLUES,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    50, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_SPRING, 1 },
@@ -334,7 +334,7 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     /* P41..P50 ambient / modulation */
     { "CLOUD CHORUS",   FLIP_AMP_CHIME,    FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 25, FLIP_MOD_CHORUS,  FLIP_DELAY_TAPE,     FLIP_REVERB_CLOUD,  2 },
     { "PHASE MOON",     FLIP_AMP_WARM,     FLIP_CAB_2X12,          FLIP_DRIVE_BOOST, 30, FLIP_MOD_PHASER,  FLIP_DELAY_TAPE,     FLIP_REVERB_PLATE,  2 },
-    { "TREMOLO BAY",    FLIP_AMP_SURF,     FLIP_CAB_2X10,          FLIP_DRIVE_BOOST, 28, FLIP_MOD_TREMOLO, FLIP_DELAY_PINGPONG, FLIP_REVERB_SPRING, 1 },
+    { "TREMOLO BAY",    FLIP_AMP_SURF,     FLIP_CAB_2X10,          FLIP_DRIVE_BOOST, 36, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
     { "FLANGE RIVER",   FLIP_AMP_CLEAN,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 32, FLIP_MOD_FLANGER, FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
     { "ECHO CANYON",    FLIP_AMP_EDGE,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    42, -1,               FLIP_DELAY_DOTTED, FLIP_REVERB_HALL,   2 },
     { "TAPE GHOST",     FLIP_AMP_BLUES,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    45, -1,               FLIP_DELAY_REVERSE,     FLIP_REVERB_HALL,   2 },
@@ -350,7 +350,7 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "JAZZ BOX",       FLIP_AMP_JAZZ,     FLIP_CAB_1X12,          FLIP_DRIVE_BOOST, 24, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
     { "ACOUSTIC WARM",  FLIP_AMP_ACOUSTIC, FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 18, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
     { "NYLON TOUCH",    FLIP_AMP_ACOUSTIC, FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 16, FLIP_MOD_VIBRATO, FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   1 },
-    { "PICKIN PORCH",   FLIP_AMP_TWEED,    FLIP_CAB_2X10,          FLIP_DRIVE_OD,    40, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
+    { "PICKIN PORCH",   FLIP_AMP_TWEED,    FLIP_CAB_2X10,          FLIP_DRIVE_OD,    48, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_SPRING, 1 },
     { "CHICKEN PICK",   FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 36, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
     { "LOW RIDER",      FLIP_AMP_BLUES,    FLIP_CAB_4X10,          FLIP_DRIVE_OD,    52, FLIP_MOD_TREMOLO, FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
     /* P61..P70 experimental / heavy */
@@ -364,7 +364,7 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "RECTO LEAD",     FLIP_AMP_RECTO,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_DIST,  80, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   2 },
     { "SOLO BURN",      FLIP_AMP_SOLO,     FLIP_CAB_4X12,          FLIP_DRIVE_OD,    85, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
     { "STACK BURN",     FLIP_AMP_STACK,    FLIP_CAB_VINTAGE_4X12,  FLIP_DRIVE_OD,    76, FLIP_MOD_PHASER,  FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
-    /* P71..P80 finale */
+    /* P71..P80 show finale */
     { "FIRST LIGHT",    FLIP_AMP_CLEAN,    FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 22, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_HALL,   2 },
     { "LAST TRAIN",     FLIP_AMP_EDGE,     FLIP_CAB_2X12,          FLIP_DRIVE_OD,    52, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
     { "BLUE HOUR",      FLIP_AMP_BLUES,    FLIP_CAB_DARK_2X12,     FLIP_DRIVE_OD,    48, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
@@ -374,12 +374,13 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "CLEAR SKY",      FLIP_AMP_ACOUSTIC, FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 24, FLIP_MOD_CHORUS,  FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
     { "ROUGH EDGE",     FLIP_AMP_GRIT,     FLIP_CAB_1X12,          FLIP_DRIVE_OD,    60, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
     { "FINAL SOLO",     FLIP_AMP_SOLO,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_OD,    83, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
-    { "FLIPSIDE",       FLIP_AMP_LEAD,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  70, FLIP_MOD_PHASER,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
+    { "FLIPSIDE LIVE",  FLIP_AMP_LEAD,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  70, FLIP_MOD_PHASER,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
 };
 
 static const char *factory_preset_name(uint8_t slot)
 {
-    static const char *legacy[4] = { "CLEAN", "CRUNCH", "HIGH GAIN", "LEAD" };
+    static const char *legacy[4] = { "SUNDAY CLEAN", "PRAISE DRIVE",
+                                     "CELEBRATION", "GLORY LEAD" };
     if (slot < 4) return legacy[slot];
     if (slot < FLIP_FACTORY_PRESET_COUNT)
         return factory_table[slot - 4].name;
@@ -388,21 +389,21 @@ static const char *factory_preset_name(uint8_t slot)
 
 uint8_t flip_app_factory_category(uint8_t slot)
 {
-    if (slot < 4) return FLIP_FACTORY_CAT_ESSENTIALS;
-    if (slot < 12) return FLIP_FACTORY_CAT_CLEAN;
+    if (slot < 4) return FLIP_FACTORY_CAT_LIVE;
+    if (slot < 12) return FLIP_FACTORY_CAT_WORSHIP;
     if (slot < 20) return FLIP_FACTORY_CAT_BLUES;
     if (slot < 30) return FLIP_FACTORY_CAT_ROCK;
     if (slot < 40) return FLIP_FACTORY_CAT_METAL;
     if (slot < 50) return FLIP_FACTORY_CAT_AMBIENT;
     if (slot < 60) return FLIP_FACTORY_CAT_BASS_JAZZ_FUNK;
     if (slot < 70) return FLIP_FACTORY_CAT_EXPERIMENTAL;
-    return FLIP_FACTORY_CAT_FINALE;
+    return FLIP_FACTORY_CAT_SHOW;
 }
 const char *flip_app_factory_category_name(uint8_t slot)
 {
     static const char *names[FLIP_FACTORY_CAT_COUNT] = {
-        "ESSENTIALS", "CLEAN", "BLUES", "ROCK", "METAL",
-        "AMBIENT", "BASS/JAZZ/FUNK", "EXPERIMENTAL", "FINALE"
+        "LIVE", "WORSHIP", "BLUES", "ROCK", "METAL",
+        "AMBIENT", "BASS/JAZZ/FUNK", "EXPERIMENTAL", "SHOW"
     };
     if (slot >= FLIP_FACTORY_PRESET_COUNT) return NULL;
     return names[flip_app_factory_category(slot)];
@@ -421,10 +422,11 @@ typedef struct {
     int8_t wet_trim; /* added to space-derived wet mixes */
 } factory_profile_t;
 static const factory_profile_t factory_profiles[FLIP_FACTORY_CAT_COUNT] = {
-    /* ESSENTIALS (P01..P04 are hand-voiced below) */
+    /* LIVE (P01..P04 are hand-voiced below) */
     { 25, 25, 55, 55, 55, 50, 50, 50, 380, 35, 50, 35, 50, 40, 0 },
-    /* CLEAN: open top, firm comp, gentle gate */
-    { 14, 48, 52, 44, 58, 50, 46, 54, 380, 30, 58, 28, 42, 34, 0 },
+    /* WORSHIP: dotted-eighth delay (375 ms = .8th @120 BPM),
+     firm comp, open top, wet but intelligible in a room */
+    { 14, 52, 52, 46, 58, 50, 48, 54, 375, 38, 62, 24, 40, 32, 2 },
     /* BLUES: mid-forward, spring-friendly, loose gate */
     { 22, 28, 54, 56, 52, 52, 54, 50, 340, 28, 46, 30, 45, 36, 0 },
     /* ROCK: pushed mids, tight-ish gate, slap-to-solo delay */
@@ -437,7 +439,7 @@ static const factory_profile_t factory_profiles[FLIP_FACTORY_CAT_COUNT] = {
     { 18, 52, 58, 50, 48, 55, 50, 46, 300, 22, 42, 42, 55, 44, -4 },
     /* EXPERIMENTAL: grit and movement over polish */
     { 34, 18, 56, 48, 54, 53, 48, 52, 460, 42, 60, 46, 62, 50, 4 },
-    /* FINALE: best-of balance, stage-ready */
+    /* SHOW: best-of balance, stage-ready */
     { 26, 24, 54, 54, 56, 52, 52, 53, 400, 36, 54, 32, 50, 40, 2 },
 };
 
@@ -574,7 +576,7 @@ static void make_factory_preset(uint8_t slot)
     p.bass = 55; p.mid = 45; p.treble = 60;
     p.delay_mix = 18; p.reverb_mix = 35; p.reverb_decay = 55;
     p.master = 91; p.input_gain = 58; /* CLEAN trim, see table */
-    name = "CLEAN";
+    name = "SUNDAY CLEAN";
 
         break;
     case 1:
@@ -585,7 +587,7 @@ static void make_factory_preset(uint8_t slot)
     p.bass = 58; p.mid = 62; p.treble = 55;
     p.delay_mix = 12; p.reverb_mix = 22; p.reverb_decay = 45;
     p.master = 74; /* CRUNCH trim */
-    name = "CRUNCH";
+    name = "PRAISE DRIVE";
 
         break;
     case 2:
@@ -597,7 +599,7 @@ static void make_factory_preset(uint8_t slot)
     p.eq_low = 55; p.eq_mid = 45; p.eq_high = 55;
     p.delay_mix = 8; p.reverb_mix = 15; p.reverb_decay = 40;
     p.master = 70; /* RECTO trim */
-    name = "HIGH GAIN";
+    name = "CELEBRATION";
 
         break;
     case 3:
@@ -606,10 +608,11 @@ static void make_factory_preset(uint8_t slot)
     p.drive = 80;
     p.gate = 35; p.comp = 35;
     p.bass = 50; p.mid = 70; p.treble = 58;
-    p.delay_ms = 460; p.delay_fb = 45; p.delay_mix = 32;
+    p.delay_model = FLIP_DELAY_DOTTED;
+    p.delay_ms = 375; p.delay_fb = 42; p.delay_mix = 30;
     p.reverb_mix = 40; p.reverb_decay = 65;
-    p.master = 68; /* LEAD trim: was hard-clipping */
-    name = "LEAD";
+    p.master = 66; /* GLORY LEAD trim: dotted delay peaks */
+    name = "GLORY LEAD";
         break;
     default:
         break;
@@ -2048,12 +2051,16 @@ static void global_eq_edit(int32_t delta)
 /* Setlist record in reserved bank slot 127: "FLSL" | ver=1 |
  * count | pos | rsvd | entries[32] | crc32(first 40) LE | zeros
  * in the 768 B journal payload. Absent/corrupt/invalid ->
- * default P01..P04. Active is runtime only (boot inactive). */
+ * default live arc (see setlist_default). Active is runtime only (boot inactive). */
 static void setlist_default(void)
 {
     memset(&setlist, 0, sizeof(setlist));
-    setlist.count = 4;
-    for (int i = 0; i < 4; i++) setlist.entries[i] = (uint8_t)i;
+    /* Example live setlist (church/show arc): clean opening,
+     * dotted worship, praise drive, ambient pad, celebration,
+     * glory lead, arena rock, finale. User-editable. */
+    static const uint8_t live_arc[8] = { 0, 4, 1, 11, 2, 3, 20, 79 };
+    setlist.count = 8;
+    memcpy(setlist.entries, live_arc, sizeof(live_arc));
 }
 static void setlist_load(void)
 {

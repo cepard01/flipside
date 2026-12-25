@@ -266,7 +266,7 @@ int main(void)
     CHECK(peak_max <= 31000, "factory peak <= 31000 (headroom)");
     CHECK(rms_min > 300.0, "quietest factory preset still audible");
     CHECK(rms_max / rms_min < 2.65,
-          "preset level spread < 2.65x (set v2 loudness)");
+          "preset level spread < 2.65x (set v3 loudness)");
 
     int min_pd = 1000, min_pair_a = -1, min_pair_b = -1;
     bool audio_dup = false, name_dup = false;
@@ -292,6 +292,24 @@ int main(void)
            "min band distance (param-close) %.4f\n",
            min_pd, min_pair_a + 1, min_pair_b + 1, min_band_dist);
     CHECK(!name_dup, "factory names unique");
+    /* Live-ready naming (set v3): no generic placeholders, the
+     * church/show core is named for its job. */
+    bool generic = false;
+    for (int i = 0; i < FLIP_FACTORY_PRESET_COUNT; i++)
+        if (!names[i][0] || strcmp(names[i], "CLEAN") == 0 ||
+            strcmp(names[i], "CRUNCH") == 0 ||
+            strcmp(names[i], "HIGH GAIN") == 0 ||
+            strcmp(names[i], "LEAD") == 0)
+            generic = true;
+    CHECK(!generic, "all 80 factory presets meaningfully named");
+    CHECK(strcmp(names[0], "SUNDAY CLEAN") == 0 &&
+          strcmp(names[4], "DOTTED GRACE") == 0 &&
+          strcmp(names[79], "FLIPSIDE LIVE") == 0,
+          "live/worship core names pinned");
+    CHECK(strcmp(flip_app_factory_category_name(0), "LIVE") == 0 &&
+          strcmp(flip_app_factory_category_name(4), "WORSHIP") == 0 &&
+          strcmp(flip_app_factory_category_name(79), "SHOW") == 0,
+          "LIVE/WORSHIP/SHOW categories pinned");
     CHECK(!audio_dup, "no two factory presets render identically");
     CHECK(min_pd >= 4, "no near-duplicate factory voicings (params)");
     CHECK(min_band_dist > 0.10,
@@ -361,7 +379,7 @@ int main(void)
           flip_app_stored_preset_count() == 80,
           "STOCK set + choice persist across reboot");
     flip_app_load_preset(79);
-    CHECK(strcmp(flip_app_current_preset()->name, "FLIPSIDE") == 0 &&
+    CHECK(strcmp(flip_app_current_preset()->name, "FLIPSIDE LIVE") == 0 &&
           flip_app_scene_enabled(3),
           "seeded P80 loads from bank with scenes");
 

@@ -658,8 +658,9 @@
     <h2>Install / preset source</h2>
     <p class="note">On first install the pedal asks the same
       question: write the <b>80 curated FLIPSIDE stock presets</b>
-      (set v2, categories ESSENTIALS/CLEAN/BLUES/ROCK/METAL/
-      AMBIENT/BASS-JAZZ-FUNK/EXPERIMENTAL/FINALE, scenes A-D
+      (set v3, live-ready for church/show: LIVE/WORSHIP/BLUES/
+      ROCK/METAL/AMBIENT/BASS-JAZZ-FUNK/EXPERIMENTAL/SHOW,
+      named presets, scenes A-D
       each), or <b>keep the slots untouched</b> and restore your
       own backup / import your official-stock presets below.
       Choosing stock overwrites stored presets; choosing backup
@@ -989,9 +990,9 @@ const FOOT_ACTIONS = ['NONE','PRESET -','PRESET +','SCENE A','SCENE B',
 /* Factory preset names P01..P80: factory_preset_name/factory_table
  * in firmware/app/flip_app.c. Display only; saved presets may differ. */
 const FACTORY_NAMES = [
-  'CLEAN','CRUNCH','HIGH GAIN','LEAD',
-  'GLASS LAKE','WARM ROOM','JAZZ CLUB','SURF BREAK','ACOUSTIC AIR',
-  'PORCH LIGHT','CLEAN STACK','MIDNIGHT CLEAN',
+  'SUNDAY CLEAN','PRAISE DRIVE','CELEBRATION','GLORY LEAD',
+  'DOTTED GRACE','WARM HYMN','QUIET PRAYER','SURF BREAK','ACOUSTIC LIVE',
+  'PORCH LIGHT','SHOW CLEAN','AMBIENT PAD',
   'EDGE OF TOWN','BLUES PORCH','SWAMP GRIT','TWEED SMOKE','CRUNCH TIME',
   'BRIT BITE','STACK ATTACK','GARAGE DOOR',
   'ARENA ROCK','LEAD SINGER','SOLO FLIGHT','BRIT LEAD','CRUNCH LEAD',
@@ -1005,13 +1006,13 @@ const FACTORY_NAMES = [
   'FUZZ BOX','BROKEN RADIO','LO FI LOOP','DOOM ROOM','SLUDGE HAMMER',
   'THRASH LEAD','TIGHT SOLO','RECTO LEAD','SOLO BURN','STACK BURN',
   'FIRST LIGHT','LAST TRAIN','BLUE HOUR','GOLDEN HOUR','MIDNIGHT RIFF',
-  'HEAVY WEATHER','CLEAR SKY','ROUGH EDGE','FINAL SOLO','FLIPSIDE',
+  'HEAVY WEATHER','CLEAR SKY','ROUGH EDGE','FINAL SOLO','FLIPSIDE LIVE',
 ];
 
 /* Stock categories by slot (flip_app_factory_category). */
 const FACTORY_CATEGORIES = [
-  'ESSENTIALS','CLEAN','BLUES','ROCK','METAL','AMBIENT',
-  'BASS/JAZZ/FUNK','EXPERIMENTAL','FINALE'];
+  'LIVE','WORSHIP','BLUES','ROCK','METAL','AMBIENT',
+  'BASS/JAZZ/FUNK','EXPERIMENTAL','SHOW'];
 function factoryCategory(slot){
   if (slot<4) return 0; if (slot<12) return 1; if (slot<20) return 2;
   if (slot<30) return 3; if (slot<40) return 4; if (slot<50) return 5;

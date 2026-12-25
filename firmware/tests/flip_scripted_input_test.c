@@ -142,6 +142,9 @@ static snapshot_t run_soak(bool *invariants_ok)
 }
 
 /* Golden frame hashes: exact UI regression pins for the key
+ * states. Regen 2026-12-24: preset set v3 live/worship names
+ * (SUNDAY CLEAN..DOTTED GRACE) + live-arc setlist + preset-set
+ * version on SYSTEM.
  * states. Connect regenerated in block G: CONNECT now shows
  * the real BLE endpoint state (RF UNVERIF, bonds/CSA/PHY/DLE,
  * WAIT PEER/no-RNG) instead of the static UNVERIFIED/READY
@@ -326,26 +329,26 @@ int main(void)
      * (old table was degenerate/scrambled); text now readable. */
     /* Regen block F: factory loudness compensation changed the
      * displayed master values; PRESETS sub now reads 80 SLOTS. */
-    check_golden("preset0-clean", 0x4d9d9caeu);
+    check_golden("preset0-sunday-clean", 0xefb3d5b8u);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset1-crunch", 0x650a4ea5u);
+    check_golden("preset1-praise-drive", 0xc53a6691u);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset2-highgain", 0xab0aeca0u);
+    check_golden("preset2-celebration", 0xc4fab040u);
     tap(FLIP_BTN_RIGHT);
-    check_golden("preset3-lead", 0xe38a4327u);
+    check_golden("preset3-glory-lead", 0xdea8f663u);
     tap(FLIP_BTN_RIGHT); /* P05: empty slot, factory preset */
     CHECK(flip_preset_slot == 4 &&
-          strcmp(flip_app_current_preset()->name, "GLASS LAKE") == 0,
-          "P05 empty slot: GLASS LAKE factory preset");
-    /* Regen 2026-12-23: P05 is the GLASS LAKE factory preset
+          strcmp(flip_app_current_preset()->name, "DOTTED GRACE") == 0,
+          "P05 empty slot: DOTTED GRACE factory preset");
+    /* Regen 2026-12-23: P05 is the DOTTED GRACE factory preset
      * (80 factory presets), PRESETS list shows factory names. */
-    check_golden("preset4-glasslake", 0x3313e7e8u); /* set v2 master */
+    check_golden("preset4-dotted-grace", 0x1c6fc5ceu); /* set v2 master */
     for (int i = 0; i < 4; i++) tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0, "LEFT x4 returns P05 -> P01");
-    check_golden("preset0-wrapped", 0x4d9d9caeu);
+    check_golden("preset0-wrapped", 0xefb3d5b8u);
     flip_app_edit_param(1); step(0, 0); /* edit: UNSAVED appears */
     CHECK(flip_app_preset_dirty(), "edit marks preset dirty");
-    check_golden("preset0-dirty", 0x1d34a3c2u);
+    check_golden("preset0-dirty", 0x89445740u);
     tap(FLIP_BTN_HOME); /* CHAIN block list (stage A goldens regen
      * 2026-12-23: CHAIN/SETTINGS faithful lists, PRESETS added) */
     check_golden("chain-select-dirty", 0x281a6fc9u); /* BLK n/16 footer */
@@ -505,12 +508,12 @@ int main(void)
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_STAGE, "HOME cycles to STAGE");
     /* Regen overnight-e: scene A re-applied (was stub B). */
-    check_golden("stage", 0x83cddf07u);
+    check_golden("stage", 0x7dce2991u);
     /* Stage A: PRESETS joined the cycle after STAGE. */
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_PRESETS,
           "HOME cycles STAGE -> PRESETS");
-    check_golden("presets", 0x1662dde6u);
+    check_golden("presets", 0x992f0704u);
     step(0, 1);
     CHECK(flip_app_ui_stub()->presets_sel == 1,
           "PRESETS encoder moves slot cursor");
@@ -531,7 +534,7 @@ int main(void)
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_SETLIST,
           "HOME cycles GLOBAL EQ -> SETLIST");
-    check_golden("setlist", 0xccb10faeu);
+    check_golden("setlist", 0xc3b4c888u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_CONNECT,
           "HOME cycles SETLIST -> CONNECT");
@@ -546,7 +549,7 @@ int main(void)
      * "ch9 raw 3600 FULL"). All frames carry the status bar,
      * so all hashes moved. */
     /* Regen block H: SYSTEM gains the POWER row (charge/state). */
-    check_golden("system", 0x566ca000u);
+    check_golden("system", 0xe6f38748u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_NAM,
           "HOME cycles SYSTEM -> NAM");

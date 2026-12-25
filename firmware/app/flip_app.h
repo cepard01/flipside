@@ -187,19 +187,19 @@ extern "C" {
 /* Factory preset set version: bump when the curated stock
  * voicings change materially, so the install record and the
  * editor can tell which stock set a device was seeded with. */
-#define FLIP_FACTORY_PRESET_SET_VERSION 2
+#define FLIP_FACTORY_PRESET_SET_VERSION 3
 /* Stock categories in slot order (docs/factory-presets.md):
- * P01-04 essentials, then blocks of curated voicings. */
+ * P01-04 live essentials, P05-12 worship, then curated blocks. */
 enum {
-    FLIP_FACTORY_CAT_ESSENTIALS = 0,
-    FLIP_FACTORY_CAT_CLEAN,
+    FLIP_FACTORY_CAT_LIVE = 0,
+    FLIP_FACTORY_CAT_WORSHIP,
     FLIP_FACTORY_CAT_BLUES,
     FLIP_FACTORY_CAT_ROCK,
     FLIP_FACTORY_CAT_METAL,
     FLIP_FACTORY_CAT_AMBIENT,
     FLIP_FACTORY_CAT_BASS_JAZZ_FUNK,
     FLIP_FACTORY_CAT_EXPERIMENTAL,
-    FLIP_FACTORY_CAT_FINALE,
+    FLIP_FACTORY_CAT_SHOW,
     FLIP_FACTORY_CAT_COUNT
 };
 /* Install choice (first boot / editor): the user decides
@@ -265,7 +265,7 @@ int flip_app_save_preset(void);
 bool flip_app_preset_dirty(void);
 /* Factory stock metadata for a slot (category enum above +
  * display name, e.g. "CLEAN / AMBIENT"); NULL name out of
- * range. Category of an out-of-range slot is ESSENTIALS. */
+ * range. Category of an out-of-range slot is LIVE. */
 uint8_t flip_app_factory_category(uint8_t slot);
 const char *flip_app_factory_category_name(uint8_t slot);
 /* Install choice state. Pending = no choice recorded yet

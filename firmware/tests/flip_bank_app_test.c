@@ -170,7 +170,7 @@ int main(void)
     if (cab_seen[FLIP_CAB_IR]) cycle_ok = false;
     CHECK(cycle_ok,
           "all 80 empty slots: unique factory presets, 20/20 cover");
-    CHECK(strcmp(flip_app_current_preset()->name, "FLIPSIDE") == 0 &&
+    CHECK(strcmp(flip_app_current_preset()->name, "FLIPSIDE LIVE") == 0 &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 70,
           "empty P80 is FLIPSIDE factory preset, drive 70");
     tap(FLIP_BTN_RIGHT); /* PLAY: P80 -> P01 wrap */
@@ -191,7 +191,7 @@ int main(void)
     tap(FLIP_BTN_LEFT);  /* back to P80: stored, not fallback */
     CHECK(flip_preset_slot == FLIP_USER_PRESET_COUNT - 1 &&
           flip_app_param_value(FLIP_PARAM_DRIVE) == 77 &&
-          strcmp(flip_app_current_preset()->name, "FLIPSIDE") == 0,
+          strcmp(flip_app_current_preset()->name, "FLIPSIDE LIVE") == 0,
           "navigation reloads stored P80");
     reboot();
     flip_app_load_preset(FLIP_USER_PRESET_COUNT - 1);
@@ -327,7 +327,7 @@ int main(void)
           "corrupt payload byte in flash");
     reboot();
     CHECK(flip_app_param_value(FLIP_PARAM_DRIVE) == 25 &&
-          strcmp(flip_app_current_preset()->name, "CLEAN") == 0,
+          strcmp(flip_app_current_preset()->name, "SUNDAY CLEAN") == 0,
           "corrupt CRC record falls back to factory");
 
     /* Power loss during save at sampled byte cuts: old or new. */

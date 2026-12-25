@@ -2293,9 +2293,10 @@ int main(void)
         stub_flash_reset();
         flip_app_init();
         const flip_setlist_t *sl = flip_app_setlist();
-        CHECK(sl->count == 4 && sl->entries[0] == 0 &&
-              sl->entries[3] == 3 && !sl->active,
-              "setlist default P01..P04 inactive");
+        CHECK(sl->count == 8 && sl->entries[0] == 0 &&
+              sl->entries[1] == 4 && sl->entries[7] == 79 &&
+              !sl->active,
+              "setlist default live arc inactive");
         flip_proto_msg_t msg; uint8_t rc, out[64];
         memset(&msg, 0, sizeof(msg));
         msg.cmd = FLIP_CMD_SET_SETLIST; msg.len = 4;
@@ -2385,9 +2386,11 @@ int main(void)
         static uint8_t zeros[FLIP_PRESET_SERIAL_SIZE];
         (void)flip_bank_write(flip_app_bank(), 127, zeros, sizeof(zeros));
         flip_app_init();
-        CHECK(flip_app_setlist()->count == 4 &&
-              flip_app_setlist()->entries[3] == 3,
-              "corrupt setlist record -> default");
+        CHECK(flip_app_setlist()->count == 8 &&
+              flip_app_setlist()->entries[0] == 0 &&
+              flip_app_setlist()->entries[1] == 4 &&
+              flip_app_setlist()->entries[7] == 79,
+              "corrupt setlist record -> live-arc default");
         go_home();
         stub_flash_reset();
         flip_app_init();
@@ -5289,10 +5292,10 @@ int main(void)
         CHECK(flip_app_ui_mode() == UI_RENAME,
               "long PUSH opens rename");
         flip_app_handle_input(0, 0);
-        flip_app_handle_input(0, +1); /* C -> D in CRUNCH */
+        flip_app_handle_input(0, +1); /* P -> Q in PRAISE DRIVE */
         tap_btn(FLIP_BTN_PUSH);
         CHECK(flip_app_ui_mode() == UI_HOME &&
-              flip_app_current_preset()->name[0] == 'D',
+              flip_app_current_preset()->name[0] == 'Q',
               "rename commit edits preset name");
         /* Long HOME opens save menu; Save clears dirty. */
         stub_ms += 1000;
