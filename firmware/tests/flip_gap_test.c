@@ -423,6 +423,154 @@ int main(void)
         CHECK(q.split.mode == 3, "split mode PID clamps");
     }
 
+    /* ---- Split/16: duplicate lightweight blocks on path B ---- */
+    {
+        flip_fx_params_t p = base_params();
+        p.enabled = FLIP_FX_ALL; /* all 8 main blocks */
+        p.split.mode = 1; p.split.mix = 70;
+        p.split.drive_model = FLIP_DRIVE_OD; p.split.drive = 40;
+        p.split.amp_model = FLIP_AMP_LEAD;
+        p.split.cab_model = FLIP_CAB_4X12;
+        p.split.eq_mid = 50; /* flat = EQ extra off */
+        static int16_t lite_l[16384], lite_r[16384];
+        static int16_t x_l[16384], x_r[16384];
+        flip_fx_init(&fx, &p);
+        run_sine_fixed(16384, lite_l, lite_r);
+        CHECK(flip_fx_block_count(&p) == 11,
+              "split lite counts 8 main + 3 path B = 11 blocks");
+        /* Extras explicitly off: bit-identical to split lite. */
+        p.split.gate_on = 0; p.split.comp_on = 0;
+        p.split.drive2_on = 0; p.split.mod_model = 0;
+        flip_fx_init(&fx, &p);
+        run_sine_fixed(16384, x_l, x_r);
+        CHECK(memcmp(lite_l, x_l, sizeof(lite_l)) == 0 &&
+              memcmp(lite_r, x_r, sizeof(lite_r)) == 0,
+              "split extras off renders bit-identical to split lite");
+        /* Each duplicate block alone changes the render. */
+        struct { const char *name; int which; } extras[7] = {
+            { "split duplicate GATE changes render", 0 },
+            { "split duplicate COMP changes render", 1 },
+            { "split stacked DRIVE2 changes render", 2 },
+            { "split duplicate EQ mid changes render", 3 },
+            { "split lite MOD tremolo changes render", 4 },
+            { "split lite MOD phaser changes render", 5 },
+            { "split lite MOD wah changes render", 6 },
+        };
+        /* Quiet reference for the GATE case: at full level the
+         * gate is simply open (correctly inaudible); below
+         * threshold it must close path B. */
+        static int16_t liteq_l[16384], liteq_r[16384];
+        flip_fx_init(&fx, &p);
+        run_sine(16384, 220.0, 600.0, liteq_l, liteq_r);
+        for (int e = 0; e < 7; e++) {
+            flip_fx_params_t q = p;
+            switch (extras[e].which) {
+            case 0: q.split.gate_on = 1; q.split.gate = 100; break;
+            case 1: q.split.comp_on = 1; q.split.comp = 90; break;
+            case 2: q.split.drive2_on = 1;
+                    q.split.drive2_model = FLIP_DRIVE_DIST;
+                    q.split.drive2 = 80; break;
+            case 3: q.split.eq_mid = 95; break;
+            case 4: q.split.mod_model = FLIP_SPLIT_MOD_TREMOLO;
+                    q.split.mod_rate = 60; q.split.mod_depth = 90;
+                    break;
+            case 5: q.split.mod_model = FLIP_SPLIT_MOD_PHASER;
+                    q.split.mod_rate = 60; q.split.mod_depth = 90;
+                    break;
+            default: q.split.mod_model = FLIP_SPLIT_MOD_WAH;
+                     q.split.mod_rate = 60; q.split.mod_depth = 90;
+                     break;
+            }
+            flip_fx_init(&fx, &q);
+            if (extras[e].which == 0)
+                run_sine(16384, 220.0, 600.0, x_l, x_r);
+            else
+                run_sine_fixed(16384, x_l, x_r);
+            const int16_t *ref = extras[e].which == 0
+                                     ? liteq_l : lite_l;
+            double d = 0;
+            for (int i = 8192; i < 16384; i++)
+                d += fabs((double)x_l[i] - ref[i]);
+            CHECK(d / 8192 > 20.0, extras[e].name);
+            CHECK(rms(x_l + 8192, 8192) < 30000.0,
+                  "split extra render stays bounded");
+        }
+        /* All extras on: 16 instances, bounded, deterministic. */
+        p.split.gate_on = 1; p.split.gate = 30;
+        p.split.comp_on = 1; p.split.comp = 60;
+        p.split.drive2_on = 1; p.split.drive2_model = FLIP_DRIVE_OD;
+        p.split.drive2 = 60; p.split.eq_mid = 70;
+        p.split.mod_model = FLIP_SPLIT_MOD_PHASER;
+        p.split.mod_rate = 50; p.split.mod_depth = 70;
+        CHECK(flip_fx_block_count(&p) == FLIP_BLOCK_MAX,
+              "all extras on counts 16 block instances");
+        flip_fx_params_t off = p; off.split.mode = 0;
+        CHECK(flip_fx_block_count(&off) == 8,
+              "split off counts main blocks only");
+        CHECK(flip_fx_block_count(NULL) == 0,
+              "block count NULL is 0");
+        flip_fx_init(&fx, &p);
+        run_sine_fixed(16384, x_l, x_r);
+        static int16_t y_l[16384], y_r[16384];
+        flip_fx_init(&fx, &p);
+        run_sine_fixed(16384, y_l, y_r);
+        CHECK(memcmp(x_l, y_l, sizeof(x_l)) == 0,
+              "16-block render deterministic");
+        CHECK(rms(x_l + 8192, 8192) > 100.0 &&
+              rms(x_l + 8192, 8192) < 30000.0,
+              "16-block render audible and bounded");
+        /* RAM accounting: chain grew by the documented 116 B
+         * over split lite (107148 B), inside the ~160 B POOL
+         * headroom (docs/split16.md). */
+        printf("  info: sizeof(flip_fx_chain_t) = %zu B\n",
+               sizeof(flip_fx_chain_t));
+        CHECK(sizeof(flip_fx_chain_t) <= 107148 + 128,
+              "split/16 chain state within POOL headroom budget");
+        /* Persistence: S2 extension roundtrip + PID clamps. */
+        static flip_preset_data_t preset, back;
+        memset(&preset, 0, sizeof(preset));
+        preset.fx = p;
+        preset.scenes[1].split.drive2_on = 1;
+        preset.scenes[1].split.eq_mid = 25;
+        preset.scenes[1].split.mod_model = FLIP_SPLIT_MOD_WAH;
+        static uint8_t rec[FLIP_PRESET_SERIAL_SIZE];
+        CHECK(flip_preset_serialize(&preset, rec, sizeof(rec)) ==
+              FLIP_PRESET_SERIAL_SIZE, "split16 preset serializes");
+        CHECK(rec[456] == 'S' && rec[457] == '2' && rec[458] == 1,
+              "S2 extension written at offset 456");
+        CHECK(flip_preset_deserialize(&back, rec, sizeof(rec)) == 0,
+              "split16 preset deserializes");
+        CHECK(back.fx.split.gate_on == 1 &&
+              back.fx.split.comp == 60 &&
+              back.fx.split.drive2_on == 1 &&
+              back.fx.split.eq_mid == 70 &&
+              back.fx.split.mod_model == FLIP_SPLIT_MOD_PHASER &&
+              back.scenes[1].split.drive2_on == 1 &&
+              back.scenes[1].split.eq_mid == 25 &&
+              back.scenes[1].split.mod_model == FLIP_SPLIT_MOD_WAH,
+              "split extras survive S2 extension roundtrip");
+        /* Absent S2 (pre-split16 record): extras default off.
+         * Zero the extension and repair the CRC. */
+        memset(rec + 456, 0, 69);
+        uint32_t crc = flip_crc32(rec, FLIP_PRESET_SERIAL_SIZE - 4);
+        for (int i = 0; i < 4; i++)
+            rec[FLIP_PRESET_SERIAL_SIZE - 4 + i] =
+                (uint8_t)(crc >> (8 * i));
+        CHECK(flip_preset_deserialize(&back, rec, sizeof(rec)) == 0 &&
+              back.fx.split.gate_on == 0 &&
+              back.fx.split.drive2_on == 0 &&
+              back.fx.split.eq_mid == 50 &&
+              back.fx.split.mod_model == 0,
+              "absent S2 loads extras off (migration)");
+        flip_fx_params_t q = base_params();
+        flip_param_set(&q, FLIP_PID_SPLIT_MOD_MODEL, 99);
+        CHECK(q.split.mod_model == FLIP_SPLIT_MOD_COUNT - 1,
+              "split mod model PID clamps");
+        flip_param_set(&q, FLIP_PID_SPLIT_EQ_MID, -5);
+        CHECK(q.split.eq_mid == 0, "split eq PID clamps low");
+        CHECK(FLIP_PID_COUNT == 62, "PID count now 62");
+    }
+
     /* ---- User IR 256 taps direct ---- */
     {
         flip_fx_params_t p = base_params();
@@ -504,7 +652,7 @@ int main(void)
             for (int i = 0; i < 48; i++) {
                 int32_t v = (int32_t)(10000.0 * sin(
                     2.0 * 3.141592653589793 * 440.0 *
-                    (pk * 48 + i) / 48000.0)) << 8;
+                    (pk * 48 + i) / 48000.0)) * 256;
                 for (int c = 0; c < 2; c++) {
                     pkt[i * 6 + c * 3] = (uint8_t)v;
                     pkt[i * 6 + c * 3 + 1] = (uint8_t)(v >> 8);

@@ -51,7 +51,7 @@ sequence numbers).
   on the pedal, A/B bank sets), switch dedicated mode on/off,
   load the synthetic test model, clear the model, and set
   input/output trims. Dedicated mode replaces chain+morph+looper
-  on the pedal; the model is not part of the backup below.
+  on the pedal; the capture library is part of the v3 backup below.
   See `../firmware/docs/nam-a2lite.md`.
 - **Looper**: transport/stop/undo/redo, mode (HI 3 s / LONG 6 s /
   XL 12 s), quantize OFF/BEAT/BAR, speed/reverse/BPM/signature
@@ -71,14 +71,23 @@ sequence numbers).
   read); an unsaved live sound is rebuilt from live values and
   labelled as such (scenes B–D/side B not captured). Import also
   accepts a full backup file, extracting every present preset +
-  the user IR and reporting absent/corrupt/cleared skips.
+  the user IR and reporting absent/corrupt/cleared skips, or an
+  official-stock Pocket AMP Tools preset backup
+  (`pocket-amp-upgrader/presets@1|@2|@3`) / single-preset JSON,
+  converted approximately to FLIPSIDE voicings (tagged
+  stock/imported, warnings logged, stock global EQ never
+  overwritten; clean-room, see
+  `../firmware/docs/official-import.md`).
   Applying an entry writes a preset record to the chosen slot or
   replaces the device IR, through the normal protocol.
-- **Backup/restore**: full 84-record backup (80 presets + global EQ,
-  setlist, footswitch, user IR) to one `.flipside-backup.json` file
-  (base64 raw 768 B records + CRC32), and restore with the firmware's
-  manifest → validate → per-record commit flow. Absent presets are
-  recorded as absent and restore as a reported skip.
+- **Backup/restore**: full v3 124-record backup (80 presets + global
+  EQ, setlist, footswitch, user IR, looper/drums/keys config, NAM
+  capture library) to one `.flipside-backup.json` file (base64 raw
+  768 B records + CRC32), falling back to v2/84 on older devices and
+  accepting v2 files; restore uses the firmware's manifest →
+  validate → per-record commit flow. Absent presets/captures are
+  recorded as absent and restore as a reported skip. Loop audio
+  (`.flloop`) and BLE bonds (re-pair) are honestly excluded.
 
 ## Transports (honest status)
 
@@ -119,7 +128,7 @@ or save-live command:
 node --test editor/tests/editor.test.mjs
 ```
 
-30 tests, no browser or pedal needed: the pure `flip-core` script is
+35 tests, no browser or pedal needed: the pure `flip-core` script is
 extracted from the HTML and checked against the firmware sources
 (PID metadata, model and factory names — a drift guard), golden frame
 bytes cross-checked against compiled `flip_proto.c`, pack7/CRC
@@ -127,8 +136,10 @@ vectors, preset-record and backup-file roundtrips, WAV→IR conversion,
 and full mock loopback (params, EQ, setlist, footswitch incl. morph
 fields and expression-to-morph, morph set/capture/ramp/hold/auto with
 simulated time, per-block morph + scene targets and the record
-extension/migration, IR, record write incl. side B, 84-record backup →
-restore into a fresh device, corrupt-record rejection, request
+extension/migration, IR, record write incl. side B, 124-record v3
+backup (incl. NAM parts) → restore into a fresh device, v2
+fallback/parse, stock preset import (@3/@1/single), corrupt-record
+rejection, request
 serialisation and timeout, NAM subset parse/quantize/upload).
 
 ## License

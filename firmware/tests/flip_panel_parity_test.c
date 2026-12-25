@@ -66,6 +66,10 @@ static void boot(void)
     flip_emu_set_virtual_clock(true); /* deterministic overlay timing */
     (void)flip_hal_init();
     flip_app_init();
+    /* Installed device: first-boot install choice already made
+     * (dialog itself is covered by the preset audit test). */
+    if (flip_app_install_pending())
+        (void)flip_app_install_choose(FLIP_INSTALL_BACKUP);
     step(0, 0); /* first frame */
 }
 
@@ -436,6 +440,8 @@ int main(void)
     (void)flip_hal_init();
     flip_emu_inject_volume_pct(880);
     flip_app_init();
+    if (flip_app_install_pending())
+        (void)flip_app_install_choose(FLIP_INSTALL_BACKUP);
     step(0, 0); /* baseline sample */
     CHECK(flip_app_pot_permille() == 880 &&
           !flip_app_overlay_visible() && !flip_app_preset_dirty(),

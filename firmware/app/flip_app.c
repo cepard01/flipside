@@ -116,15 +116,15 @@ static uint32_t hint_deadline_ms = 0; /* dynamic hint bar (mockup L1) */
 static flip_bank_t bank;
 static bool bank_open = false;
 /* Reserved bank slots for global (non-preset) records. The app
- * exposes presets 0..79 of the 128-slot journal; 80..91 = NAM
- * model A/B sets (below), 92 = looper config/metadata,
- * 93 = drums, 94 = KEYS config, 95 = boot/safe-mode record,
- * 96..122 stay spare,
- * 123 = user cab IR, 124 = BLE bonds
+ * exposes presets 0..79 of the 128-slot journal; NAM capture
+ * library = 6 captures x 6 records at 80..91 + 96..119, meta
+ * (active capture) at 120, 121..122 spare (below), 92 = looper
+ * config/metadata, 93 = drums, 94 = KEYS config, 95 =
+ * boot/safe-mode record, 123 = user cab IR, 124 = BLE bonds
  * (flip_ble_bond.h, not in backup), 125 = footswitch,
  * 126 = global EQ, 127 = setlist. */
-#define FLIP_BANK_SLOT_NAM_A 80u
-#define FLIP_BANK_SLOT_NAM_B 86u
+#define FLIP_BANK_SLOT_INSTALL 121u
+#define FLIP_BANK_SLOT_NAM_META 120u
 #define FLIP_BANK_SLOT_LOOPER 92u
 #define FLIP_BANK_SLOT_DRUM 93u
 #define FLIP_BANK_SLOT_KEYS 94u
@@ -150,13 +150,24 @@ static flip_safemode_t safemode;
 static uint32_t cpu_load_permille = 0; /* EMA */
 static uint32_t cpu_peak_permille = 0; /* decaying peak */
 /* Editor backup/restore session (protocol in flip_app.h):
- * records 0..79 presets, 80 global EQ, 81 setlist, 82
- * footswitch, 83 user IR; one 768 B record staged at a time. */
+ * v3 records 0..79 presets, 80 global EQ, 81 setlist, 82
+ * footswitch, 83 user IR, 84 looper config (bank 92), 85
+ * drums (93), 86 KEYS (94), 87 NAM meta (120), 88..123 NAM
+ * capture parts (captures 0..5 x chunks 0..5, bank bases
+ * 80/86/96/102/108/114); one 768 B record staged at a time.
+ * v2 is the first 84 kinds, v1 the legacy 43-kind numbering. */
 #define FLIP_BACKUP_KIND_GLOBAL_EQ FLIP_USER_PRESET_COUNT
 #define FLIP_BACKUP_KIND_SETLIST (FLIP_USER_PRESET_COUNT + 1)
 #define FLIP_BACKUP_KIND_FOOTSWITCH (FLIP_USER_PRESET_COUNT + 2)
 #define FLIP_BACKUP_KIND_IR (FLIP_USER_PRESET_COUNT + 3)
-#define FLIP_BACKUP_RECORDS (FLIP_USER_PRESET_COUNT + 4)
+#define FLIP_BACKUP_KIND_LOOPER (FLIP_USER_PRESET_COUNT + 4)
+#define FLIP_BACKUP_KIND_DRUM (FLIP_USER_PRESET_COUNT + 5)
+#define FLIP_BACKUP_KIND_KEYS (FLIP_USER_PRESET_COUNT + 6)
+#define FLIP_BACKUP_KIND_NAM_META (FLIP_USER_PRESET_COUNT + 7)
+#define FLIP_BACKUP_KIND_NAM_PART0 (FLIP_USER_PRESET_COUNT + 8)
+/* 80 presets + 4 globals/IR + 3 config + NAM meta + 36 parts */
+#define FLIP_BACKUP_RECORDS (FLIP_USER_PRESET_COUNT + 44)
+#define FLIP_BACKUP_RECORDS_V2 (FLIP_USER_PRESET_COUNT + 4)
 #define FLIP_BACKUP_MASK_BYTES ((FLIP_BACKUP_RECORDS + 7) / 8)
 #define FLIP_BACKUP_CHUNK 128
 #define FLIP_BACKUP_CHUNKS 6 /* 768 / 128 */
@@ -167,7 +178,7 @@ static struct {
     uint8_t present[FLIP_BACKUP_RECORDS];
     uint32_t crc[FLIP_BACKUP_RECORDS];
     bool committed[FLIP_BACKUP_RECORDS];
-    uint8_t version;    /* restore wire version: 1 legacy, 2 current */
+    uint8_t version;    /* restore wire version: 1/2 legacy, 3 current */
     uint8_t stage_kind; /* canonical kind, 0xFF = nothing staged */
     uint8_t stage_mask; /* chunk bits received */
 } restore_session;
@@ -202,7 +213,12 @@ static bool vol_para_latched = false; /* VOL-+VOL+ = panel PARA */
  * PUSH on HOME (rename) and HOME anywhere (save menu). Other
  * screens keep immediate PUSH/HOME semantics. */
 #define FLIP_LONG_MS 600u
-static uint8_t dialog_kind = 0; /* 0 none 1 unsaved 2 save 3 reset */
+static uint8_t dialog_kind = 0; /* 0 none 1 unsaved 2 save 3 reset
+                                   4 install choice (first boot) */
+static uint8_t install_choice = FLIP_INSTALL_UNDECIDED;
+static bool install_dialog_dismissed = false; /* session only */
+static void install_load(void); /* defined with record helpers */
+static void dialog_close(void);
 static uint8_t dialog_sel = 0;
 static uint8_t dialog_pending_slot = 0;
 static char rename_buf[FLIP_PRESET_NAME_LEN];
@@ -244,6 +260,15 @@ static flip_fx_params_t base_params(void)
     p.pitch.mix = 50;
     p.pitch.retune = -2; /* whole-step-down default */
     flip_auto_params_default(&p.auto_cfg); /* automation off */
+    /* Split path B defaults (PID defaults): off, extras off,
+     * eq_mid flat -- a memset 0 would read as EQ -15 dB. */
+    p.split.mix = 50; p.split.drive_model = FLIP_DRIVE_OD;
+    p.split.drive = 40; p.split.amp_model = FLIP_AMP_LEAD;
+    p.split.cab_model = FLIP_CAB_4X12;
+    p.split.gate = 20; p.split.comp = 20;
+    p.split.drive2_model = FLIP_DRIVE_OD; p.split.drive2 = 40;
+    p.split.eq_mid = 50;
+    p.split.mod_rate = 35; p.split.mod_depth = 50;
     p.master = 80;
     p.dither = true;
     for (uint8_t i = 0; i < 8; i++) p.order[i] = i;
@@ -302,14 +327,14 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "DOOM BELLS",     FLIP_AMP_DOOM,     FLIP_CAB_2X15,          FLIP_DRIVE_FUZZ,  65, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
     { "SLUDGE POND",    FLIP_AMP_SLUDGE,   FLIP_CAB_1X15,          FLIP_DRIVE_FUZZ,  70, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
     { "CORE BREAKER",   FLIP_AMP_TIGHT,    FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  82, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  1 },
-    { "SCOOPED",        FLIP_AMP_THRASH,   FLIP_CAB_SCOOP_4X12,    FLIP_DRIVE_DIST,  72, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
+    { "SCOOPED",        FLIP_AMP_THRASH,   FLIP_CAB_SCOOP_4X12,    FLIP_DRIVE_DIST,  72, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  0 },
     { "SUB DROP",       FLIP_AMP_DOOM,     FLIP_CAB_SUB_2X12,      FLIP_DRIVE_DIST,  68, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
     { "RIFF MACHINE",   FLIP_AMP_RECTO,    FLIP_CAB_MID_2X12,      FLIP_DRIVE_DIST,  74, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_PLATE,  1 },
     { "WALL OF FUZZ",   FLIP_AMP_SLUDGE,   FLIP_CAB_4X10,          FLIP_DRIVE_FUZZ,  80, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_HALL,   1 },
     /* P41..P50 ambient / modulation */
     { "CLOUD CHORUS",   FLIP_AMP_CHIME,    FLIP_CAB_OPEN_2X12,     FLIP_DRIVE_BOOST, 25, FLIP_MOD_CHORUS,  FLIP_DELAY_TAPE,     FLIP_REVERB_CLOUD,  2 },
     { "PHASE MOON",     FLIP_AMP_WARM,     FLIP_CAB_2X12,          FLIP_DRIVE_BOOST, 30, FLIP_MOD_PHASER,  FLIP_DELAY_TAPE,     FLIP_REVERB_PLATE,  2 },
-    { "TREMOLO BAY",    FLIP_AMP_SURF,     FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 28, FLIP_MOD_TREMOLO, FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
+    { "TREMOLO BAY",    FLIP_AMP_SURF,     FLIP_CAB_2X10,          FLIP_DRIVE_BOOST, 28, FLIP_MOD_TREMOLO, FLIP_DELAY_PINGPONG, FLIP_REVERB_SPRING, 1 },
     { "FLANGE RIVER",   FLIP_AMP_CLEAN,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 32, FLIP_MOD_FLANGER, FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
     { "ECHO CANYON",    FLIP_AMP_EDGE,     FLIP_CAB_2X10,          FLIP_DRIVE_OD,    42, -1,               FLIP_DELAY_DOTTED, FLIP_REVERB_HALL,   2 },
     { "TAPE GHOST",     FLIP_AMP_BLUES,    FLIP_CAB_1X10,          FLIP_DRIVE_OD,    45, -1,               FLIP_DELAY_REVERSE,     FLIP_REVERB_HALL,   2 },
@@ -322,9 +347,9 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "BASS CAB",       FLIP_AMP_WARM,     FLIP_CAB_1X15,          FLIP_DRIVE_BOOST, 45, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
     { "SUB BASS",       FLIP_AMP_JAZZ,     FLIP_CAB_2X15,          FLIP_DRIVE_BOOST, 42, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   0 },
     { "FUNK CHOP",      FLIP_AMP_CLEAN,    FLIP_CAB_2X10,          FLIP_DRIVE_BOOST, 38, FLIP_MOD_AUTO_WAH, FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
-    { "JAZZ BOX",       FLIP_AMP_JAZZ,     FLIP_CAB_1X12,          FLIP_DRIVE_BOOST, 20, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "JAZZ BOX",       FLIP_AMP_JAZZ,     FLIP_CAB_1X12,          FLIP_DRIVE_BOOST, 24, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
     { "ACOUSTIC WARM",  FLIP_AMP_ACOUSTIC, FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 18, FLIP_MOD_CHORUS,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
-    { "NYLON TOUCH",    FLIP_AMP_ACOUSTIC, FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 16, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
+    { "NYLON TOUCH",    FLIP_AMP_ACOUSTIC, FLIP_CAB_DARK_2X12,     FLIP_DRIVE_BOOST, 16, FLIP_MOD_VIBRATO, FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   1 },
     { "PICKIN PORCH",   FLIP_AMP_TWEED,    FLIP_CAB_2X10,          FLIP_DRIVE_OD,    40, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
     { "CHICKEN PICK",   FLIP_AMP_CHIME,    FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 36, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_SPRING, 1 },
     { "LOW RIDER",      FLIP_AMP_BLUES,    FLIP_CAB_4X10,          FLIP_DRIVE_OD,    52, FLIP_MOD_TREMOLO, FLIP_DELAY_TAPE,     FLIP_REVERB_ROOM,   1 },
@@ -346,9 +371,9 @@ static const factory_entry_t factory_table[FLIP_FACTORY_PRESET_COUNT - 4] = {
     { "GOLDEN HOUR",    FLIP_AMP_CHIME,    FLIP_CAB_OPEN_1X12,     FLIP_DRIVE_BOOST, 34, FLIP_MOD_ROTARY, FLIP_DELAY_ANALOG,   FLIP_REVERB_PLATE,  1 },
     { "MIDNIGHT RIFF",  FLIP_AMP_STACK,    FLIP_CAB_CLOSED_2X12,   FLIP_DRIVE_OD,    66, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_ROOM,   0 },
     { "HEAVY WEATHER",  FLIP_AMP_DOOM,     FLIP_CAB_1X15,          FLIP_DRIVE_FUZZ,  68, -1,               FLIP_DELAY_TAPE,     FLIP_REVERB_HALL,   2 },
-    { "CLEAR SKY",      FLIP_AMP_ACOUSTIC, FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 24, -1,               FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
+    { "CLEAR SKY",      FLIP_AMP_ACOUSTIC, FLIP_CAB_BRIGHT_1X12,   FLIP_DRIVE_BOOST, 24, FLIP_MOD_CHORUS,  FLIP_DELAY_ANALOG,   FLIP_REVERB_ROOM,   1 },
     { "ROUGH EDGE",     FLIP_AMP_GRIT,     FLIP_CAB_1X12,          FLIP_DRIVE_OD,    60, -1,               FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
-    { "FINAL SOLO",     FLIP_AMP_SOLO,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_OD,    83, -1,               FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
+    { "FINAL SOLO",     FLIP_AMP_SOLO,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_OD,    83, FLIP_MOD_CHORUS,  FLIP_DELAY_PINGPONG, FLIP_REVERB_HALL,   2 },
     { "FLIPSIDE",       FLIP_AMP_LEAD,     FLIP_CAB_MODERN_4X12,   FLIP_DRIVE_DIST,  70, FLIP_MOD_PHASER,  FLIP_DELAY_DIGITAL,  FLIP_REVERB_PLATE,  1 },
 };
 
@@ -361,51 +386,118 @@ static const char *factory_preset_name(uint8_t slot)
     return legacy[0];
 }
 
+uint8_t flip_app_factory_category(uint8_t slot)
+{
+    if (slot < 4) return FLIP_FACTORY_CAT_ESSENTIALS;
+    if (slot < 12) return FLIP_FACTORY_CAT_CLEAN;
+    if (slot < 20) return FLIP_FACTORY_CAT_BLUES;
+    if (slot < 30) return FLIP_FACTORY_CAT_ROCK;
+    if (slot < 40) return FLIP_FACTORY_CAT_METAL;
+    if (slot < 50) return FLIP_FACTORY_CAT_AMBIENT;
+    if (slot < 60) return FLIP_FACTORY_CAT_BASS_JAZZ_FUNK;
+    if (slot < 70) return FLIP_FACTORY_CAT_EXPERIMENTAL;
+    return FLIP_FACTORY_CAT_FINALE;
+}
+const char *flip_app_factory_category_name(uint8_t slot)
+{
+    static const char *names[FLIP_FACTORY_CAT_COUNT] = {
+        "ESSENTIALS", "CLEAN", "BLUES", "ROCK", "METAL",
+        "AMBIENT", "BASS/JAZZ/FUNK", "EXPERIMENTAL", "FINALE"
+    };
+    if (slot >= FLIP_FACTORY_PRESET_COUNT) return NULL;
+    return names[flip_app_factory_category(slot)];
+}
+/* Curated voicing profile per category (preset set v2): EQ,
+ * gate/comp, delay time/feedback and mod character are chosen
+ * for the musical job, not derived pseudo-randomly from the
+ * slot. Small position-in-block offsets keep neighbours from
+ * sharing a setup without leaving the category's intent. */
+typedef struct {
+    uint8_t gate, comp, bass, mid, treble;
+    uint8_t eq_low, eq_mid, eq_high;
+    uint16_t delay_ms;
+    uint8_t delay_fb, reverb_decay;
+    uint8_t mod_rate, mod_depth, mod_mix;
+    int8_t wet_trim; /* added to space-derived wet mixes */
+} factory_profile_t;
+static const factory_profile_t factory_profiles[FLIP_FACTORY_CAT_COUNT] = {
+    /* ESSENTIALS (P01..P04 are hand-voiced below) */
+    { 25, 25, 55, 55, 55, 50, 50, 50, 380, 35, 50, 35, 50, 40, 0 },
+    /* CLEAN: open top, firm comp, gentle gate */
+    { 14, 48, 52, 44, 58, 50, 46, 54, 380, 30, 58, 28, 42, 34, 0 },
+    /* BLUES: mid-forward, spring-friendly, loose gate */
+    { 22, 28, 54, 56, 52, 52, 54, 50, 340, 28, 46, 30, 45, 36, 0 },
+    /* ROCK: pushed mids, tight-ish gate, slap-to-solo delay */
+    { 30, 20, 54, 58, 56, 52, 55, 53, 360, 32, 48, 34, 48, 38, 0 },
+    /* METAL: hard gate, scooped mids, dry and tight */
+    { 48, 12, 58, 42, 58, 54, 44, 56, 320, 26, 40, 38, 50, 36, -4 },
+    /* AMBIENT: soft gate, long feedback, wet by design */
+    { 12, 42, 50, 46, 56, 48, 47, 54, 520, 48, 72, 24, 55, 48, 4 },
+    /* BASS/JAZZ/FUNK: round low end, strong comp, short space */
+    { 18, 52, 58, 50, 48, 55, 50, 46, 300, 22, 42, 42, 55, 44, -4 },
+    /* EXPERIMENTAL: grit and movement over polish */
+    { 34, 18, 56, 48, 54, 53, 48, 52, 460, 42, 60, 46, 62, 50, 4 },
+    /* FINALE: best-of balance, stage-ready */
+    { 26, 24, 54, 54, 56, 52, 52, 53, 400, 36, 54, 32, 50, 40, 2 },
+};
+
 static void make_factory_preset(uint8_t slot)
 {
     flip_fx_params_t p = base_params(); /* default voicing */
     const char *name = factory_preset_name(slot);
     if (slot >= 4 && slot < FLIP_FACTORY_PRESET_COUNT) {
-        /* P05..P80 from the table; levels/EQ derive from the
-         * slot so neighbouring presets never share a setup. */
+        /* P05..P80 from the table + category profile; small
+         * position offsets vary neighbours musically. */
         const factory_entry_t *e = &factory_table[slot - 4];
-        static const uint16_t delay_times[8] = {
-            280, 320, 360, 380, 420, 460, 500, 540
-        };
+        const factory_profile_t *pr =
+            &factory_profiles[flip_app_factory_category(slot)];
+        int pos = slot % 10; /* position inside the block */
         p.amp_model = e->amp;
         p.cab_model = e->cab;
         p.drive_model = e->drive_model;
         p.drive = e->drive;
-        p.gate = (uint8_t)(e->drive >= 65 ? 42 + slot % 18 :
-                           e->drive >= 45 ? 26 + slot % 14 :
-                                            12 + slot % 12);
-        p.comp = (uint8_t)(e->drive_model == FLIP_DRIVE_BOOST
-                               ? 38 + slot % 22
-                               : e->drive >= 70 ? 10 + slot % 10
-                                                : 18 + slot % 16);
-        p.bass = (uint8_t)(44 + (slot * 7) % 17);
-        p.mid = (uint8_t)(46 + (slot * 11) % 19);
-        p.treble = (uint8_t)(48 + (slot * 5) % 17);
-        p.eq_low = (uint8_t)(46 + (slot * 3) % 11);
-        p.eq_mid = (uint8_t)(46 + (slot * 7) % 11);
-        p.eq_high = (uint8_t)(46 + (slot * 13) % 11);
+        p.gate = (uint8_t)(pr->gate +
+                           (e->drive >= 70 ? 10 :
+                            e->drive >= 55 ? 5 :
+                            e->drive <= 25 ? -4 : 0) + pos % 3);
+        p.comp = (uint8_t)(pr->comp +
+                           (e->drive_model == FLIP_DRIVE_BOOST ? 6 :
+                            e->drive >= 70 ? -6 : 0));
+        p.bass = (uint8_t)(pr->bass + (pos * 3) % 9 - 4);
+        p.mid = (uint8_t)(pr->mid + (pos * 5 + 2) % 9 - 4);
+        p.treble = (uint8_t)(pr->treble + (pos * 7 + 4) % 9 - 4);
+        p.eq_low = pr->eq_low;
+        p.eq_mid = pr->eq_mid;
+        p.eq_high = pr->eq_high;
         p.delay_model = e->delay_model;
-        p.delay_ms = delay_times[slot % 8];
-        p.delay_fb = (uint8_t)(26 + (slot * 7) % 28);
-        p.delay_mix = (uint8_t)(e->space == 0 ? 6 + slot % 7 :
-                                e->space == 1 ? 14 + slot % 12 :
-                                                26 + slot % 16);
+        p.delay_ms = (uint16_t)(pr->delay_ms + (pos - 4) * 15);
+        p.delay_fb = (uint8_t)(pr->delay_fb + pos % 4);
+        {
+            int dm = (e->space == 0 ? 8 : e->space == 1 ? 18 : 32) +
+                     pr->wet_trim + (pos % 5) * 3;
+            int rm = (e->space == 0 ? 10 : e->space == 1 ? 24 : 40) +
+                     pr->wet_trim + ((pos + 2) % 5) * 3;
+            p.delay_mix = (uint8_t)(dm < 0 ? 0 : dm > 90 ? 90 : dm);
+            p.reverb_mix = (uint8_t)(rm < 0 ? 0 : rm > 90 ? 90 : rm);
+        }
         p.reverb_model = e->reverb_model;
-        p.reverb_mix = (uint8_t)(e->space == 0 ? 8 + slot % 8 :
-                                 e->space == 1 ? 20 + slot % 14 :
-                                                 34 + slot % 18);
-        p.reverb_decay = (uint8_t)(38 + (slot * 9) % 40);
+        p.reverb_decay = (uint8_t)(pr->reverb_decay + pos % 6);
         if (e->mod >= 0) {
             p.enabled |= FLIP_FX_MOD;
             p.mod_model = (uint8_t)e->mod;
-            p.mod_rate = (uint8_t)(22 + (slot * 13) % 45);
-            p.mod_depth = (uint8_t)(35 + (slot * 7) % 40);
-            p.mod_mix = (uint8_t)(28 + (slot * 11) % 30);
+            p.mod_rate = (uint8_t)(pr->mod_rate + (pos % 5) * 3);
+            p.mod_depth = (uint8_t)(pr->mod_depth + pos % 5);
+            p.mod_mix = (uint8_t)(pr->mod_mix + pos % 4);
+            /* Vibrato/flanger at chorus mix levels eat RMS
+             * (audit: MIDNIGHT CLEAN / FLANGE RIVER quietest);
+             * keep them as colour, not the whole signal. */
+            if (e->mod == FLIP_MOD_VIBRATO) {
+                p.mod_mix = (uint8_t)(p.mod_mix > 16 ? p.mod_mix - 16 : 8);
+                p.mod_depth = (uint8_t)(p.mod_depth > 12
+                                            ? p.mod_depth - 12 : 20);
+            } else if (e->mod == FLIP_MOD_FLANGER) {
+                p.mod_mix = (uint8_t)(p.mod_mix > 12 ? p.mod_mix - 12 : 8);
+            }
         }
         /* Loudness compensation (block F audit): amp families
          * differ ~5x in rendered RMS at equal master (clean
@@ -418,19 +510,19 @@ static void make_factory_preset(uint8_t slot)
         {
             static const int8_t amp_master_trim[FLIP_AMP_MODEL_COUNT] = {
                 /* CLEAN CRUNCH LEAD BRIT TWEED RECTO */
-                11, -6, -8, -14, -4, -8,
+                11, -8, -8, -12, -9, -8,
                 /* CHIME WARM JAZZ SURF EDGE BLUES */
-                13, 2, 4, 6, -6, -8,
+                16, 5, 4, 9, -9, -11,
                 /* STACK GRIT SLUDGE THRASH TIGHT DOOM */
-                -10, -4, -12, 0, -4, -18,
+                -12, -6, -10, -5, -4, -14,
                 /* SOLO ACOUSTIC */
-                -6, 13
+                -8, 11
             };
             static const int8_t amp_input_trim[FLIP_AMP_MODEL_COUNT] = {
                 8, 0, 0, 0, 0, 0,
                 14, 4, 6, 4, 0, 0,
                 0, 0, 0, 0, 0, 0,
-                0, 12
+                0, 10
             };
             /* Bass cabs (SUB/2X15/1X15) render far hotter on
              * low strings than guitar cabs at equal master. */
@@ -608,11 +700,47 @@ static flip_fx_params_t factory_side_b(uint8_t slot,
     }
     return b;
 }
+/* Factory scenes (preset set v2): every stock preset ships
+ * four stage-ready snapshots -- A = the preset, B = rhythm
+ * (less drive/space, tighter), C = lead (more drive, delay
+ * up, master compensated), D = contrast (cleaner + wetter,
+ * chorus on). Models stay A's so scene changes never jump
+ * amp/cab character; users overwrite any scene by capturing. */
 static void scenes_factory(uint8_t slot)
 {
+    const flip_fx_params_t *a = &current_preset.fx;
     for (int i = 0; i < FLIP_SCENE_COUNT; i++) {
-        scene_params[i] = current_preset.fx;
-        scene_enabled[i] = i == 0 ? 1 : 0;
+        scene_params[i] = *a;
+        scene_enabled[i] = 1;
+    }
+    flip_fx_params_t *b = &scene_params[1];
+    b->drive = (uint8_t)(a->drive > 18 ? a->drive - 18 : 0);
+    b->delay_mix = (uint8_t)(a->delay_mix > 8 ? a->delay_mix - 8 : 0);
+    b->reverb_mix = (uint8_t)(a->reverb_mix > 8 ? a->reverb_mix - 8 : 0);
+    b->gate = (uint8_t)(a->gate + 6 > 100 ? 100 : a->gate + 6);
+    b->master = (uint8_t)(a->master + 3 > 98 ? 98 : a->master + 3);
+    flip_fx_params_t *c = &scene_params[2];
+    c->drive = (uint8_t)(a->drive + 16 > 100 ? 100 : a->drive + 16);
+    c->mid = (uint8_t)(a->mid + 8 > 100 ? 100 : a->mid + 8);
+    c->delay_mix = (uint8_t)(a->delay_mix + 14 > 100 ? 100
+                                                     : a->delay_mix + 14);
+    c->delay_ms = (uint16_t)(a->delay_ms + 80 > 900 ? 900
+                                                    : a->delay_ms + 80);
+    c->reverb_mix = (uint8_t)(a->reverb_mix + 8 > 100 ? 100
+                                                      : a->reverb_mix + 8);
+    c->master = (uint8_t)(a->master > 44 ? a->master - 4 : 40);
+    flip_fx_params_t *d = &scene_params[3];
+    d->drive = (uint8_t)(a->drive > 30 ? a->drive - 30 : 5);
+    d->comp = (uint8_t)(a->comp + 16 > 100 ? 100 : a->comp + 16);
+    d->delay_mix = (uint8_t)(a->delay_mix + 18 > 100 ? 100
+                                                     : a->delay_mix + 18);
+    d->reverb_mix = (uint8_t)(a->reverb_mix + 18 > 100 ? 100
+                                                       : a->reverb_mix + 18);
+    d->master = (uint8_t)(a->master + 4 > 98 ? 98 : a->master + 4);
+    if (!(a->enabled & FLIP_FX_MOD)) {
+        d->enabled |= FLIP_FX_MOD;
+        d->mod_model = FLIP_MOD_CHORUS;
+        d->mod_rate = 28; d->mod_depth = 45; d->mod_mix = 38;
     }
     preset_fx_b = factory_side_b(slot, &current_preset.fx);
     flip_morph_config_default(&morph_cfg);
@@ -986,6 +1114,109 @@ static void boot_streak_save(uint8_t streak)
     rec_put32(serial_buf + 8, flip_crc32(serial_buf, 8));
     (void)flip_bank_write(&bank, FLIP_BANK_SLOT_BOOT, serial_buf,
                           sizeof(serial_buf));
+}
+/* Install-choice record (slot 121): "FLIN" | ver=1 | choice |
+ * factory preset set version | crc32(first 8). Absent/corrupt
+ * = undecided (first boot / upgrade): pending, never guessed. */
+static void install_load(void)
+{
+    install_choice = FLIP_INSTALL_UNDECIDED;
+    install_dialog_dismissed = false;
+    if (!bank_open ||
+        flip_bank_read(&bank, FLIP_BANK_SLOT_INSTALL, serial_buf,
+                       sizeof(serial_buf)) !=
+            FLIP_PRESET_SERIAL_SIZE ||
+        memcmp(serial_buf, "FLIN", 4) != 0 || serial_buf[4] != 1 ||
+        flip_crc32(serial_buf, 8) != rec_get32(serial_buf + 8))
+        return;
+    if (serial_buf[5] == FLIP_INSTALL_STOCK ||
+        serial_buf[5] == FLIP_INSTALL_BACKUP)
+        install_choice = serial_buf[5];
+}
+static int install_save(uint8_t choice)
+{
+    if (!bank_open) return -1;
+    memset(serial_buf, 0, sizeof(serial_buf));
+    memcpy(serial_buf, "FLIN", 4);
+    serial_buf[4] = 1;
+    serial_buf[5] = choice;
+    serial_buf[6] = FLIP_FACTORY_PRESET_SET_VERSION;
+    rec_put32(serial_buf + 8, flip_crc32(serial_buf, 8));
+    return flip_bank_write(&bank, FLIP_BANK_SLOT_INSTALL,
+                           serial_buf, sizeof(serial_buf));
+}
+uint8_t flip_app_install_choice(void) { return install_choice; }
+bool flip_app_install_pending(void)
+{
+    return install_choice == FLIP_INSTALL_UNDECIDED;
+}
+uint8_t flip_app_stored_preset_count(void)
+{
+    uint8_t n = 0;
+    if (!bank_open) return 0;
+    for (uint8_t s = 0; s < FLIP_USER_PRESET_COUNT; s++)
+        if (flip_bank_read(&bank, s, serial_buf,
+                           sizeof(serial_buf)) ==
+                FLIP_PRESET_SERIAL_SIZE &&
+            flip_preset_deserialize(&preset_data, serial_buf,
+                                    sizeof(serial_buf)) == 0)
+            n++;
+    return n;
+}
+int flip_app_install_choose(uint8_t choice)
+{
+    if (choice != FLIP_INSTALL_STOCK &&
+        choice != FLIP_INSTALL_BACKUP)
+        return -1;
+    if (!bank_open) return -1;
+    if (dialog_kind == 4) dialog_close();
+    if (choice == FLIP_INSTALL_STOCK) {
+        /* Seed all 80 slots with the curated stock set
+         * (scenes A-D + morph side B included). Explicit
+         * install decision: stored presets are overwritten.
+         * A mid-seed bank failure stops and does not record
+         * the choice, so the next boot asks again instead of
+         * pretending the set landed whole. */
+        uint8_t keep_slot = flip_preset_slot;
+        for (uint8_t s = 0; s < FLIP_FACTORY_PRESET_COUNT; s++) {
+            make_factory_preset(s);
+            scenes_factory(s);
+            memset(&preset_data, 0, sizeof(preset_data));
+            memcpy(preset_data.name, current_preset.name,
+                   FLIP_PRESET_NAME_LEN);
+            preset_data.fx = scene_params[0];
+            preset_data.fx_b = preset_fx_b;
+            flip_morph_config_default(&preset_data.morph);
+            for (int i = 0; i < FLIP_SCENE_COUNT; i++) {
+                preset_data.scenes[i] = scene_params[i];
+                preset_data.scene_enabled[i] = scene_enabled[i];
+            }
+            if (flip_preset_serialize(&preset_data, serial_buf,
+                                      sizeof(serial_buf)) !=
+                    FLIP_PRESET_SERIAL_SIZE ||
+                flip_bank_write(&bank, s, serial_buf,
+                                sizeof(serial_buf)) != 0) {
+                load_preset_internal(keep_slot);
+                return -1;
+            }
+        }
+        if (install_save(choice) != 0) {
+            load_preset_internal(keep_slot);
+            return -1;
+        }
+        install_choice = choice;
+        load_preset_internal(keep_slot);
+        preset_dirty = false;
+        flip_log("flip_app: install choice STOCK (set v%u)\n",
+                 FLIP_FACTORY_PRESET_SET_VERSION);
+        return 0;
+    }
+    /* BACKUP: record only; slots stay exactly as they are for
+     * the editor restore / stock import that follows. */
+    if (install_save(choice) != 0) return -1;
+    install_choice = choice;
+    flip_log("flip_app: install choice BACKUP (slots kept)\n");
+    return 0;
 }
 static void global_eq_serialize(const flip_global_eq_t *eq,
                                 uint8_t *buf)
@@ -1361,20 +1592,38 @@ static int ir_save(const int16_t *taps, uint16_t len)
                            sizeof(serial_buf)) == 0 ? 0 : -1;
 }
 uint16_t flip_app_ir_len(void) { return flip_fx_ir_len(&flip_fx); }
-/* NAM model persistence: the 3,878 B FNM1 binary does not fit
- * one 768 B journal record, so it lives in two A/B sets of six
- * records (slots 80..85 and 86..91). Each record: "FLNM" |
- * ver=1 | chunk u8 | chunks u8 | rsvd | total u16 LE |
- * generation u32 LE | binary_crc32 u32 LE | data_len u16 LE |
- * rsvd[10] | data[736]. A save writes chunks 1..5 of the
- * inactive set first and chunk 0 (the header that makes the
- * set visible) last with generation+1, so power loss at any
- * point leaves the old set fully readable or the new set
- * complete — never a torn mix. Load picks the newest complete
- * valid set; a tombstone (total 0) is a cleared model. NAM is
- * deliberately not in the 84-record backup. */
+/* NAM capture library: up to FLIP_NAM_LIB_COUNT (6) A2-Lite
+ * captures stored in the journal, ONE active in RAM (weights
+ * 3,742 B in POOL + 37.2 KiB history overlaying the looper
+ * arena; 15 resident captures would need ~57 KiB of weights
+ * alone against ~16-19 KiB POOL headroom, and 15 stored
+ * captures would need 90 journal slots single-copy / 180 A/B
+ * against the 39 slots not owned by presets/globals -- see
+ * docs/nam-a2lite.md for the full storage/RAM/CPU proof).
+ * Each capture is the 3,878 B FNM1 binary in six 768 B records
+ * (bases 80, 86, 96, 102, 108, 114; meta/active in slot 120;
+ * 121..122 stay spare). Record: "FLNM" | ver=1 | chunk u8 |
+ * chunks u8 | capture idx u8 | total u16 LE | generation u32
+ * LE | binary_crc32 u32 LE | data_len u16 LE | rsvd[10] |
+ * data[736]. A save writes chunks 1..5 first and chunk 0 (the
+ * header that makes the set visible) last with generation+1.
+ * Trade-off vs the old single-model A/B sets (slots 80..91,
+ * which become captures 0 and 1 unchanged): replacing a
+ * capture is in-place, so power loss mid-replace loses THAT
+ * capture (detected by generation/CRC mismatch on load, never
+ * silently played); the other captures and the RAM-resident
+ * model are untouched. Backup v3 carries meta + every part
+ * record (kinds 87..123); v1/v2 backups do not. */
 #define FLIP_NAM_CHUNKS 6u
 #define FLIP_NAM_CHUNK_DATA 736u
+static const uint8_t nam_lib_base[FLIP_NAM_LIB_COUNT] = {
+    80u, 86u, 96u, 102u, 108u, 114u
+};
+static flip_nam_lib_entry_t nam_lib[FLIP_NAM_LIB_COUNT];
+static uint32_t nam_lib_gen[FLIP_NAM_LIB_COUNT];
+static uint8_t nam_lib_active = 0xFFu; /* 0xFF = none */
+static bool nam_lib_meta_present = false;
+static bool nam_legacy_cleared = false;
 static bool nam_header_parse(const uint8_t *buf, uint8_t chunk,
                              uint16_t *total, uint32_t *gen,
                              uint32_t *crc)
@@ -1387,39 +1636,179 @@ static bool nam_header_parse(const uint8_t *buf, uint8_t chunk,
     *crc = rec_get32(buf + 14);
     return *total == 0 || *total == FLIP_NAM_BINARY_SIZE;
 }
-/* Newest set header across A/B: bank base slot or 0, with its
- * generation/total. Headers only; completeness is checked on
- * load. */
-static uint8_t nam_newest_set(uint32_t *gen_out, uint16_t *total_out)
+/* Full part-record validation for backup/restore: the header
+ * must name exactly this capture/chunk, total is the FNM1
+ * size (or 0 for a chunk-0 tombstone), data_len matches the
+ * chunk's slice, and chunk 0 carries an FNM1 header. The
+ * whole-binary CRC can only be checked once all six parts
+ * are in the bank; that happens on the post-commit reload,
+ * which keeps the previous RAM model on mismatch. */
+static bool nam_part_parse(const uint8_t *buf, uint8_t capture,
+                           uint8_t chunk)
 {
-    uint8_t best = 0;
-    uint32_t best_gen = 0;
-    uint16_t best_total = 0;
-    if (!bank_open) { *gen_out = 0; *total_out = 0; return 0; }
-    for (int set = 0; set < 2; set++) {
-        uint8_t base = set ? FLIP_BANK_SLOT_NAM_B
-                           : FLIP_BANK_SLOT_NAM_A;
-        uint16_t total; uint32_t gen, crc;
-        if (flip_bank_read(&bank, base, serial_buf,
-                           sizeof(serial_buf)) ==
-                FLIP_PRESET_SERIAL_SIZE &&
-            nam_header_parse(serial_buf, 0, &total, &gen, &crc) &&
-            (!best || gen > best_gen)) {
-            best = base; best_gen = gen; best_total = total;
-        }
-    }
-    *gen_out = best_gen;
-    *total_out = best_total;
-    return best;
+    uint16_t total; uint32_t gen, crc;
+    if (capture >= FLIP_NAM_LIB_COUNT || chunk >= FLIP_NAM_CHUNKS ||
+        !nam_header_parse(buf, chunk, &total, &gen, &crc) ||
+        buf[7] != capture || gen == 0)
+        return false;
+    uint16_t data_len = (uint16_t)(buf[18] | (buf[19] << 8));
+    if (total == 0) /* tombstone: chunk 0 only, no payload */
+        return chunk == 0 && data_len == 0 && crc == 0;
+    uint32_t off = (uint32_t)chunk * FLIP_NAM_CHUNK_DATA;
+    uint32_t take = FLIP_NAM_BINARY_SIZE - off > FLIP_NAM_CHUNK_DATA
+                        ? FLIP_NAM_CHUNK_DATA
+                        : FLIP_NAM_BINARY_SIZE - off;
+    if (data_len != take) return false;
+    if (chunk == 0 &&
+        (memcmp(buf + 32, "FNM1", 4) != 0 || buf[32 + 4] != 1u))
+        return false;
+    return true;
 }
-static int nam_save_binary(const uint8_t *bin, uint32_t len)
+/* Meta record (slot 120): "FLNL" | ver=1 | active u8
+ * (< FLIP_NAM_LIB_COUNT or 0xFF none) | rsvd[2] |
+ * crc32(first 8) LE | zeros. */
+static bool nam_meta_parse(const uint8_t *buf, uint8_t *active)
 {
-    if (!bank_open || len != FLIP_NAM_BINARY_SIZE) return -1;
-    uint32_t gen; uint16_t total;
-    uint8_t cur = nam_newest_set(&gen, &total);
-    uint8_t base = cur == FLIP_BANK_SLOT_NAM_A
-                       ? FLIP_BANK_SLOT_NAM_B
-                       : FLIP_BANK_SLOT_NAM_A;
+    if (memcmp(buf, "FLNL", 4) != 0 || buf[4] != 1 ||
+        (buf[5] >= FLIP_NAM_LIB_COUNT && buf[5] != 0xFFu) ||
+        rec_get32(buf + 8) != flip_nam_crc32(buf, 8u))
+        return false;
+    if (active) *active = buf[5];
+    return true;
+}
+static void nam_lib_fill_entry(flip_nam_lib_entry_t *e,
+                               const uint8_t *fnm)
+{
+    /* fnm = FNM1 header (first chunk's data). */
+    e->present = true;
+    e->synthetic = (fnm[5] & 1u) != 0;
+    e->sample_rate = rec_get32(fnm + 6);
+    e->input_gain_pct = (uint16_t)(fnm[12] | (fnm[13] << 8));
+    e->output_gain_pct = (uint16_t)(fnm[14] | (fnm[15] << 8));
+    memset(e->name, 0, sizeof(e->name));
+    for (int i = 0; i < FLIP_NAM_NAME_LEN && fnm[16 + i]; i++) {
+        uint8_t c = fnm[16 + i];
+        e->name[i] = (c >= 32u && c < 127u) ? (char)c : '?';
+    }
+    if (!e->name[0]) memcpy(e->name, "NAM MODEL", 10);
+}
+/* Rescan chunk-0 headers + meta. Presence here means "header
+ * claims a capture"; full CRC validation happens on select,
+ * so a torn replace lists as present but fails to load and is
+ * then marked absent. Legacy rule (no meta record yet, i.e.
+ * bank written by the single-model A/B build): captures 0/1
+ * are the old A/B sets, the newest generation is active, and
+ * a newest tombstone means the user cleared the model -- the
+ * older set must NOT resurrect as capture 1. */
+static void nam_lib_scan(void)
+{
+    memset(nam_lib, 0, sizeof(nam_lib));
+    memset(nam_lib_gen, 0, sizeof(nam_lib_gen));
+    nam_lib_active = 0xFFu;
+    nam_lib_meta_present = false;
+    nam_legacy_cleared = false;
+    if (!bank_open) return;
+    bool header_ok[FLIP_NAM_LIB_COUNT] = { false };
+    bool tombstone[FLIP_NAM_LIB_COUNT] = { false };
+    for (uint8_t idx = 0; idx < FLIP_NAM_LIB_COUNT; idx++) {
+        uint16_t total; uint32_t gen, crc;
+        if (flip_bank_read(&bank, nam_lib_base[idx], serial_buf,
+                           sizeof(serial_buf)) !=
+                FLIP_PRESET_SERIAL_SIZE ||
+            !nam_header_parse(serial_buf, 0, &total, &gen, &crc))
+            continue;
+        header_ok[idx] = true;
+        nam_lib_gen[idx] = gen;
+        if (total == 0) { tombstone[idx] = true; continue; }
+        if (memcmp(serial_buf + 32, "FNM1", 4) != 0 ||
+            serial_buf[32 + 4] != 1u)
+            continue; /* header without a model: not present */
+        nam_lib_fill_entry(&nam_lib[idx], serial_buf + 32);
+    }
+    uint8_t act = 0xFFu;
+    if (flip_bank_read(&bank, FLIP_BANK_SLOT_NAM_META, serial_buf,
+                       sizeof(serial_buf)) ==
+            FLIP_PRESET_SERIAL_SIZE &&
+        nam_meta_parse(serial_buf, &act)) {
+        nam_lib_meta_present = true;
+        if (act < FLIP_NAM_LIB_COUNT && nam_lib[act].present)
+            nam_lib_active = act;
+        return;
+    }
+    /* Legacy A/B interpretation for captures 0/1. */
+    int newest = -1;
+    for (int idx = 0; idx < 2; idx++)
+        if (header_ok[idx] &&
+            (newest < 0 ||
+             nam_lib_gen[idx] > nam_lib_gen[newest]))
+            newest = idx;
+    if (newest >= 0 && tombstone[newest]) {
+        nam_legacy_cleared = true;
+        nam_lib[0].present = nam_lib[1].present = false;
+        return;
+    }
+    if (newest >= 0 && nam_lib[newest].present) {
+        nam_lib_active = (uint8_t)newest;
+        return;
+    }
+    for (uint8_t idx = 0; idx < FLIP_NAM_LIB_COUNT; idx++)
+        if (nam_lib[idx].present) { nam_lib_active = idx; break; }
+}
+static int nam_lib_meta_write(uint8_t active)
+{
+    if (!bank_open) return -1;
+    memset(serial_buf, 0, sizeof(serial_buf));
+    memcpy(serial_buf, "FLNL", 4);
+    serial_buf[4] = 1;
+    serial_buf[5] = active;
+    rec_put32(serial_buf + 8, flip_nam_crc32(serial_buf, 8u));
+    if (flip_bank_write(&bank, FLIP_BANK_SLOT_NAM_META, serial_buf,
+                        sizeof(serial_buf)) != 0)
+        return -1;
+    nam_lib_meta_present = true;
+    nam_lib_active = active;
+    return 0;
+}
+static int nam_lib_tombstone(uint8_t idx)
+{
+    memset(serial_buf, 0, sizeof(serial_buf));
+    memcpy(serial_buf, "FLNM", 4);
+    serial_buf[4] = 1;
+    serial_buf[6] = FLIP_NAM_CHUNKS;
+    serial_buf[7] = idx;
+    rec_put32(serial_buf + 10, nam_lib_gen[idx] + 1u);
+    if (flip_bank_write(&bank, nam_lib_base[idx], serial_buf,
+                        sizeof(serial_buf)) != 0)
+        return -1;
+    nam_lib_gen[idx]++;
+    nam_lib[idx].present = false;
+    return 0;
+}
+/* First library write on a legacy bank: pin the legacy
+ * interpretation into the meta record (and, if the model was
+ * cleared, tombstone both old sets) BEFORE any new capture
+ * can make the older A/B set visible again. 0 ok / already
+ * migrated, -1 flash error (caller must not proceed). */
+static int nam_lib_migrate(void)
+{
+    if (!bank_open || nam_lib_meta_present) return 0;
+    if (nam_legacy_cleared) {
+        if (nam_lib_tombstone(0) != 0 ||
+            nam_lib_tombstone(1) != 0)
+            return -1;
+        nam_legacy_cleared = false;
+    }
+    return nam_lib_meta_write(nam_lib_active);
+}
+static int nam_save_binary_at(uint8_t idx, const uint8_t *bin,
+                              uint32_t len)
+{
+    if (!bank_open || idx >= FLIP_NAM_LIB_COUNT ||
+        len != FLIP_NAM_BINARY_SIZE)
+        return -1;
+    nam_lib_scan();
+    if (nam_lib_migrate() != 0) return -1;
+    uint32_t gen = nam_lib_gen[idx] + 1u;
     uint32_t crc = flip_nam_crc32(bin, len);
     for (uint32_t n = 0; n < FLIP_NAM_CHUNKS; n++) {
         uint32_t chunk = (n + 1u) % FLIP_NAM_CHUNKS; /* 0 last */
@@ -1431,101 +1820,165 @@ static int nam_save_binary(const uint8_t *bin, uint32_t len)
         serial_buf[4] = 1;
         serial_buf[5] = (uint8_t)chunk;
         serial_buf[6] = FLIP_NAM_CHUNKS;
+        serial_buf[7] = idx;
         serial_buf[8] = (uint8_t)len;
         serial_buf[9] = (uint8_t)(len >> 8);
-        rec_put32(serial_buf + 10, gen + 1u);
+        rec_put32(serial_buf + 10, gen);
         rec_put32(serial_buf + 14, crc);
         serial_buf[18] = (uint8_t)take;
         serial_buf[19] = (uint8_t)(take >> 8);
         memcpy(serial_buf + 32, bin + off, take);
-        if (flip_bank_write(&bank, (uint8_t)(base + chunk),
+        if (flip_bank_write(&bank,
+                            (uint8_t)(nam_lib_base[idx] + chunk),
                             serial_buf, sizeof(serial_buf)) != 0)
-            return -1; /* old set still readable */
+            return -1; /* this capture torn; others intact */
+    }
+    nam_lib_gen[idx] = gen;
+    nam_lib_fill_entry(&nam_lib[idx], bin);
+    return 0;
+}
+/* Load capture idx from flash into RAM (full generation/CRC/
+ * FNM1 validation). Assumes nam_lib_scan() just ran. Staging
+ * switches dedicated/in-chain off and claims the arena; on
+ * failure the previous RAM weights are still resident and
+ * the caller may re-enable the previous mode (history is
+ * re-zeroed by the re-enable: a short warmup blip, not a
+ * torn model). Dedicated/in-chain stay OFF on success. */
+static int nam_lib_load_capture(uint8_t idx)
+{
+    uint16_t total; uint32_t gen, crc;
+    if (flip_bank_read(&bank, nam_lib_base[idx], serial_buf,
+                       sizeof(serial_buf)) !=
+            FLIP_PRESET_SERIAL_SIZE ||
+        !nam_header_parse(serial_buf, 0, &total, &gen, &crc) ||
+        total != FLIP_NAM_BINARY_SIZE)
+        return -1;
+    flip_nam_stage_begin();
+    bool ok = true;
+    for (uint32_t chunk = 0; chunk < FLIP_NAM_CHUNKS && ok;
+         chunk++) {
+        uint16_t t2; uint32_t g2, c2;
+        if (flip_bank_read(&bank,
+                           (uint8_t)(nam_lib_base[idx] + chunk),
+                           serial_buf, sizeof(serial_buf)) !=
+                FLIP_PRESET_SERIAL_SIZE ||
+            !nam_header_parse(serial_buf, (uint8_t)chunk,
+                              &t2, &g2, &c2) ||
+            t2 != total || g2 != gen || c2 != crc) {
+            ok = false;
+            break;
+        }
+        uint32_t off = chunk * FLIP_NAM_CHUNK_DATA;
+        uint32_t take = total - off > FLIP_NAM_CHUNK_DATA
+                            ? FLIP_NAM_CHUNK_DATA
+                            : total - off;
+        if (flip_nam_stage_write(off, serial_buf + 32,
+                                 take) != 0)
+            ok = false;
+    }
+    uint32_t staged = 0;
+    const uint8_t *bin = flip_nam_stage_data(&staged);
+    if (ok && staged == total && bin &&
+        flip_nam_crc32(bin, total) == crc &&
+        flip_nam_load_binary(bin, total) == 0) {
+        flip_nam_set_persisted(true);
+        flip_nam_stage_end();
+        return 0;
+    }
+    flip_nam_stage_end();
+    nam_lib[idx].present = false; /* torn/corrupt: stop listing */
+    return -1;
+}
+static uint8_t nam_lib_present_count(void)
+{
+    uint8_t n = 0;
+    for (uint8_t idx = 0; idx < FLIP_NAM_LIB_COUNT; idx++)
+        if (nam_lib[idx].present) n++;
+    return n;
+}
+void flip_app_nam_lib_refresh(void) { nam_lib_scan(); }
+uint8_t flip_app_nam_lib_active(void) { return nam_lib_active; }
+const flip_nam_lib_entry_t *flip_app_nam_lib_entry(uint8_t idx)
+{
+    return idx < FLIP_NAM_LIB_COUNT ? &nam_lib[idx] : NULL;
+}
+/* Switch the active capture. The sounding mode (dedicated or
+ * in-chain lite) is restored after the load with a zeroed
+ * history (receptive-field warmup ~6,347 samples); with NAM
+ * off the capture just becomes resident/ready. Switching is
+ * a main-loop operation (flash reads + CRC + transpose), so
+ * it is a preset-change gap, not a seamless morph. */
+int flip_app_nam_lib_select(uint8_t idx)
+{
+    if (!bank_open || idx >= FLIP_NAM_LIB_COUNT) return -1;
+    nam_lib_scan();
+    if (!nam_lib[idx].present) return -1;
+    if (nam_lib_migrate() != 0) return -1;
+    bool was_dedicated = flip_nam_dedicated();
+    bool was_inchain = flip_nam_inchain();
+    if (nam_lib_load_capture(idx) != 0) {
+        if (was_dedicated) (void)flip_nam_set_dedicated(true);
+        else if (was_inchain) (void)flip_nam_set_inchain(true);
+        return -1;
+    }
+    (void)nam_lib_meta_write(idx); /* best effort: RAM switched */
+    if (was_dedicated) (void)flip_nam_set_dedicated(true);
+    else if (was_inchain) (void)flip_nam_set_inchain(true);
+    return 0;
+}
+int flip_app_nam_lib_next(void)
+{
+    nam_lib_scan();
+    for (uint8_t step = 1; step <= FLIP_NAM_LIB_COUNT; step++) {
+        uint8_t idx = (uint8_t)((nam_lib_active == 0xFFu
+                                     ? step - 1u
+                                     : nam_lib_active + step) %
+                                FLIP_NAM_LIB_COUNT);
+        if (nam_lib[idx].present)
+            return flip_app_nam_lib_select(idx);
+    }
+    return -1;
+}
+int flip_app_nam_lib_clear(uint8_t idx)
+{
+    if (!bank_open || idx >= FLIP_NAM_LIB_COUNT) return -1;
+    nam_lib_scan();
+    if (nam_lib_migrate() != 0) return -1;
+    bool was_active = nam_lib_active == idx;
+    if (nam_lib_tombstone(idx) != 0) return -1;
+    if (was_active) {
+        flip_nam_clear();
+        (void)nam_lib_meta_write(0xFFu);
     }
     return 0;
 }
-static int nam_save_tombstone(void)
-{
-    if (!bank_open) return -1;
-    uint32_t gen; uint16_t total;
-    uint8_t cur = nam_newest_set(&gen, &total);
-    uint8_t base = cur == FLIP_BANK_SLOT_NAM_A
-                       ? FLIP_BANK_SLOT_NAM_B
-                       : FLIP_BANK_SLOT_NAM_A;
-    memset(serial_buf, 0, sizeof(serial_buf));
-    memcpy(serial_buf, "FLNM", 4);
-    serial_buf[4] = 1;
-    serial_buf[6] = FLIP_NAM_CHUNKS;
-    rec_put32(serial_buf + 10, gen + 1u);
-    return flip_bank_write(&bank, base, serial_buf,
-                           sizeof(serial_buf)) == 0 ? 0 : -1;
-}
-/* Boot load: newest complete valid set wins; dedicated stays
- * OFF (the player switches NAM on explicitly). */
+/* Boot load: active capture first, then any present capture
+ * (a torn active falls back instead of booting modelless);
+ * dedicated stays OFF. No flash writes at boot: a legacy
+ * bank is interpreted in RAM only, and migration (meta
+ * record, legacy tombstones) happens before the first
+ * library write (save/select/clear). */
 static void nam_load(void)
 {
     if (!bank_open) return;
-    /* Try sets newest-first. */
-    uint8_t order[2];
-    uint32_t gens[2] = { 0, 0 };
-    for (int set = 0; set < 2; set++) {
-        uint8_t base = set ? FLIP_BANK_SLOT_NAM_B
-                           : FLIP_BANK_SLOT_NAM_A;
-        uint16_t total; uint32_t crc;
-        if (flip_bank_read(&bank, base, serial_buf,
-                           sizeof(serial_buf)) ==
-                FLIP_PRESET_SERIAL_SIZE &&
-            nam_header_parse(serial_buf, 0, &total, &gens[set],
-                             &crc))
-            order[set] = base;
-        else
-            order[set] = 0;
-    }
-    if (order[0] && order[1] && gens[1] > gens[0]) {
-        uint8_t t = order[0]; order[0] = order[1]; order[1] = t;
-    }
-    for (int attempt = 0; attempt < 2; attempt++) {
-        uint8_t base = order[attempt];
-        if (!base) continue;
-        uint16_t total; uint32_t gen, crc;
-        if (flip_bank_read(&bank, base, serial_buf,
-                           sizeof(serial_buf)) !=
-                FLIP_PRESET_SERIAL_SIZE ||
-            !nam_header_parse(serial_buf, 0, &total, &gen, &crc))
-            continue;
-        if (total == 0) return; /* newest set is a tombstone */
-        flip_nam_stage_begin();
-        bool ok = true;
-        for (uint32_t chunk = 0; chunk < FLIP_NAM_CHUNKS && ok;
-             chunk++) {
-            uint16_t t2; uint32_t g2, c2;
-            if (flip_bank_read(&bank, (uint8_t)(base + chunk),
-                               serial_buf, sizeof(serial_buf)) !=
-                    FLIP_PRESET_SERIAL_SIZE ||
-                !nam_header_parse(serial_buf, (uint8_t)chunk,
-                                  &t2, &g2, &c2) ||
-                t2 != total || g2 != gen || c2 != crc) {
-                ok = false;
-                break;
-            }
-            uint32_t off = chunk * FLIP_NAM_CHUNK_DATA;
-            uint32_t take = total - off > FLIP_NAM_CHUNK_DATA
-                                ? FLIP_NAM_CHUNK_DATA
-                                : total - off;
-            if (flip_nam_stage_write(off, serial_buf + 32,
-                                     take) != 0)
-                ok = false;
-        }
-        uint32_t staged = 0;
-        const uint8_t *bin = flip_nam_stage_data(&staged);
-        if (ok && staged == total && bin &&
-            flip_nam_crc32(bin, total) == crc &&
-            flip_nam_load_binary(bin, total) == 0) {
-            flip_nam_set_persisted(true);
-            flip_nam_stage_end();
+    nam_lib_scan();
+    uint8_t order[FLIP_NAM_LIB_COUNT + 1];
+    uint8_t n = 0;
+    if (nam_lib_active < FLIP_NAM_LIB_COUNT)
+        order[n++] = nam_lib_active;
+    for (uint8_t idx = 0; idx < FLIP_NAM_LIB_COUNT; idx++)
+        if (idx != nam_lib_active && nam_lib[idx].present)
+            order[n++] = idx;
+    for (uint8_t i = 0; i < n; i++) {
+        if (!nam_lib[order[i]].present) continue;
+        if (nam_lib_load_capture(order[i]) == 0) {
+            if (order[i] != nam_lib_active &&
+                nam_lib_meta_present)
+                (void)nam_lib_meta_write(order[i]);
+            else
+                nam_lib_active = order[i];
             return;
         }
-        flip_nam_stage_end();
     }
 }
 const flip_nam_status_t *flip_app_nam_status(void)
@@ -1693,26 +2146,44 @@ static uint32_t looper_metadata_sig(void)
            (st.undo_available ? 0x100u : 0u) ^
            (st.redo_available ? 0x200u : 0u);
 }
+/* Serialize the live looper config/metadata (also the
+ * backup-v3 record when slot 92 was never saved). */
+static void looper_serialize(uint8_t *buf)
+{
+    flip_looper_status_t st;
+    flip_looper_status(&st);
+    memset(buf, 0, FLIP_PRESET_SERIAL_SIZE);
+    memcpy(buf, "FLLP", 4);
+    buf[4] = 1;
+    buf[5] = (uint8_t)st.mode;
+    buf[6] = (uint8_t)st.quant;
+    buf[7] = st.speed_pct;
+    buf[8] = st.reverse ? 1 : 0;
+    buf[9] = ui_stub.metro_sig;
+    buf[10] = (uint8_t)ui_stub.metro_bpm;
+    buf[11] = (uint8_t)(ui_stub.metro_bpm >> 8);
+    rec_put32(buf + 12, st.stored_samples);
+    buf[16] = (uint8_t)st.bars_x100;
+    buf[17] = (uint8_t)(st.bars_x100 >> 8);
+    rec_put32(buf + 20, flip_looper_audio_crc32());
+    rec_put32(buf + 24, flip_crc32(buf, 24));
+}
+static bool looper_parse(const uint8_t *buf)
+{
+    uint16_t bpm = (uint16_t)(buf[10] | (buf[11] << 8));
+    return memcmp(buf, "FLLP", 4) == 0 && buf[4] == 1 &&
+           flip_crc32(buf, 24) == rec_get32(buf + 24) &&
+           buf[5] < FLIP_LOOP_MODE_COUNT &&
+           buf[6] < FLIP_LOOP_QUANT_COUNT &&
+           buf[7] >= 50 && buf[7] <= 150 && buf[8] <= 1 &&
+           buf[9] >= 1 && buf[9] <= 12 &&
+           bpm >= 40 && bpm <= 240 &&
+           rec_get32(buf + 12) <= FLIP_LOOP_MAX_SAMPLES;
+}
 int flip_app_looper_save(void)
 {
     if (!bank_open) return -1;
-    flip_looper_status_t st;
-    flip_looper_status(&st);
-    memset(serial_buf, 0, FLIP_PRESET_SERIAL_SIZE);
-    memcpy(serial_buf, "FLLP", 4);
-    serial_buf[4] = 1;
-    serial_buf[5] = (uint8_t)st.mode;
-    serial_buf[6] = (uint8_t)st.quant;
-    serial_buf[7] = st.speed_pct;
-    serial_buf[8] = st.reverse ? 1 : 0;
-    serial_buf[9] = ui_stub.metro_sig;
-    serial_buf[10] = (uint8_t)ui_stub.metro_bpm;
-    serial_buf[11] = (uint8_t)(ui_stub.metro_bpm >> 8);
-    rec_put32(serial_buf + 12, st.stored_samples);
-    serial_buf[16] = (uint8_t)st.bars_x100;
-    serial_buf[17] = (uint8_t)(st.bars_x100 >> 8);
-    rec_put32(serial_buf + 20, flip_looper_audio_crc32());
-    rec_put32(serial_buf + 24, flip_crc32(serial_buf, 24));
+    looper_serialize(serial_buf);
     if (flip_bank_write(&bank, FLIP_BANK_SLOT_LOOPER, serial_buf,
                         sizeof(serial_buf)) != 0)
         return -1;
@@ -1727,25 +2198,18 @@ static void looper_load(void)
         flip_bank_read(&bank, FLIP_BANK_SLOT_LOOPER, serial_buf,
                        sizeof(serial_buf)) ==
             FLIP_PRESET_SERIAL_SIZE &&
-        memcmp(serial_buf, "FLLP", 4) == 0 && serial_buf[4] == 1 &&
-        flip_crc32(serial_buf, 24) == rec_get32(serial_buf + 24) &&
-        serial_buf[5] < FLIP_LOOP_MODE_COUNT &&
-        serial_buf[6] < FLIP_LOOP_QUANT_COUNT &&
-        serial_buf[7] >= 50 && serial_buf[7] <= 150 &&
-        serial_buf[9] >= 1 && serial_buf[9] <= 12) {
+        looper_parse(serial_buf)) {
         uint16_t bpm = (uint16_t)(serial_buf[10] |
                                   (serial_buf[11] << 8));
-        if (bpm >= 40 && bpm <= 240) {
-            (void)flip_looper_set_mode(
-                (flip_looper_mode_t)serial_buf[5]);
-            flip_looper_set_quant(
-                (flip_looper_quant_t)serial_buf[6]);
-            flip_looper_set_speed(serial_buf[7]);
-            flip_looper_set_reverse(serial_buf[8] != 0);
-            flip_looper_set_tempo(bpm, serial_buf[9]);
-            ui_stub.metro_bpm = bpm;
-            ui_stub.metro_sig = serial_buf[9];
-        }
+        (void)flip_looper_set_mode(
+            (flip_looper_mode_t)serial_buf[5]);
+        flip_looper_set_quant(
+            (flip_looper_quant_t)serial_buf[6]);
+        flip_looper_set_speed(serial_buf[7]);
+        flip_looper_set_reverse(serial_buf[8] != 0);
+        flip_looper_set_tempo(bpm, serial_buf[9]);
+        ui_stub.metro_bpm = bpm;
+        ui_stub.metro_sig = serial_buf[9];
     }
     ui_stub.looper_speed = flip_looper_speed();
     ui_stub.looper_reverse = flip_looper_reverse();
@@ -1796,8 +2260,8 @@ static int looper_redo_ui(void)
  * Pattern/level/swing/fill restore at boot; playing state is
  * runtime only (boot stopped -- a backing track must never
  * start by itself). Saves debounce 2 s like the looper;
- * editor SET saves at once. Not in the 84-record backup
- * (like looper config; docs/drums.md). */
+ * editor SET saves at once. Backup v3 kind 85
+ * (docs/drums.md). */
 static bool drum_save_pending = false;
 static uint32_t drum_save_deadline_ms = 0;
 static void drum_schedule_save(void)
@@ -1810,17 +2274,30 @@ static void drum_sync_ui(void)
     ui_stub.drum_playing = flip_drum_playing() || flip_drum_armed();
     ui_stub.drum_pattern = flip_drum_pattern();
 }
+/* Serialize the live drum config (also the backup-v3
+ * record when slot 93 was never saved). */
+static void drum_serialize(uint8_t *buf)
+{
+    memset(buf, 0, FLIP_PRESET_SERIAL_SIZE);
+    memcpy(buf, "FLDR", 4);
+    buf[4] = 1;
+    buf[5] = flip_drum_pattern();
+    buf[6] = flip_drum_level();
+    buf[7] = flip_drum_swing();
+    buf[8] = flip_drum_fill() ? 1 : 0;
+    rec_put32(buf + 12, flip_crc32(buf, 12));
+}
+static bool drum_parse(const uint8_t *buf)
+{
+    return memcmp(buf, "FLDR", 4) == 0 && buf[4] == 1 &&
+           flip_crc32(buf, 12) == rec_get32(buf + 12) &&
+           buf[5] < FLIP_DRUM_PATTERN_COUNT &&
+           buf[6] <= 100 && buf[7] <= 50 && buf[8] <= 1;
+}
 int flip_app_drum_save(void)
 {
     if (!bank_open) return -1;
-    memset(serial_buf, 0, FLIP_PRESET_SERIAL_SIZE);
-    memcpy(serial_buf, "FLDR", 4);
-    serial_buf[4] = 1;
-    serial_buf[5] = flip_drum_pattern();
-    serial_buf[6] = flip_drum_level();
-    serial_buf[7] = flip_drum_swing();
-    serial_buf[8] = flip_drum_fill() ? 1 : 0;
-    rec_put32(serial_buf + 12, flip_crc32(serial_buf, 12));
+    drum_serialize(serial_buf);
     if (flip_bank_write(&bank, FLIP_BANK_SLOT_DRUM, serial_buf,
                         sizeof(serial_buf)) != 0)
         return -1;
@@ -1834,10 +2311,7 @@ static void drum_load(void)
         flip_bank_read(&bank, FLIP_BANK_SLOT_DRUM, serial_buf,
                        sizeof(serial_buf)) ==
             FLIP_PRESET_SERIAL_SIZE &&
-        memcmp(serial_buf, "FLDR", 4) == 0 && serial_buf[4] == 1 &&
-        flip_crc32(serial_buf, 12) == rec_get32(serial_buf + 12) &&
-        serial_buf[5] < FLIP_DRUM_PATTERN_COUNT &&
-        serial_buf[6] <= 100 && serial_buf[7] <= 50) {
+        drum_parse(serial_buf)) {
         (void)flip_drum_set_pattern(serial_buf[5]);
         flip_drum_set_level(serial_buf[6]);
         flip_drum_set_swing(serial_buf[7]);
@@ -1868,8 +2342,8 @@ static void drum_pattern_ui(uint8_t pattern)
  * auto_enter defaulted on. Global (not preset) state like
  * drums; arp_on restores as saved (it only sounds while notes
  * are held, so boot stays silent). Saves debounce 2 s;
- * editor SET saves at once. Not in the 84-record backup
- * (like drum/looper config; docs/keys.md). */
+ * editor SET saves at once. Backup v3 kind 86
+ * (docs/keys.md). */
 static bool keys_save_pending = false;
 static uint32_t keys_save_deadline_ms = 0;
 static void keys_schedule_save(void)
@@ -1877,26 +2351,54 @@ static void keys_schedule_save(void)
     keys_save_pending = true;
     keys_save_deadline_ms = flip_hal_ms() + 2000u;
 }
+/* Serialize the live KEYS config (also the backup-v3
+ * record when slot 94 was never saved). */
+static void keys_serialize(uint8_t *buf)
+{
+    const flip_keys_config_t *c = flip_keys_config();
+    memset(buf, 0, FLIP_PRESET_SERIAL_SIZE);
+    memcpy(buf, "FLKY", 4);
+    buf[4] = 2;
+    buf[5] = c->timbre_a;
+    buf[6] = c->timbre_b;
+    buf[7] = c->mode;
+    buf[8] = c->split_note;
+    buf[9] = c->balance;
+    buf[10] = c->level;
+    buf[11] = c->arp_on;
+    buf[12] = c->arp_mode;
+    buf[13] = c->arp_div;
+    buf[14] = c->arp_gate;
+    buf[15] = c->arp_oct;
+    buf[16] = c->auto_enter;
+    rec_put32(buf + 17, flip_crc32(buf, 17));
+}
+/* Range checks mirror config_sanitize in flip_keys.c, so a
+ * restore cannot smuggle values the loader would clamp. */
+static bool keys_parse(const uint8_t *buf)
+{
+    if (memcmp(buf, "FLKY", 4) != 0) return false;
+    if (buf[4] == 2) {
+        if (flip_crc32(buf, 17) != rec_get32(buf + 17))
+            return false;
+        if (buf[16] > 1) return false; /* auto_enter */
+    } else if (buf[4] == 1) {
+        if (flip_crc32(buf, 16) != rec_get32(buf + 16))
+            return false;
+    } else return false;
+    return buf[5] < FLIP_KEYS_TIMBRE_COUNT &&
+           buf[6] < FLIP_KEYS_TIMBRE_COUNT &&
+           buf[7] < FLIP_KEYS_MODE_COUNT && buf[8] <= 127 &&
+           buf[9] <= 100 && buf[10] <= 100 && buf[11] <= 1 &&
+           buf[12] < FLIP_KEYS_ARP_MODE_COUNT &&
+           buf[13] < FLIP_KEYS_DIV_COUNT &&
+           buf[14] >= 5 && buf[14] <= 100 &&
+           buf[15] >= 1 && buf[15] <= 3;
+}
 int flip_app_keys_save(void)
 {
     if (!bank_open) return -1;
-    const flip_keys_config_t *c = flip_keys_config();
-    memset(serial_buf, 0, FLIP_PRESET_SERIAL_SIZE);
-    memcpy(serial_buf, "FLKY", 4);
-    serial_buf[4] = 2;
-    serial_buf[5] = c->timbre_a;
-    serial_buf[6] = c->timbre_b;
-    serial_buf[7] = c->mode;
-    serial_buf[8] = c->split_note;
-    serial_buf[9] = c->balance;
-    serial_buf[10] = c->level;
-    serial_buf[11] = c->arp_on;
-    serial_buf[12] = c->arp_mode;
-    serial_buf[13] = c->arp_div;
-    serial_buf[14] = c->arp_gate;
-    serial_buf[15] = c->arp_oct;
-    serial_buf[16] = c->auto_enter;
-    rec_put32(serial_buf + 17, flip_crc32(serial_buf, 17));
+    keys_serialize(serial_buf);
     if (flip_bank_write(&bank, FLIP_BANK_SLOT_KEYS, serial_buf,
                         sizeof(serial_buf)) != 0)
         return -1;
@@ -1910,11 +2412,7 @@ static void keys_load(void)
         flip_bank_read(&bank, FLIP_BANK_SLOT_KEYS, serial_buf,
                        sizeof(serial_buf)) ==
             FLIP_PRESET_SERIAL_SIZE &&
-        memcmp(serial_buf, "FLKY", 4) == 0 &&
-        ((serial_buf[4] == 2 &&
-          flip_crc32(serial_buf, 17) == rec_get32(serial_buf + 17)) ||
-         (serial_buf[4] == 1 &&
-          flip_crc32(serial_buf, 16) == rec_get32(serial_buf + 16)))) {
+        keys_parse(serial_buf)) {
         flip_keys_config_t c;
         c.timbre_a = serial_buf[5];
         c.timbre_b = serial_buf[6];
@@ -2043,6 +2541,7 @@ void flip_app_init(void)
                                    FLIP_BANK_HALF_SECTORS) == 0;
     if (!bank_open)
         flip_log("flip_app: preset bank unavailable, factory only\n");
+    install_load(); /* first boot / upgrade: choice pending */
     /* Safe mode: 3 consecutive faulted boots (crash record
      * present at boot) skip the optional module loads below
      * and land on a factory preset. Streak persists in slot
@@ -2171,6 +2670,17 @@ void flip_app_init(void)
         morph_apply_live(true);
     } else {
         flip_app_load_preset(0);
+    }
+    /* First-install choice dialog: stock set vs own backup.
+     * Non-trapping (see handle_input): nav dismisses for the
+     * session, pending persists until decided. Safe mode and
+     * a closed bank never ask -- nothing could be written. */
+    if (bank_open && !safemode.safe && flip_app_install_pending() &&
+        !install_dialog_dismissed) {
+        dialog_kind = 4;
+        dialog_sel = 0; /* FLIPSIDE STOCK */
+        ui_stub.dialog = 4;
+        ui_stub.dialog_sel = 0;
     }
     flip_safemode_wdt_arm(&safemode, flip_hal_ms());
     flip_log("flip_app: initialized, %u presets, bank %s\n",
@@ -2656,11 +3166,17 @@ static void footswitch_action(uint8_t action)
 {
     switch (action) {
     case FLIP_FS_PRESET_PREV:
+        if (dialog_kind == 4) {
+            dialog_close(); install_dialog_dismissed = true;
+        }
         if (!dialog_kind)
             request_preset((uint8_t)(flip_preset_slot +
                                      FLIP_USER_PRESET_COUNT - 1));
         break;
     case FLIP_FS_PRESET_NEXT:
+        if (dialog_kind == 4) {
+            dialog_close(); install_dialog_dismissed = true;
+        }
         if (!dialog_kind)
             request_preset((uint8_t)(flip_preset_slot + 1));
         break;
@@ -2710,11 +3226,17 @@ static void footswitch_action(uint8_t action)
     case FLIP_FS_BYPASS: bypass_on = !bypass_on; break;
     case FLIP_FS_MUTE: master_mute = !master_mute; break;
     case FLIP_FS_SETLIST_PREV:
+        if (dialog_kind == 4) {
+            dialog_close(); install_dialog_dismissed = true;
+        }
         if (!dialog_kind)
             request_setlist_entry((uint8_t)(
                 (setlist.pos + setlist.count - 1) % setlist.count));
         break;
     case FLIP_FS_SETLIST_NEXT:
+        if (dialog_kind == 4) {
+            dialog_close(); install_dialog_dismissed = true;
+        }
         if (!dialog_kind)
             request_setlist_entry((uint8_t)(
                 (setlist.pos + 1) % setlist.count));
@@ -2954,42 +3476,87 @@ static int32_t get_i32le(const uint8_t *o)
 }
 
 /* ---- Editor backup/restore (FLIP_CMD_BACKUP/RESTORE) ----
- * Canonical v2 records: kind 0..79 = preset slots, 80 = global
- * EQ (bank 126), 81 = setlist (127), 82 = footswitch (125),
- * 83 = user IR (spare 123; absent until first IR commit, and
- * restoring a cleared len-0 record clears the IR).
+ * Canonical v3 records (124): kind 0..79 = preset slots,
+ * 80 = global EQ (bank 126), 81 = setlist (127), 82 =
+ * footswitch (125), 83 = user IR (spare 123; absent until
+ * first IR commit, restoring a cleared len-0 record clears
+ * the IR), 84 = looper config/metadata (92), 85 = drums
+ * (93), 86 = KEYS (94), 87 = NAM meta (120), 88..123 = NAM
+ * capture parts in order captures 0..5 x chunks 0..5 (bank
+ * bases 80, 86, 96, 102, 108, 114).
  * Every record is the raw 768 B bank payload, moved in 128 B
- * chunks. BACKUP payload[0] sub-op: 0 manifest -> [0, ver=2,
- * records=84, chunk, chunks, present-mask 11 B]; 1 info
- * [1, kind] -> [1, kind, present, crc32 LE, len u16 LE];
- * 2 chunk [2, kind, idx] -> [2, kind, idx, present, data...].
- * present: 0 absent (preset never saved; factory fallback),
- * 1 valid, 2 stored but corrupt (raw bytes still readable).
- * Global records absent from the bank back up as their current
- * serialized state, so they are always present=1.
- * The IR kind has no v1 numbering (it did not exist then).
- * Legacy v1 (40-preset build) stays readable/restorable: kinds
- * 0..39 presets, 40/41/42 globals. Append version byte 1 to a
- * BACKUP manifest/info/chunk request to use v1 numbering; v1
- * manifest is [0, 1, 43, chunk, chunks, mask 6 B]. RESTORE
- * sub-op 0 is the v1 begin [0, n, (kind|present<<6, crc32 LE)
- * x n] (its 6-bit kind cannot name 84 records); sub-op 4 is
- * the v2 begin [4, n, (kind, present, crc32 LE) x n]; a full
- * 83-record manifest exceeds the 256 B proto payload, so sub-op
- * 5 appends another v2 batch to the active session (<=42
- * entries per frame). Chunk
- * [1, kind, idx, data] and commit [2, kind] then use the
- * session's numbering, so a v1 backup restores into the same
- * bank slots it came from. Commit validates staged CRC32
- * against the manifest AND the record format before any write,
- * then appends to the journal (atomic per record: power loss
- * leaves old or new, never torn) and reloads affected state;
- * 3 end -> [3, committed count]. Corrupt/CRC-mismatched
- * records are rejected with ERROR and nothing is written for
- * them; earlier commits stay (per-record atomicity).
- * Restoring an absent preset (present=0) is a reported skip
- * (status 1): the journal has no tombstone, so it cannot erase
- * a stored preset back to factory. */
+ * chunks. BACKUP payload[0] sub-op: 0 manifest -> [0, ver,
+ * records, chunk, chunks, present-mask]; 1 info [1, kind]
+ * -> [1, kind, present, crc32 LE, len u16 LE]; 2 chunk
+ * [2, kind, idx] -> [2, kind, idx, present, data...]. The
+ * request version byte (manifest payload[1], info
+ * payload[2], chunk payload[3]) selects the numbering:
+ * absent or 3 = v3 (124 records, mask 16 B), 2 = v2 (the
+ * first 84 kinds, mask 11 B), 1 = v1 (mask 6 B); any other
+ * version byte is an ERROR. Kinds 0..83 mean the same in
+ * v2 and v3, so old editors keep working by asking for 2.
+ * present: 0 absent, 1 valid, 2 stored but corrupt (raw
+ * bytes still readable). Global/config records (80..82,
+ * 84..86) absent from the bank back up as their current
+ * serialized state, so they are always present=1; presets,
+ * IR, NAM meta and NAM parts absent from the bank are
+ * honestly present=0 (a stored NAM chunk-0 tombstone is a
+ * real record and backs up present=1).
+ * Legacy v1 (40-preset build) stays readable/restorable:
+ * kinds 0..39 presets, 40/41/42 globals, 43 records.
+ * RESTORE sub-op 0 is the v1 begin [0, n, (kind|present<<6,
+ * crc32 LE) x n] (its 6-bit kind cannot name 84 records);
+ * sub-op 4/5 are the v2 begin/append and 6/7 the v3
+ * begin/append, both [op, n, (kind, present, crc32 LE) x n]
+ * (<=42 entries per frame; a full manifest exceeds the
+ * 256 B proto payload, so append batches to the active
+ * session of the same version). Chunk [1, kind, idx, data]
+ * and commit [2, kind] then use the session's numbering,
+ * so an old backup restores into the same bank slots it
+ * came from. Commit validates staged CRC32 against the
+ * manifest AND the record format (magic/version/internal
+ * CRC/field ranges; NAM parts must name their own
+ * capture/chunk with a sane total/data_len) before any
+ * write, then appends to the journal (atomic per record:
+ * power loss leaves old or new, never torn) and reloads
+ * affected state; 3 end -> [3, committed count].
+ * Corrupt/CRC-mismatched records are rejected with ERROR
+ * and nothing is written for them; earlier commits stay
+ * (per-record atomicity).
+ * NAM reload on commit: the library is rescanned; a commit
+ * that does not touch the active capture leaves the
+ * sounding model alone. A commit touching the active
+ * capture (its parts, or meta naming a new active) reloads
+ * that capture like select does -- dedicated/in-chain
+ * switch off for staging and the sounding mode is restored
+ * after. While a capture set is still incomplete/torn the
+ * load fails and the previous RAM model keeps sounding in
+ * the restored mode (never a torn model); the final part
+ * (or a later meta) completes the set and the new capture
+ * takes over. A definitive clear (chunk-0 tombstone for
+ * the active capture, or meta active=0xFF) switches NAM
+ * off and drops the resident model.
+ * Restoring an absent record (present=0) is a reported
+ * skip (status 1) for every kind: the journal has no
+ * tombstone for presets/config, and an absent NAM part or
+ * meta must not erase a stored capture or the active
+ * selection -- clearing NAM goes through the stored
+ * tombstone/meta records above, never through absence. */
+/* Record count / mask size per wire version. */
+static uint8_t backup_records_for(uint8_t version)
+{
+    return version == 1 ? 43 :
+           version == 2 ? FLIP_BACKUP_RECORDS_V2 :
+                          FLIP_BACKUP_RECORDS;
+}
+/* Request version byte at payload[at]: absent = v3 (the
+ * current numbering), explicit 1/2/3 as named, else -1. */
+static int backup_version(const flip_proto_msg_t *msg, uint8_t at)
+{
+    if (msg->len <= at) return 3;
+    uint8_t v = msg->payload[at];
+    return v >= 1 && v <= 3 ? v : -1;
+}
 /* Map a wire kind to canonical; -1 when out of range. */
 static int backup_kind_canonical(uint8_t kind, uint8_t version)
 {
@@ -2999,18 +3566,34 @@ static int backup_kind_canonical(uint8_t kind, uint8_t version)
             return FLIP_USER_PRESET_COUNT + (kind - 40);
         return -1;
     }
-    return kind < FLIP_BACKUP_RECORDS ? kind : -1;
+    return kind < backup_records_for(version) ? kind : -1;
 }
 static uint8_t backup_slot(uint8_t kind)
 {
-    return kind < FLIP_USER_PRESET_COUNT ? kind :
-           kind == FLIP_BACKUP_KIND_GLOBAL_EQ ?
-               (uint8_t)FLIP_BANK_SLOT_GLOBAL_EQ :
-           kind == FLIP_BACKUP_KIND_SETLIST ?
-               (uint8_t)FLIP_BANK_SLOT_SETLIST :
-           kind == FLIP_BACKUP_KIND_IR ?
-               (uint8_t)FLIP_BANK_SLOT_IR :
-               (uint8_t)FLIP_BANK_SLOT_FOOTSWITCH;
+    if (kind < FLIP_USER_PRESET_COUNT) return kind;
+    switch (kind) {
+    case FLIP_BACKUP_KIND_GLOBAL_EQ:
+        return (uint8_t)FLIP_BANK_SLOT_GLOBAL_EQ;
+    case FLIP_BACKUP_KIND_SETLIST:
+        return (uint8_t)FLIP_BANK_SLOT_SETLIST;
+    case FLIP_BACKUP_KIND_FOOTSWITCH:
+        return (uint8_t)FLIP_BANK_SLOT_FOOTSWITCH;
+    case FLIP_BACKUP_KIND_IR:
+        return (uint8_t)FLIP_BANK_SLOT_IR;
+    case FLIP_BACKUP_KIND_LOOPER:
+        return (uint8_t)FLIP_BANK_SLOT_LOOPER;
+    case FLIP_BACKUP_KIND_DRUM:
+        return (uint8_t)FLIP_BANK_SLOT_DRUM;
+    case FLIP_BACKUP_KIND_KEYS:
+        return (uint8_t)FLIP_BANK_SLOT_KEYS;
+    case FLIP_BACKUP_KIND_NAM_META:
+        return (uint8_t)FLIP_BANK_SLOT_NAM_META;
+    default: { /* NAM part: captures 0..5 x chunks 0..5 */
+        uint8_t part = (uint8_t)(kind - FLIP_BACKUP_KIND_NAM_PART0);
+        return (uint8_t)(nam_lib_base[part / FLIP_NAM_CHUNKS] +
+                         part % FLIP_NAM_CHUNKS);
+    }
+    }
 }
 static bool record_validate(uint8_t kind, const uint8_t *buf)
 {
@@ -3027,6 +3610,20 @@ static bool record_validate(uint8_t kind, const uint8_t *buf)
     }
     if (kind == FLIP_BACKUP_KIND_IR)
         return ir_parse(buf, NULL, NULL);
+    if (kind == FLIP_BACKUP_KIND_LOOPER)
+        return looper_parse(buf);
+    if (kind == FLIP_BACKUP_KIND_DRUM)
+        return drum_parse(buf);
+    if (kind == FLIP_BACKUP_KIND_KEYS)
+        return keys_parse(buf);
+    if (kind == FLIP_BACKUP_KIND_NAM_META)
+        return nam_meta_parse(buf, NULL);
+    if (kind >= FLIP_BACKUP_KIND_NAM_PART0) {
+        uint8_t part = (uint8_t)(kind - FLIP_BACKUP_KIND_NAM_PART0);
+        return nam_part_parse(buf,
+                              (uint8_t)(part / FLIP_NAM_CHUNKS),
+                              (uint8_t)(part % FLIP_NAM_CHUNKS));
+    }
     flip_footswitch_t cfg;
     return footswitch_parse(buf, &cfg);
 }
@@ -3039,12 +3636,22 @@ static uint8_t backup_record(uint8_t kind, uint8_t *buf)
             FLIP_PRESET_SERIAL_SIZE)
         return record_validate(kind, buf) ? 1 : 2;
     if (kind < FLIP_USER_PRESET_COUNT ||
-        kind == FLIP_BACKUP_KIND_IR)
-        return 0; /* never saved/committed: honestly absent */
+        kind == FLIP_BACKUP_KIND_IR ||
+        kind >= FLIP_BACKUP_KIND_NAM_META)
+        return 0; /* never saved/committed: honestly absent
+                     (NAM meta/parts included -- absence must
+                     never read as a clear on restore) */
+    /* Global/config kinds serialize their live state. */
     if (kind == FLIP_BACKUP_KIND_GLOBAL_EQ)
         global_eq_serialize(flip_fx_global_eq(&flip_fx), buf);
     else if (kind == FLIP_BACKUP_KIND_SETLIST)
         setlist_serialize(buf);
+    else if (kind == FLIP_BACKUP_KIND_LOOPER)
+        looper_serialize(buf);
+    else if (kind == FLIP_BACKUP_KIND_DRUM)
+        drum_serialize(buf);
+    else if (kind == FLIP_BACKUP_KIND_KEYS)
+        keys_serialize(buf);
     else
         footswitch_serialize(&footswitch_cfg, buf);
     return 1;
@@ -3054,19 +3661,20 @@ static int editor_backup(const flip_proto_msg_t *msg,
 {
     if (msg->len < 1) return -1;
     switch (msg->payload[0]) {
-    case 0: { /* manifest (v2 default, v1 on request) */
-        uint8_t version = msg->len >= 2 && msg->payload[1] == 1
-                              ? 1 : 2;
-        uint8_t records = version == 1 ? 43 : FLIP_BACKUP_RECORDS;
-        uint8_t mask = version == 1 ? 6 : FLIP_BACKUP_MASK_BYTES;
+    case 0: { /* manifest (v3 default, v1/v2 on request) */
+        int version = backup_version(msg, 1);
+        if (version < 0) return -1;
+        uint8_t records = backup_records_for((uint8_t)version);
+        uint8_t mask = (uint8_t)((records + 7) / 8);
         if (out_cap < 5u + mask) return -1;
-        out[0] = 0; out[1] = version;
+        out[0] = 0; out[1] = (uint8_t)version;
         out[2] = records;
         out[3] = FLIP_BACKUP_CHUNK;
         out[4] = FLIP_BACKUP_CHUNKS;
         memset(out + 5, 0, mask);
         for (uint8_t wire = 0; wire < records; wire++) {
-            int kind = backup_kind_canonical(wire, version);
+            int kind = backup_kind_canonical(wire,
+                                             (uint8_t)version);
             if (kind >= 0 &&
                 backup_record((uint8_t)kind, serial_buf) != 0)
                 out[5 + wire / 8] |= (uint8_t)(1u << (wire % 8));
@@ -3075,9 +3683,10 @@ static int editor_backup(const flip_proto_msg_t *msg,
     }
     case 1: { /* info; optional trailing version byte */
         if (msg->len < 2 || out_cap < 9) return -1;
-        uint8_t version = msg->len >= 3 && msg->payload[2] == 1
-                              ? 1 : 2;
-        int kind = backup_kind_canonical(msg->payload[1], version);
+        int version = backup_version(msg, 2);
+        if (version < 0) return -1;
+        int kind = backup_kind_canonical(msg->payload[1],
+                                         (uint8_t)version);
         if (kind < 0) return -1;
         uint8_t present = backup_record((uint8_t)kind, serial_buf);
         out[0] = 1; out[1] = msg->payload[1]; out[2] = present;
@@ -3089,9 +3698,10 @@ static int editor_backup(const flip_proto_msg_t *msg,
     case 2: { /* chunk; optional trailing version byte */
         if (msg->len < 3 || msg->payload[2] >= FLIP_BACKUP_CHUNKS)
             return -1;
-        uint8_t version = msg->len >= 4 && msg->payload[3] == 1
-                              ? 1 : 2;
-        int kind = backup_kind_canonical(msg->payload[1], version);
+        int version = backup_version(msg, 3);
+        if (version < 0) return -1;
+        int kind = backup_kind_canonical(msg->payload[1],
+                                         (uint8_t)version);
         if (kind < 0) return -1;
         uint8_t idx = msg->payload[2];
         uint8_t present = backup_record((uint8_t)kind, serial_buf);
@@ -3113,25 +3723,74 @@ static int restore_find(uint8_t kind)
         if (restore_session.kind[i] == kind) return i;
     return -1;
 }
+/* Post-commit NAM reload (see the protocol comment above):
+ * rescan, and only disturb the sounding model when the
+ * committed meta/part touches the previous or the newly
+ * desired active capture. prev_active/was_* are captured
+ * before the journal write; tombstone says the committed
+ * record itself was a chunk-0 clear. */
+static void nam_restore_reload(uint8_t kind, uint8_t prev_active,
+                               bool was_dedicated, bool was_inchain,
+                               bool tombstone)
+{
+    nam_lib_scan();
+    /* Desired active: the meta record's raw byte when one is
+     * stored (scan hides it while that capture is absent,
+     * e.g. meta restored before its parts), else the legacy
+     * scan result. */
+    uint8_t desired = nam_lib_active;
+    if (bank_open &&
+        flip_bank_read(&bank, FLIP_BANK_SLOT_NAM_META, serial_buf,
+                       sizeof(serial_buf)) ==
+            FLIP_PRESET_SERIAL_SIZE) {
+        uint8_t raw;
+        if (nam_meta_parse(serial_buf, &raw)) desired = raw;
+    }
+    bool is_meta = kind == FLIP_BACKUP_KIND_NAM_META;
+    uint8_t capture = is_meta ? 0xFFu
+        : (uint8_t)((kind - FLIP_BACKUP_KIND_NAM_PART0) /
+                    FLIP_NAM_CHUNKS);
+    bool touches = is_meta ? desired != prev_active
+                           : capture == prev_active ||
+                                 capture == desired;
+    if (!touches) return; /* sounding model untouched */
+    if (desired < FLIP_NAM_LIB_COUNT &&
+        nam_lib[desired].present && !tombstone) {
+        /* Reload like select: staging switches the sounding
+         * mode off, then it is restored either way -- on a
+         * torn/incomplete set the previous RAM model (still
+         * resident) sounds again, never the torn capture. */
+        (void)nam_lib_load_capture(desired);
+        if (was_dedicated) (void)flip_nam_set_dedicated(true);
+        else if (was_inchain) (void)flip_nam_set_inchain(true);
+        return;
+    }
+    if (tombstone || (is_meta && desired == 0xFFu))
+        flip_nam_clear(); /* definitive clear: off, no model */
+    /* Else intermediate (meta naming a capture whose parts
+     * have not landed yet): keep the previous model/mode;
+     * the completing part commit reloads the new capture. */
+}
 static int editor_restore(const flip_proto_msg_t *msg,
                           uint8_t *out, uint32_t out_cap)
 {
     if (msg->len < 1 || out_cap < 4) return -1;
     switch (msg->payload[0]) {
-    case 0: case 4: case 5: { /* begin v1/v2, append v2 batch */
-        bool append = msg->payload[0] == 5;
-        uint8_t version = msg->payload[0] == 0 ? 1 : 2;
+    case 0: case 4: case 5: case 6: case 7: {
+        /* begin v1 (0) / v2 (4) / v3 (6), append v2 (5) / v3 (7) */
+        bool append = msg->payload[0] == 5 || msg->payload[0] == 7;
+        uint8_t version = msg->payload[0] == 0 ? 1 :
+                          msg->payload[0] <= 5 ? 2 : 3;
         if (msg->len < 2) return -1;
         if (append && (!restore_session.active ||
-                       restore_session.version != 2))
+                       restore_session.version != version))
             return -1;
         if (!append && set_preset_session.active)
             return -1; /* shared staging buffer (see SET_PRESET) */
         uint8_t n = msg->payload[1];
         uint32_t entry = version == 1 ? 5u : 6u;
         uint8_t base = append ? restore_session.count : 0;
-        if (n < 1 || base + n > FLIP_BACKUP_RECORDS ||
-            (version == 1 && n > 43) ||
+        if (n < 1 || base + n > backup_records_for(version) ||
             msg->len < 2u + entry * n)
             return -1;
         if (!append)
@@ -3211,6 +3870,21 @@ static int editor_restore(const flip_proto_msg_t *msg,
             !record_validate((uint8_t)kind, restore_stage) ||
             !bank_open)
             return -1; /* rejected before any write */
+        /* NAM reload needs the pre-write active/mode. */
+        bool is_nam = kind >= FLIP_BACKUP_KIND_NAM_META;
+        uint8_t prev_active = 0xFFu;
+        bool was_dedicated = false, was_inchain = false;
+        bool tombstone = false;
+        if (is_nam) {
+            nam_lib_scan();
+            prev_active = nam_lib_active;
+            was_dedicated = flip_nam_dedicated();
+            was_inchain = flip_nam_inchain();
+            tombstone = kind >= FLIP_BACKUP_KIND_NAM_PART0 &&
+                (kind - FLIP_BACKUP_KIND_NAM_PART0) %
+                        FLIP_NAM_CHUNKS == 0 &&
+                restore_stage[8] == 0 && restore_stage[9] == 0;
+        }
         if (flip_bank_write(&bank, backup_slot((uint8_t)kind),
                             restore_stage,
                             FLIP_PRESET_SERIAL_SIZE) != 0)
@@ -3225,18 +3899,39 @@ static int editor_restore(const flip_proto_msg_t *msg,
             global_eq_load();
         else if (kind == FLIP_BACKUP_KIND_SETLIST)
             setlist_load();
+        else if (kind == FLIP_BACKUP_KIND_FOOTSWITCH)
+            footswitch_load();
         else if (kind == FLIP_BACKUP_KIND_IR)
             /* Reload (or clear) the live IR from the record
              * just committed; a staged IR upload is dropped. */
             ir_load();
-        else footswitch_load();
+        else if (kind == FLIP_BACKUP_KIND_LOOPER)
+            looper_load();
+        else if (kind == FLIP_BACKUP_KIND_DRUM)
+            drum_load();
+        else if (kind == FLIP_BACKUP_KIND_KEYS)
+            keys_load();
+        else /* NAM meta/part */
+            nam_restore_reload((uint8_t)kind, prev_active,
+                               was_dedicated, was_inchain,
+                               tombstone);
         out[2] = 0;
         return 3;
     }
     case 3: { /* end/abort */
         uint8_t done = 0;
+        bool nam_touched = false;
         for (int i = 0; i < restore_session.count; i++)
-            if (restore_session.committed[i]) done++;
+            if (restore_session.committed[i]) {
+                done++;
+                if (restore_session.kind[i] >=
+                    FLIP_BACKUP_KIND_NAM_META)
+                    nam_touched = true;
+            }
+        /* Listing/active back to bank truth (a torn set
+         * lists by its header; loading it still fails safe). */
+        if (nam_touched && restore_session.active)
+            nam_lib_scan();
         restore_session.active = false;
         out[0] = 3; out[1] = done;
         return 2;
@@ -3319,10 +4014,10 @@ static int editor_set_preset(const flip_proto_msg_t *msg,
     default: return -1;
     }
 }
-/* NAM status payload (40 B, flip_app.h). */
+/* NAM status payload (44 B, flip_app.h). */
 static int nam_status_payload(uint8_t *out, uint32_t out_cap)
 {
-    if (out_cap < 41u) return -1;
+    if (out_cap < 44u) return -1;
     const flip_nam_status_t *st = flip_nam_status();
     out[0] = st->dedicated ? 1 : 0;
     out[1] = st->loaded ? 1 : 0;
@@ -3335,7 +4030,12 @@ static int nam_status_payload(uint8_t *out, uint32_t out_cap)
     memcpy(out + 12, st->name, strlen(st->name));
     put_i32le(out + 36, (int32_t)st->samples);
     out[40] = st->inchain ? 1 : 0; /* appended; old editors ignore */
-    return 41;
+    out[41] = FLIP_NAM_LIB_COUNT;
+    out[42] = nam_lib_active;
+    out[43] = 0;
+    for (uint8_t idx = 0; idx < FLIP_NAM_LIB_COUNT; idx++)
+        if (nam_lib[idx].present) out[43] |= (uint8_t)(1u << idx);
+    return 44;
 }
 
 /* Looper editor status payload (GET_LOOP / SET_LOOP reply,
@@ -3671,6 +4371,23 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
         put_u16le(out + 18, (uint16_t)(int16_t)b->fill_permille);
         return 20;
     }
+    case FLIP_CMD_GET_INSTALL:
+        out[0] = install_choice;
+        out[1] = flip_app_install_pending() ? 1 : 0;
+        out[2] = FLIP_FACTORY_PRESET_SET_VERSION;
+        out[3] = flip_app_stored_preset_count();
+        return 4;
+    case FLIP_CMD_SET_INSTALL: {
+        if (msg->len < 1 ||
+            flip_app_install_choose(msg->payload[0]) != 0)
+            break;
+        if (dialog_kind == 4) dialog_close();
+        out[0] = install_choice;
+        out[1] = flip_app_install_pending() ? 1 : 0;
+        out[2] = FLIP_FACTORY_PRESET_SET_VERSION;
+        out[3] = flip_app_stored_preset_count();
+        return 4;
+    }
     case FLIP_CMD_GET_MORPH:
         return morph_status_payload(out, out_cap);
     case FLIP_CMD_SET_MORPH: {
@@ -3786,14 +4503,21 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
         return 2;
     }
     case FLIP_CMD_NAM_COMMIT: {
-        /* payload: total u16, crc32 u32 of the whole binary.
-         * Validate, persist (A/B sets) BEFORE loading RAM, so a
-         * failed write keeps the old model resident; with the
-         * bank closed the model loads RAM-only and the status
-         * says persisted=0. Dedicated stays off. */
+        /* payload: total u16, crc32 u32 of the whole binary,
+         * optional capture index u8 (default: active, else 0).
+         * Validate, persist to that library slot BEFORE loading
+         * RAM, so a failed write keeps the old model resident
+         * (the targeted capture itself may be torn by a failed
+         * in-place replace; other captures are intact); with
+         * the bank closed the model loads RAM-only and the
+         * status says persisted=0. Dedicated stays off. */
         if (msg->len < 6) break;
         uint16_t total = get_u16le(msg->payload);
         uint32_t want_crc = (uint32_t)get_i32le(msg->payload + 2);
+        uint8_t target = msg->len >= 7 ? msg->payload[6]
+                         : nam_lib_active < FLIP_NAM_LIB_COUNT
+                               ? nam_lib_active : 0;
+        if (target >= FLIP_NAM_LIB_COUNT) break;
         uint32_t staged = 0;
         const uint8_t *bin = flip_nam_stage_data(&staged);
         bool ok = bin && total == FLIP_NAM_BINARY_SIZE &&
@@ -3801,7 +4525,7 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
                   flip_nam_crc32(bin, total) == want_crc &&
                   flip_nam_validate_binary(bin, total) == 0;
         if (!ok) { flip_nam_stage_end(); break; }
-        bool persisted = nam_save_binary(bin, total) == 0;
+        bool persisted = nam_save_binary_at(target, bin, total) == 0;
         if (bank_open && !persisted) {
             flip_nam_stage_end();
             break;
@@ -3811,6 +4535,7 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
             break; /* unreachable after validate */
         }
         flip_nam_set_persisted(persisted);
+        if (persisted) (void)nam_lib_meta_write(target);
         flip_nam_stage_end();
         return nam_status_payload(out, out_cap);
     }
@@ -3835,10 +4560,14 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
                 flip_nam_set_dedicated(true) != 0)
                 goto nam_err;
             break;
-        case 3: {
-            bool persisted = nam_save_tombstone() == 0;
-            if (bank_open && !persisted) goto nam_err;
-            flip_nam_clear();
+        case 3: { /* clear the active capture (legacy subop) */
+            if (bank_open &&
+                nam_lib_active < FLIP_NAM_LIB_COUNT) {
+                if (flip_app_nam_lib_clear(nam_lib_active) != 0)
+                    goto nam_err;
+            } else {
+                flip_nam_clear(); /* RAM-only / synthetic model */
+            }
             break;
         }
         case 4:
@@ -3855,11 +4584,44 @@ int flip_app_editor_handle(const flip_proto_msg_t *msg,
                 flip_nam_set_inchain(true) != 0)
                 goto nam_err;
             break;
+        case 8: /* select capture v (mode restored) */
+            if (v >= FLIP_NAM_LIB_COUNT ||
+                flip_app_nam_lib_select((uint8_t)v) != 0)
+                goto nam_err;
+            break;
+        case 9: /* clear capture v */
+            if (v >= FLIP_NAM_LIB_COUNT ||
+                flip_app_nam_lib_clear((uint8_t)v) != 0)
+                goto nam_err;
+            break;
+        case 10: /* next present capture */
+            if (flip_app_nam_lib_next() != 0) goto nam_err;
+            break;
         default: goto nam_err;
         }
         return nam_status_payload(out, out_cap);
     nam_err:
         break;
+    }
+    case FLIP_CMD_GET_NAM_LIB: {
+        /* payload [index]; reply 36 B (flip_app.h). */
+        if (msg->len < 1 || msg->payload[0] >= FLIP_NAM_LIB_COUNT ||
+            out_cap < 36u)
+            break;
+        nam_lib_scan();
+        uint8_t idx = msg->payload[0];
+        const flip_nam_lib_entry_t *e = &nam_lib[idx];
+        memset(out, 0, 36);
+        out[0] = idx;
+        out[1] = e->present ? 1 : 0;
+        out[2] = nam_lib_active == idx ? 1 : 0;
+        out[3] = e->synthetic ? 1 : 0;
+        put_u16le(out + 4, e->input_gain_pct);
+        put_u16le(out + 6, e->output_gain_pct);
+        put_i32le(out + 8, (int32_t)e->sample_rate);
+        if (e->present)
+            memcpy(out + 12, e->name, strlen(e->name));
+        return 36;
     }
     case FLIP_CMD_GET_LOOP:
         return looper_status_payload(out, out_cap);
@@ -4460,6 +5222,11 @@ static void dialog_confirm(void)
             footswitch_default(&cfg);
             (void)flip_app_footswitch_set(&cfg, false);
         }
+    } else if (kind == 4) { /* install: Stock / Backup / Later */
+        if (sel == 2) { install_dialog_dismissed = true; return; }
+        (void)flip_app_install_choose(sel == 0 ? FLIP_INSTALL_STOCK
+                                               : FLIP_INSTALL_BACKUP);
+        ui_mode = UI_HOME;
     } else if (kind == 2) { /* save menu: Save / Rename / Cancel */
         if (sel == 0) (void)flip_app_save_preset();
         else if (sel == 1) {
@@ -4578,8 +5345,17 @@ void flip_app_handle_input(uint32_t buttons, int32_t encoder_delta)
         hint_deadline_ms = flip_hal_ms() + 2600u;
     uint32_t now_ms = flip_hal_ms();
 
+    /* Install dialog is non-trapping: encoder chooses, PUSH
+     * confirms, any other button dismisses it for the session
+     * AND still does its normal job (first nav press is never
+     * eaten). Pending persists until a real choice. */
+    if (dialog_kind == 4 && !encoder_delta &&
+        !(pressed & FLIP_BTN_PUSH) && pressed) {
+        dialog_close();
+        install_dialog_dismissed = true;
+        /* fall through to normal input handling */
+    } else if (dialog_kind) {
     /* Modal dialog: encoder/L/R choose, PUSH confirm, HOME cancel. */
-    if (dialog_kind) {
         int move = clamp_delta(encoder_delta) +
             ((pressed & FLIP_BTN_RIGHT) ? 1 :
              (pressed & FLIP_BTN_LEFT) ? -1 : 0);
@@ -6263,9 +7039,17 @@ static void render_chain(void)
     if (ui_stub.chain_move)
         render_footer("**enc** move block",
                       "**push** done \xC2\xB7 tails fixed");
-    else
-        render_footer("**enc** block \xC2\xB7 **L/R** param",
-                      "**vol-/+** model \xC2\xB7 **hold** move");
+    else {
+        /* Block-instance accounting (split/16): main 8 +
+         * split path B + duplicate extras, max 16. Split
+         * itself is edited in the editor (PIDs 45..61). */
+        char left[40];
+        snprintf(left, sizeof(left),
+                 "**enc** block \xC2\xB7 BLK %u/%d",
+                 (unsigned)flip_fx_block_count(&preset->fx),
+                 FLIP_BLOCK_MAX);
+        render_footer(left, "**vol-/+** model \xC2\xB7 **hold** move");
+    }
 }
 
 /* Preset slot name/sub without loading it: saved record name
@@ -7356,20 +8140,31 @@ static void render_dialog(void)
         "Save preset", "Rename preset", "Cancel"
     };
     static const char *reset_opts[2] = { "Reset defaults", "Cancel" };
+    static const char *install_opts[3] = {
+        "FLIPSIDE stock", "My backup", "Decide later"
+    };
     const char **opts = dialog_kind == 1 ? unsaved_opts :
-                        dialog_kind == 3 ? reset_opts : save_opts;
+                        dialog_kind == 3 ? reset_opts :
+                        dialog_kind == 4 ? install_opts : save_opts;
     int opt_count = dialog_kind == 3 ? 2 : 3;
     ui_rrect(24, 58, 192, 124, 4, UI_COL_FOOTER);
     ui_rrect_outline(24, 58, 192, 124, 4, UI_COL_LINE);
     ui_text(36, 82, &FONT_ARCH600_14,
             dialog_kind == 1 ? "Unsaved edits" :
-            dialog_kind == 3 ? "Reset CONNECT?" : "Preset",
+            dialog_kind == 3 ? "Reset CONNECT?" :
+            dialog_kind == 4 ? "First install" : "Preset",
             UI_COL_INK, 0);
     if (dialog_kind == 1) {
         char buf[40];
         snprintf(buf, sizeof(buf), "Switch to P%02u?",
                  dialog_pending_slot + 1u);
         ui_text(36, 98, &FONT_ARCH400_9, buf, UI_COL_DIM, 0);
+    } else if (dialog_kind == 4) {
+        ui_text(36, 98, &FONT_ARCH400_9,
+                dialog_sel == 0 ? "80 curated presets, written now" :
+                dialog_sel == 1 ? "Keep slots, restore via editor" :
+                                  "Ask again next boot",
+                UI_COL_DIM, 0);
     }
     for (int i = 0; i < opt_count; i++) {
         int y = 120 + i * 22;
@@ -7734,7 +8529,13 @@ static void render_nam(void)
     ui_text(12, 150, &FONT_PLEX500_9, buf, UI_COL_INK, 0);
     ui_bar(70, 144, 110, 4,
            (st->output_gain_pct - 10u) * 100u / 390u, UI_COL_TEAL);
-    if (st->loaded)
+    if (nam_lib_present_count() > 0)
+        snprintf(buf, sizeof(buf), "CAP %u/%u \xC2\xB7 %u SAVED \xC2\xB7 %lu HZ",
+                 nam_lib_active < FLIP_NAM_LIB_COUNT
+                     ? nam_lib_active + 1u : 0u,
+                 FLIP_NAM_LIB_COUNT, nam_lib_present_count(),
+                 (unsigned long)st->sample_rate);
+    else if (st->loaded)
         snprintf(buf, sizeof(buf), "MODEL %lu HZ \xC2\xB7 DEV 44118",
                  (unsigned long)st->sample_rate);
     else
@@ -7750,7 +8551,9 @@ static void render_nam(void)
     render_meter_row(204, "OUT",
                      (uint32_t)st->peak_out * 100u / 32768u);
     render_footer("**push** on/off \xC2\xB7 **enc** in",
-                  "**L/R** out \xC2\xB7 **HOME** menu");
+                  nam_lib_present_count() > 1
+                      ? "**para** next cap \xC2\xB7 **HOME** menu"
+                      : "**L/R** out \xC2\xB7 **HOME** menu");
 }
 
 void flip_app_render_ui(void)
@@ -7951,7 +8754,7 @@ int flip_app_main_iter(void)
      * time wraps to a huge value once the deadline passes, so
      * anything outside 1..FLIP_OVERLAY_MS means expired. Visible
      * for exactly FLIP_OVERLAY_MS after the triggering frame. */
-    if (overlay_visible && !dialog_kind && ui_mode != UI_RENAME) {
+    if (overlay_visible && ui_mode != UI_RENAME) {
         uint32_t remaining = overlay_deadline_ms - flip_hal_ms();
         if (remaining == 0u || remaining > FLIP_OVERLAY_MS)
             overlay_visible = false;

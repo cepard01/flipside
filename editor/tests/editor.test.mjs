@@ -50,7 +50,7 @@ test('metadata mirrors firmware sources (drift guard)', () => {
                    FLIP_CAB_MODEL_COUNT: 21, FLIP_CAB_BUILTIN_COUNT: 20, FLIP_DRIVE_MODEL_COUNT: 7,
                    FLIP_PITCH_MODE_COUNT: 8, FLIP_PITCH_SCALE_COUNT: 3,
                    FLIP_AUTO_SHAPE_COUNT: 5, FLIP_AUTO_SYNC_COUNT: 7,
-                   FLIP_PID_COUNT: 51 };
+                   FLIP_PID_COUNT: 62, FLIP_SPLIT_MOD_COUNT: 4 };
   rows.forEach(([, name, min, max, def], pid) => {
     const meta = F.PARAMS[pid];
     assert.equal(meta.name, name, 'pid ' + pid);
@@ -265,7 +265,7 @@ async function mockClient() {
 test('mock loopback: ping/preset/params/select', async () => {
   const { client } = await mockClient();
   const ping = await client.ping();
-  assert.deepEqual(ping, { version: 1, slot: 0, pidCount: 51, irLen: 0 });
+  assert.deepEqual(ping, { version: 1, slot: 0, pidCount: 62, irLen: 0 });
   const preset = await client.getPreset();
   assert.equal(preset.slot, 0);
   assert.equal(preset.name, 'CLEAN');
@@ -279,7 +279,7 @@ test('mock loopback: ping/preset/params/select', async () => {
   assert.equal(p4.name, 'GLASS LAKE');
   assert.equal(p4.dirty, false, 'select discards edits');
   const all = await client.getAllParams();
-  assert.equal(all.length, 51);
+  assert.equal(all.length, 62);
 });
 
 test('mock loopback: EQ, setlist, footswitch', async () => {
@@ -323,8 +323,10 @@ test('mock loopback: full backup then restore to a fresh device', async () => {
   const { client } = await mockClient();
   await client.uploadIr(F.wavToIr(makeWav({})).taps);
   const records = await client.backupAll();
-  assert.equal(records.length, 84);
-  assert.equal(records.filter(r => r.present !== 0).length, 3 + 3 + 1);
+  assert.equal(records.length, 124);
+  /* 3 presets + EQ/setlist/foot/IR + looper/drums/keys (NAM
+   * meta/parts absent until a capture is stored) */
+  assert.equal(records.filter(r => r.present !== 0).length, 3 + 4 + 3);
   const text = F.serializeBackup(records);
   const parsed = F.parseBackup(text);
   const fresh = await mockClient();
@@ -333,10 +335,10 @@ test('mock loopback: full backup then restore to a fresh device', async () => {
   await fresh.client.setParam(3, 11);
   const { outcomes, committed } =
     await fresh.client.restoreAll(parsed.records);
-  assert.equal(committed, 7);
-  assert.equal(outcomes.filter(o => o.status === 'committed').length, 7);
+  assert.equal(committed, 10);
+  assert.equal(outcomes.filter(o => o.status === 'committed').length, 10);
   assert.equal(outcomes.filter(o => o.status === 'skipped-absent').length,
-               84 - 7);
+               124 - 10);
   assert.equal((await fresh.client.ping()).irLen, 256,
                'IR record kind restores taps presence');
 });
@@ -664,6 +666,41 @@ test('NAM A2-Lite subset parse, quantize and mock upload', async () => {
                    [true, true, 'SYNTHETIC TEST']);
   st = await client.setNam(F.NAM_SUBOP.CLEAR, 0);
   assert.equal(st.loaded, false);
+  /* Capture library: 6 stored, 1 active. Upload to slots
+   * 2 and 5, list, select/next/clear, absent select errors. */
+  assert.equal(F.CMD.GET_NAM_LIB, 0x46);
+  assert.equal(F.NAM_LIB_COUNT, 6);
+  st = await client.uploadNam(built.binary, false, 2);
+  assert.deepEqual([st.libCount, st.libActive, st.libMask],
+                   [6, 2, 0x04]);
+  st = await client.uploadNam(built.binary, false, 5);
+  assert.deepEqual([st.libActive, st.libMask], [5, 0x24]);
+  let lib = await client.getNamLibrary();
+  assert.equal(lib.length, 6);
+  assert.deepEqual([lib[2].present, lib[2].active, lib[2].name],
+                   [true, false, 'TEST AMP']);
+  assert.deepEqual([lib[5].present, lib[5].active], [true, true]);
+  assert.equal(lib[0].present, false);
+  st = await client.setNam(F.NAM_SUBOP.INCHAIN, 0);
+  st = await client.setNam(F.NAM_SUBOP.SELECT, 2);
+  assert.deepEqual([st.libActive, st.inchain], [2, true],
+                   'select restores in-chain mode');
+  st = await client.setNam(F.NAM_SUBOP.NEXT, 0);
+  assert.equal(st.libActive, 5);
+  await assert.rejects(
+    () => client.setNam(F.NAM_SUBOP.SELECT, 1), /ERROR/,
+    'select absent capture rejected');
+  await assert.rejects(
+    () => client.getNamLibEntry(6), /ERROR/);
+  st = await client.setNam(F.NAM_SUBOP.CLEAR_CAPTURE, 2);
+  assert.equal(st.libMask, 0x20);
+  lib = await client.getNamLibrary();
+  assert.equal(lib[2].present, false);
+  st = await client.setNam(F.NAM_SUBOP.CLEAR, 0);
+  assert.deepEqual([st.loaded, st.libActive, st.libMask],
+                   [false, -1, 0]);
+  assert.ok(html.includes('id="nam-lib"'));
+  assert.ok(html.includes('id="btn-nam-select"'));
   /* Corrupt binary is rejected by the mock commit CRC. */
   const corrupt = Uint8Array.from(built.binary);
   corrupt[500] ^= 0xFF;
@@ -850,7 +887,7 @@ test('keys: status codec + mock transport/config', async () => {
 });
 
 test('pitch: params, PH record extension, mock GET/SET', async () => {
-  assert.equal(F.PID_COUNT, 51);
+  assert.equal(F.PID_COUNT, 62);
   assert.equal(F.COMPACT_PID_COUNT, 26);
   assert.deepEqual(F.PITCH_PARAMS, [26, 27, 28, 29, 30]);
   assert.deepEqual(F.MODELS[27],
@@ -893,7 +930,7 @@ test('pitch: params, PH record extension, mock GET/SET', async () => {
   assert.equal(await client.getParam(26), 1);
   assert.equal(await client.getParam(27), 4);
   assert.equal(await client.getParam(28), 65);
-  assert.equal((await client.getAllParams()).length, 51);
+  assert.equal((await client.getAllParams()).length, 62);
 });
 
 test('automation: params, AU record extension, mock GET/SET', async () => {
@@ -996,7 +1033,7 @@ test('library: search, merge keeps local metadata, backup extraction', async () 
   assert.equal(one.present, 1);
   assert.deepEqual(F.libraryEntryData(
     F.libraryEntryFromPreset(one.data)), one.data);
-  await assert.rejects(() => client.backupRecord(84), /out of range/);
+  await assert.rejects(() => client.backupRecord(124), /out of range/);
   /* Merge: re-import is a no-op and local favorite/tags survive. */
   const local = [{ ...entries[0], favorite: true, tags: ['mine'] }];
   const merged = F.mergeLibrary(local, entries);
@@ -1080,4 +1117,229 @@ test('bundle/undo/diagnostics/battery/footswitch v4', async () => {
   assert.match(diag, /battery: ~70% EST/);
   assert.match(diag, /CC85->drive/);
   assert.ok(html.includes('id="btn-diagnostics"'));
+});
+
+test('split/16 duplicate blocks: block count + S2 record roundtrip', () => {
+  const values = F.PARAMS.map(p => p.def);
+  assert.equal(F.blockCount(values, 0xFF), 8, 'split off = main 8');
+  values[45] = 1; /* MIX */
+  assert.equal(F.blockCount(values, 0xFF), 11, 'split lite = 11');
+  values[51] = 1; values[53] = 1; values[55] = 1;
+  values[58] = 70; values[59] = 2;
+  assert.equal(F.blockCount(values, 0xFF), F.BLOCK_MAX,
+    'all extras = 16 instances');
+  assert.equal(F.blockCount(values, 0), 8, 'main off, split on = 8');
+  const rec = F.buildPresetRecord({ name: 'SPLIT16', enabled: 0xFF,
+    dither: true, order: [0,1,2,3,4,5,6,7], values });
+  assert.equal(rec[456], 0x53); assert.equal(rec[457], 0x32);
+  assert.equal(rec[458], 1);
+  const parsed = F.parsePresetRecord(rec);
+  for (const pid of F.SPLIT_PARAMS)
+    assert.equal(parsed.values[pid], values[pid], 'pid ' + pid);
+  assert.equal(F.PID_COUNT, 62);
+});
+
+test('backup v3: 124 kinds, NAM parts, v2 fallback + parse', async () => {
+  assert.equal(F.BACKUP_RECORDS, 124);
+  assert.equal(F.BACKUP_KIND_LABEL(84), 'LOOPER CONFIG');
+  assert.equal(F.BACKUP_KIND_LABEL(87), 'NAM META');
+  assert.equal(F.BACKUP_KIND_LABEL(88), 'NAM CAP 1 PART 1');
+  assert.equal(F.BACKUP_KIND_LABEL(123), 'NAM CAP 6 PART 6');
+  /* Upload a NAM capture so its 6 part records exist, then a
+   * full v3 backup -> file -> restore into a fresh device. */
+  const { device, client } = await mockClient();
+  const nam = F.namToBinary({ weights: new Array(F.NAM_WEIGHTS).fill(0.01),
+    sampleRate: 48000, name: 'CAPX' }).binary;
+  await client.uploadNam(nam, false, 2);
+  const records = await client.backupAll();
+  assert.equal(records.version, 3);
+  assert.equal(records.length, 124);
+  const parts = records.filter(r => r.kind >= 88 && r.present === 1);
+  assert.deepEqual(parts.map(r => r.kind), [100, 101, 102, 103, 104, 105],
+    'capture 3 parts present, other captures absent');
+  for (const kind of [84, 85, 86, 87])
+    assert.equal(records[kind].present, 1, 'config kind ' + kind);
+  const text = F.serializeBackup(records, undefined, records.version);
+  assert.equal(JSON.parse(text).version, 3);
+  const parsed = F.parseBackup(text);
+  assert.equal(parsed.version, 3);
+  const fresh = await mockClient();
+  const { outcomes, committed, version } =
+    await fresh.client.restoreAll(parsed.records, null, parsed.version);
+  assert.equal(version, 3);
+  assert.equal(outcomes.filter(o => o.status === 'committed').length,
+               committed);
+  assert.ok(committed >= 3 + 6 + 1 + 6, 'presets+configs+meta+NAM parts: ' + committed);
+  const back = await fresh.client.backupRecord(100);
+  assert.deepEqual(back.data, records[100].data, 'NAM part roundtrip');
+  assert.equal(fresh.device.namLib[2].name, 'NAM CAPTURE 3');
+  /* v2 file: kinds capped at 83, still parses + restores. */
+  const v2text = F.serializeBackup(
+    records.filter(r => r.kind < 84), undefined, 2);
+  assert.equal(JSON.parse(v2text).version, 2);
+  const v2 = F.parseBackup(v2text);
+  assert.equal(v2.version, 2);
+  const bad = JSON.parse(v2text);
+  bad.records.push({ kind: 90, present: 0, crc32: null, data: null });
+  assert.throws(() => F.parseBackup(JSON.stringify(bad)), /bad record kind/);
+  const v2dev = await mockClient();
+  const r2 = await v2dev.client.restoreAll(v2.records, null, v2.version);
+  assert.equal(r2.version, 2);
+  assert.ok(r2.committed >= 3);
+  /* v2-capped device: v3 manifest falls back to v2/84. */
+  const old = new F.EditorClient(new F.MockTransport(
+    new F.MockDevice({ backupVersion: 2 })), { timeoutMs: 2000 });
+  const oldRecords = await old.backupAll();
+  assert.equal(oldRecords.version, 2);
+  assert.equal(oldRecords.length, 84);
+  await assert.rejects(() => old.backupRecord(90), /needs backup v3|ERROR/);
+  assert.ok(html.includes('Loop audio and BLE bonds are'));
+});
+
+function stockPreset(i, over = {}) {
+  return { volume: 90, chain: ['FX', 'AMP', 'CAB', 'MOD', 'DLY', 'REV'],
+    blocks: {
+      FX: { on: true, model: 'MW-808', knobs: [60, 70, 80, 50, 50, 50] },
+      AMP: { on: true, model: 12, knobs: [80, 60, 40, 70, 75, 65] },
+      MOD: { on: true, model: 'Chorus', knobs: [30, 60, 50, 0, 0, 0] },
+      DLY: { on: true, model: 'Analog', knobs: [50, 40, 30, 0, 0, 0] },
+      REV: { on: true, model: 'Hall', knobs: [60, 35, 0, 0, 0, 0] },
+      CAB: { on: true, model: 2, knobs: [80, 40, 60, 0, 0, 0] } },
+    eq: { on: true, bands: [3, 2, 0, -2, -3] },
+    ...over };
+}
+
+test('stock import @3: 80 presets, mapping, warnings, skips', () => {
+  const presets = Array.from({ length: 80 }, (_, i) => stockPreset(i));
+  presets[0].details = { name: 'Test Lead', tags: ['rock'], rating: 5 };
+  presets[1] = { nope: true };                 /* invalid -> skipped */
+  presets[2].blocks.MOD.model = 99;            /* unknown -> generic+warn */
+  presets[2].blocks.AMP.model = 99;
+  presets[3].blocks.FX = { on: true, model: 'NoiseGate',
+                           knobs: { threshold: 42 } };
+  presets[4].blocks.FX = { on: true, model: 'Compress',
+                           knobs: { sustain: 66 } };
+  presets[5].chain = ['FX', 'AMP', 'REV', 'MOD', 'CAB', 'DLY'];
+  const doc = { format: 'pocket-amp-upgrader/presets@3',
+    eq: { on: true, bands: [1, 1, 0, 0, 0] }, presets };
+  assert.equal(F.isPocketAmpImport(doc), true);
+  const r = F.parsePocketAmpImport(JSON.stringify(doc), 'stock.json');
+  assert.equal(r.converted, 79);
+  assert.equal(r.skipped, 1);
+  assert.ok(r.warnings.some(w => /global EQ.*not overwritten/.test(w)));
+  assert.ok(r.warnings.some(w => /unknown MOD model index 99/.test(w)));
+  assert.ok(r.warnings.some(w => /unknown AMP model index 99/.test(w)));
+  assert.ok(r.warnings.some(w => /tails last/.test(w)));
+  assert.ok(r.warnings.some(w => /not an exact clone/.test(w)));
+  const e0 = r.entries[0];
+  assert.equal(e0.name, 'Test Lead');
+  assert.equal(e0.favorite, true, 'rating>=4 -> favorite');
+  assert.deepEqual(e0.tags, ['stock', 'imported', 'rock']);
+  assert.equal(e0.meta.stock.approximate, true);
+  const p0 = F.parsePresetRecord(F.libraryEntryData(e0));
+  assert.equal(p0.values[4], 1, 'MW-808 -> OD drive model');
+  assert.equal(p0.values[3], 60, 'drive gain knob');
+  assert.equal(p0.values[20], 12, 'AMP ds category -> STACK');
+  assert.deepEqual([p0.values[5], p0.values[6]], [60, 40], 'bass/mid');
+  assert.equal(p0.values[16], 84, 'master = .6*volume+.4*amp level');
+  assert.equal(p0.values[11], 164, 'delay time log 30..900 at knob 50');
+  assert.equal(p0.values[18], 1, 'Analog -> ANALOG');
+  assert.equal(p0.values[19], 0, 'Hall -> HALL');
+  assert.equal(p0.values[25], 2, 'CAB index 2 -> 4X12');
+  assert.equal(p0.values[9], 50, 'EQ mid band 0 -> 50');
+  assert.ok(p0.enabled & 0x04 && !(p0.enabled & 0x03),
+    'FX drive enables DRIVE only of gate/comp/drive');
+  assert.deepEqual(p0.order, [0, 1, 2, 3, 5, 4, 6, 7],
+    'FX expands in place, CAB before MOD, tails last');
+  const gate = F.parsePresetRecord(F.libraryEntryData(r.entries[2]));
+  assert.ok(gate.enabled & 0x01, 'NoiseGate -> GATE bit');
+  assert.equal(gate.values[1], 42, 'named threshold knob');
+  const comp = F.parsePresetRecord(F.libraryEntryData(r.entries[3]));
+  assert.ok(comp.enabled & 0x02, 'Compress -> COMP bit');
+  assert.equal(comp.values[2], 66, 'named sustain knob');
+  assert.equal(r.entries[10].name, 'P12 STOCK', 'fallback name');
+  /* Library roundtrip keeps stock meta. */
+  const lib = F.parseLibrary(F.serializeLibrary([e0]));
+  assert.equal(lib.entries[0].meta.stock.format,
+               'pocket-amp-upgrader/presets@3');
+});
+
+test('stock import @1 raw 92B and single preset', () => {
+  const raw = new Uint8Array(92);
+  raw[0] = 88;                                /* volume */
+  raw.set([0, 1, 2, 3, 4, 5], 1);             /* chain FX..CAB */
+  const block = (i, on, model, knobs) => {
+    const o = 7 + i * 8; raw[o] = on; raw[o + 1] = model;
+    raw.set(knobs, o + 2);
+  };
+  block(0, 1, 4, [55, 60, 70, 50, 50, 50]);   /* FX MW-808 index */
+  block(1, 1, 1, [70, 55, 45, 65, 80, 50]);   /* AMP clean cat */
+  block(2, 1, 5, [40, 70, 45, 0, 0, 0]);      /* MOD Univibe index */
+  block(3, 1, 3, [100, 50, 25, 0, 0, 0]);     /* DLY Dual, time max */
+  block(4, 1, 5, [80, 40, 0, 0, 0, 0]);       /* REV Cloud */
+  block(5, 1, 0, [80, 50, 50, 0, 0, 0]);      /* CAB guitar 0 */
+  raw[55] = 1; raw[56] = 0;
+  raw.set([2, 1, 0, 1, 2], 57);               /* EQ bands */
+  const doc = { format: 'pocket-amp-upgrader/presets@1',
+    eq: Buffer.from([1, 0, 1, 1, 0, 0, 0]).toString('base64'),
+    presets: [Buffer.from(raw).toString('base64'),
+              Buffer.from(new Uint8Array(10)).toString('base64')] };
+  const r = F.parsePocketAmpImport(doc, 'raw.json');
+  assert.equal(r.converted, 1);
+  assert.equal(r.skipped, 1, 'short raw record skipped');
+  assert.ok(r.warnings.some(w => /best-effort/.test(w)));
+  const p = F.parsePresetRecord(F.libraryEntryData(r.entries[0]));
+  assert.equal(p.values[4], 1, 'raw FX index 4 -> OD');
+  assert.equal(p.values[21], 5, 'Univibe index -> ROTARY');
+  assert.equal(p.values[18], 6, 'Dual -> DUAL');
+  assert.equal(p.values[11], 900, 'time knob 100 -> 900 ms');
+  assert.equal(p.values[19], 6, 'Cloud -> CLOUD');
+  assert.equal(r.entries[0].name, 'P01 STOCK');
+  /* Single preset, @2-style named knobs + details. */
+  const single = stockPreset(0, { details: { name: 'Solo', rating: 3 } });
+  single.blocks.DLY = { on: true, model: 'Duck',
+                        knobs: { time: 0, feedback: 99, mix: 20 } };
+  single.blocks.REV.model = 'Shimmer';
+  single.blocks.MOD.model = 'Autofilter';
+  assert.equal(F.isPocketAmpImport(single), true);
+  const s = F.parsePocketAmpImport(single);
+  assert.equal(s.converted, 1);
+  assert.equal(s.entries[0].name, 'Solo');
+  assert.equal(s.entries[0].favorite, false, 'rating 3 not favorite');
+  const sp = F.parsePresetRecord(F.libraryEntryData(s.entries[0]));
+  assert.equal(sp.values[18], 4, 'Duck -> DUCKING');
+  assert.equal(sp.values[11], 30, 'time knob 0 -> 30 ms');
+  assert.equal(sp.values[12], 95, 'feedback clamped to 95');
+  assert.equal(sp.values[19], 5, 'Shimmer -> SHIMMER');
+  assert.equal(sp.values[21], 6, 'Autofilter -> AUTO-WAH');
+  assert.equal(F.isPocketAmpImport({ format: 'flipside-library' }), false);
+  assert.throws(() => F.parsePocketAmpImport('{}'), /not a pocket-amp/);
+});
+
+test('install choice: pending -> backup keeps, stock seeds 80', async () => {
+  assert.equal(F.CMD.GET_INSTALL, 0x69);
+  assert.equal(F.CMD.SET_INSTALL, 0x6A);
+  assert.equal(F.factoryCategory(0), 0);
+  assert.equal(F.factoryCategory(11), 1);
+  assert.equal(F.factoryCategory(79), 8);
+  assert.equal(F.FACTORY_CATEGORIES.length, 9);
+  assert.deepEqual(F.parseInstall(new Uint8Array([0,1,2,3])),
+    {choice:0, choiceName:'UNDECIDED', pending:true,
+     presetSetVersion:2, storedPresets:3});
+  assert.throws(() => F.parseInstall(new Uint8Array([1])), /short/);
+  const client = new F.EditorClient(new F.MockTransport());
+  const before = await client.getInstall();
+  assert.equal(before.pending, true, 'mock starts pending like first boot');
+  assert.equal(before.storedPresets, 3);
+  const kept = await client.setInstall(2);
+  assert.equal(kept.choiceName, 'BACKUP');
+  assert.equal(kept.storedPresets, 3, 'backup choice writes no presets');
+  const seeded = await client.setInstall(1);
+  assert.equal(seeded.choiceName, 'STOCK');
+  assert.equal(seeded.pending, false);
+  assert.equal(seeded.storedPresets, 80, 'stock seeds all 80');
+  await assert.rejects(() => client.setInstall(9), /must be 1/);
+  for (const needle of ['id="install-sec"', 'id="btn-install-stock"',
+                        'id="btn-install-backup"', 'first install'])
+    assert.ok(html.includes(needle), 'missing: ' + needle);
 });

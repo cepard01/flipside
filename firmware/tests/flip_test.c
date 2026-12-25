@@ -312,6 +312,68 @@ static double geq_sine_rms(double freq, const flip_global_eq_t *eq,
     return sqrt(sum / count);
 }
 
+/* NAM library test helpers: build a silent-but-valid FNM1 with
+ * the given name and upload it to a library slot through the
+ * editor protocol. Returns the NAM_COMMIT reply length. */
+static int nam_test_upload(const char *name, int index,
+                           uint8_t *out, uint32_t out_cap)
+{
+    static uint8_t bin[FLIP_NAM_BINARY_SIZE];
+    memset(bin, 0, sizeof(bin));
+    memcpy(bin, "FNM1", 4);
+    bin[4] = 1;
+    bin[6] = 0x80; bin[7] = 0xBB; /* 48000 LE */
+    bin[10] = 0x4F; bin[11] = 0x07; /* 1871 LE */
+    bin[12] = 100; bin[14] = 100;
+    memcpy(bin + 16, name, strlen(name));
+    bin[FLIP_NAM_BINARY_HEADER + 2 * (1821 + 49) + 1] = 0x08;
+    static uint8_t joined[132 + 2 * FLIP_NAM_WEIGHTS];
+    memcpy(joined, bin, 132);
+    memcpy(joined + 132, bin + FLIP_NAM_BINARY_HEADER,
+           2 * FLIP_NAM_WEIGHTS);
+    uint32_t crc = flip_nam_crc32(joined, sizeof(joined));
+    for (int i = 0; i < 4; i++)
+        bin[132 + i] = (uint8_t)(crc >> (8 * i));
+    flip_proto_msg_t msg;
+    uint8_t rc = 0;
+    for (uint32_t off = 0; off < sizeof(bin); off += 200) {
+        uint32_t n = (uint32_t)sizeof(bin) - off > 200
+                         ? 200 : (uint32_t)sizeof(bin) - off;
+        memset(&msg, 0, sizeof(msg));
+        msg.cmd = FLIP_CMD_NAM_CHUNK;
+        msg.len = (uint16_t)(3 + n);
+        msg.payload[0] = (uint8_t)off;
+        msg.payload[1] = (uint8_t)(off >> 8);
+        msg.payload[2] = (uint8_t)n;
+        memcpy(msg.payload + 3, bin + off, n);
+        if (flip_app_editor_handle(&msg, &rc, out, out_cap) != 2)
+            return -1;
+    }
+    uint32_t whole = flip_nam_crc32(bin, sizeof(bin));
+    memset(&msg, 0, sizeof(msg));
+    msg.cmd = FLIP_CMD_NAM_COMMIT;
+    msg.len = index >= 0 ? 7 : 6;
+    msg.payload[0] = (uint8_t)sizeof(bin);
+    msg.payload[1] = (uint8_t)(sizeof(bin) >> 8);
+    for (int i = 0; i < 4; i++)
+        msg.payload[2 + i] = (uint8_t)(whole >> (8 * i));
+    if (index >= 0) msg.payload[6] = (uint8_t)index;
+    return flip_app_editor_handle(&msg, &rc, out, out_cap);
+}
+static int nam_test_set(uint8_t subop, uint16_t value,
+                        uint8_t *out, uint32_t out_cap)
+{
+    flip_proto_msg_t msg;
+    uint8_t rc = 0;
+    memset(&msg, 0, sizeof(msg));
+    msg.cmd = FLIP_CMD_SET_NAM;
+    msg.len = 3;
+    msg.payload[0] = subop;
+    msg.payload[1] = (uint8_t)value;
+    msg.payload[2] = (uint8_t)(value >> 8);
+    return flip_app_editor_handle(&msg, &rc, out, out_cap);
+}
+
 int main(void)
 {
     printf("flipside offline test\n");
@@ -1353,7 +1415,7 @@ int main(void)
         msg.cmd = FLIP_CMD_GET_PARAM; msg.len = 2;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 6 &&
               out[2] == FLIP_CAB_1X12, "editor GET_PARAM reads back");
-        msg.cmd = 0x69; /* unassigned */ msg.len = 0;
+        msg.cmd = 0x6B; /* unassigned */ msg.len = 0;
         CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
               rc == FLIP_CMD_ERROR, "editor unknown cmd -> ERROR");
         /* Telemetry (block J) rides the editor dispatch. */
@@ -1388,7 +1450,7 @@ int main(void)
             msg.cmd = FLIP_CMD_SET_NAM; msg.len = 3;
             msg.payload[0] = 2; msg.payload[1] = msg.payload[2] = 0;
             CHECK(flip_app_editor_handle(&msg, &rc, nout,
-                                         sizeof(nout)) == 41 &&
+                                         sizeof(nout)) == 44 &&
                   rc == FLIP_CMD_RESPONSE && nout[0] == 1 &&
                   nout[1] == 1 && nout[2] == 1,
                   "editor SET_NAM synthetic+on");
@@ -1449,7 +1511,7 @@ int main(void)
             for (int i = 0; i < 4; i++)
                 msg.payload[2 + i] = (uint8_t)(whole_crc >> (8 * i));
             CHECK(flip_app_editor_handle(&msg, &rc, nout,
-                                         sizeof(nout)) == 41 &&
+                                         sizeof(nout)) == 44 &&
                   nout[0] == 0 && nout[1] == 1 && nout[3] == 1,
                   "editor NAM commit loads+persisted, dedicated off");
             flip_app_init(); /* reboot: model reloads, still off */
@@ -1461,11 +1523,131 @@ int main(void)
             msg.cmd = FLIP_CMD_SET_NAM; msg.len = 3;
             msg.payload[0] = 3; msg.payload[1] = msg.payload[2] = 0;
             CHECK(flip_app_editor_handle(&msg, &rc, nout,
-                                         sizeof(nout)) == 41 &&
+                                         sizeof(nout)) == 44 &&
                   nout[1] == 0, "editor SET_NAM clear");
             flip_app_init();
             CHECK(!flip_app_nam_status()->loaded,
                   "NAM tombstone persists across reboot");
+            /* Capture library: 6 stored, 1 active. Upload to
+             * slots 2 and 5, list, switch while in-chain,
+             * next, absent-slot error keeps the sounding
+             * capture, reboot loads the active one, clear. */
+            CHECK(nam_test_upload("CAP TWO", 2, nout,
+                                  sizeof(nout)) == 44 &&
+                  nout[42] == 2 && nout[43] == 0x04,
+                  "NAM upload to library slot 2");
+            CHECK(nam_test_upload("CAP FIVE", 5, nout,
+                                  sizeof(nout)) == 44 &&
+                  nout[41] == FLIP_NAM_LIB_COUNT &&
+                  nout[42] == 5 && nout[43] == 0x24 &&
+                  strcmp(flip_app_nam_status()->name,
+                         "CAP FIVE") == 0,
+                  "NAM upload to library slot 5, mask+active");
+            msg.cmd = FLIP_CMD_GET_NAM_LIB; msg.len = 1;
+            msg.payload[0] = 2;
+            CHECK(flip_app_editor_handle(&msg, &rc, nout,
+                                         sizeof(nout)) == 36 &&
+                  nout[1] == 1 && nout[2] == 0 &&
+                  memcmp(nout + 12, "CAP TWO", 7) == 0,
+                  "GET_NAM_LIB lists slot 2 name");
+            msg.payload[0] = 0;
+            CHECK(flip_app_editor_handle(&msg, &rc, nout,
+                                         sizeof(nout)) == 36 &&
+                  nout[1] == 0,
+                  "GET_NAM_LIB slot 0 absent after clear");
+            msg.payload[0] = FLIP_NAM_LIB_COUNT;
+            CHECK(flip_app_editor_handle(&msg, &rc, nout,
+                                         sizeof(nout)) == 1 &&
+                  rc == FLIP_CMD_ERROR,
+                  "GET_NAM_LIB out-of-range errors");
+            CHECK(nam_test_set(6, 0, nout, sizeof(nout)) == 44 &&
+                  flip_app_nam_status()->inchain,
+                  "NAM in-chain on before switch");
+            CHECK(nam_test_set(8, 2, nout, sizeof(nout)) == 44 &&
+                  nout[42] == 2 &&
+                  flip_app_nam_status()->inchain &&
+                  strcmp(flip_app_nam_status()->name,
+                         "CAP TWO") == 0,
+                  "select capture 2 restores in-chain mode");
+            CHECK(nam_test_set(10, 0, nout, sizeof(nout)) == 44 &&
+                  nout[42] == 5 &&
+                  strcmp(flip_app_nam_status()->name,
+                         "CAP FIVE") == 0,
+                  "next capture wraps to slot 5");
+            CHECK(nam_test_set(8, 1, nout, sizeof(nout)) == 1 &&
+                  flip_app_nam_status()->inchain &&
+                  strcmp(flip_app_nam_status()->name,
+                         "CAP FIVE") == 0,
+                  "select absent capture errors, model kept");
+            flip_app_init(); /* reboot: active capture loads */
+            CHECK(flip_app_nam_status()->loaded &&
+                  !flip_app_nam_status()->dedicated &&
+                  !flip_app_nam_status()->inchain &&
+                  flip_app_nam_lib_active() == 5 &&
+                  strcmp(flip_app_nam_status()->name,
+                         "CAP FIVE") == 0,
+                  "library active capture persists across reboot");
+            CHECK(nam_test_set(9, 2, nout, sizeof(nout)) == 44 &&
+                  nout[43] == 0x20,
+                  "clear capture 2 leaves slot 5");
+            flip_app_init();
+            flip_app_nam_lib_refresh();
+            CHECK(!flip_app_nam_lib_entry(2)->present &&
+                  flip_app_nam_lib_entry(5)->present &&
+                  flip_app_nam_lib_select(2) != 0,
+                  "cleared capture stays cleared after reboot");
+            /* Legacy A/B migration: old set A (slot 80) holds a
+             * model at gen 1, set B (slot 86) a newer tombstone
+             * at gen 2, meta invalid. The cleared model must
+             * not resurrect as capture 1, even after a later
+             * upload to another slot writes the meta record. */
+            {
+                flip_bank_t *bank = flip_app_bank();
+                static uint8_t rec[FLIP_PRESET_SERIAL_SIZE];
+                CHECK(bank != NULL, "bank open for legacy test");
+                for (uint32_t chunk = 0; chunk < 6; chunk++) {
+                    memset(rec, 0, sizeof(rec));
+                    memcpy(rec, "FLNM", 4);
+                    rec[4] = 1;
+                    rec[5] = (uint8_t)chunk;
+                    rec[6] = 6;
+                    rec[8] = (uint8_t)FLIP_NAM_BINARY_SIZE;
+                    rec[9] = (uint8_t)(FLIP_NAM_BINARY_SIZE >> 8);
+                    rec[10] = 1; /* generation 1 */
+                    if (chunk == 0) {
+                        memcpy(rec + 32, "FNM1", 4);
+                        rec[32 + 4] = 1;
+                        memcpy(rec + 32 + 16, "LEGACY A", 8);
+                    }
+                    (void)flip_bank_write(bank,
+                                          (uint8_t)(80 + chunk),
+                                          rec, sizeof(rec));
+                }
+                memset(rec, 0, sizeof(rec));
+                memcpy(rec, "FLNM", 4);
+                rec[4] = 1; rec[6] = 6; rec[10] = 2; /* tombstone */
+                (void)flip_bank_write(bank, 86, rec, sizeof(rec));
+                memset(rec, 0, sizeof(rec)); /* invalid meta */
+                (void)flip_bank_write(bank, 120, rec, sizeof(rec));
+            }
+            flip_app_init();
+            flip_app_nam_lib_refresh();
+            CHECK(!flip_app_nam_lib_entry(0)->present &&
+                  !flip_app_nam_lib_entry(1)->present &&
+                  strcmp(flip_app_nam_status()->name,
+                         "CAP FIVE") == 0,
+                  "legacy cleared model does not resurrect");
+            CHECK(nam_test_upload("CAP THREE", 3, nout,
+                                  sizeof(nout)) == 44,
+                  "upload after legacy migration");
+            flip_app_init();
+            flip_app_nam_lib_refresh();
+            CHECK(!flip_app_nam_lib_entry(0)->present &&
+                  !flip_app_nam_lib_entry(1)->present &&
+                  flip_app_nam_lib_entry(3)->present &&
+                  strcmp(flip_app_nam_status()->name,
+                         "CAP THREE") == 0,
+                  "legacy sets stay cleared after meta write");
         }
         /* MIDI CC7 -> master through exp curve; PC selects. */
         flip_app_midi_cc(7, 127);
@@ -2440,14 +2622,28 @@ int main(void)
         flip_footswitch_t cfg = *flip_app_footswitch();
         cfg.action[2] = FLIP_FS_MUTE;
         (void)flip_app_footswitch_set(&cfg, true);
-        /* Manifest v2: kinds 0, 79, 80, 81, 82 present; the IR
-         * kind 83 is absent (no IR committed on this flash). */
+        /* Manifest with no version byte is v3: kinds 0, 79,
+         * 80, 81, 82 present, IR 83 absent (none committed),
+         * config 84/85/86 present as live state, NAM meta 87
+         * and parts 88..123 absent (none stored). */
         msg.cmd = FLIP_CMD_BACKUP; msg.len = 1; msg.payload[0] = 0;
-        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 16 &&
-              out[1] == 2 && out[2] == 84 && out[3] == 128 &&
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 21 &&
+              out[1] == 3 && out[2] == 124 && out[3] == 128 &&
+              out[4] == 6 &&
               (out[5] & 1) && !(out[5] & (1u << 5)) &&
+              (out[14] & 0x80) && out[15] == 0x77 &&
+              out[16] == 0 && out[20] == 0,
+              "backup v3 manifest default: 124 records");
+        /* Explicit version 2 keeps the 84-record set. */
+        msg.len = 2; msg.payload[1] = 2;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 16 &&
+              out[1] == 2 && out[2] == 84 &&
               (out[14] & 0x80) && (out[15] & 0x0F) == 0x07,
-              "backup v2 manifest: 84 records incl P80+globals");
+              "backup v2 manifest on request: 84 records");
+        msg.payload[1] = 9; /* unknown version byte */
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR,
+              "backup unknown version byte errors");
         static uint8_t backup_buf[5][FLIP_PRESET_SERIAL_SIZE];
         static const uint8_t kinds[5] = { 0, 79, 80, 81, 82 };
         uint32_t crcs[5];
@@ -2647,55 +2843,410 @@ int main(void)
         flip_app_init();
     }
 
+    /* ---- Backup/restore v3: config + NAM round-trip ---- */
+    {
+        stub_flash_reset();
+        flip_app_init();
+        flip_proto_msg_t msg; uint8_t rc, out[160];
+        memset(&msg, 0, sizeof(msg));
+        /* Distinct looper/drums/KEYS config + NAM capture 2. */
+        (void)flip_looper_set_mode(FLIP_LOOP_MODE_LONG);
+        flip_looper_set_quant(FLIP_LOOP_QUANT_BAR);
+        flip_looper_set_speed(125);
+        flip_looper_set_reverse(true);
+        CHECK(flip_app_looper_save() == 0, "v3 setup looper saved");
+        (void)flip_drum_set_pattern(3);
+        flip_drum_set_level(55);
+        flip_drum_set_swing(20);
+        flip_drum_set_fill(true);
+        CHECK(flip_app_drum_save() == 0, "v3 setup drums saved");
+        flip_keys_config_t kc;
+        flip_keys_config_default(&kc);
+        kc.timbre_a = FLIP_KEYS_ORGAN;
+        kc.timbre_b = FLIP_KEYS_PAD;
+        kc.mode = FLIP_KEYS_SPLIT;
+        kc.split_note = 55;
+        kc.balance = 33;
+        kc.level = 77;
+        kc.arp_on = 1;
+        kc.arp_mode = FLIP_KEYS_ARP_UPDOWN;
+        kc.arp_div = FLIP_KEYS_DIV_1_8;
+        kc.arp_gate = 60;
+        kc.arp_oct = 2;
+        kc.auto_enter = 0;
+        flip_app_keys_set_config(&kc);
+        CHECK(flip_app_keys_save() == 0, "v3 setup keys saved");
+        CHECK(nam_test_upload("V3 CAP", 2, out, sizeof(out)) == 44 &&
+              flip_app_nam_lib_active() == 2,
+              "v3 setup NAM capture 2 active");
+        /* Manifest: config+meta in byte 15 (kinds 80..87:
+         * IR 83 absent, rest present), capture-2 parts are
+         * kinds 100..105 (bytes 17/18), capture 0 absent. */
+        msg.cmd = FLIP_CMD_BACKUP; msg.len = 1; msg.payload[0] = 0;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 21 &&
+              out[1] == 3 && out[2] == 124 && out[15] == 0xF7 &&
+              out[16] == 0 && out[17] == 0xF0 && out[18] == 0x03,
+              "backup v3 manifest: config+meta+NAM parts present");
+        static const uint8_t kinds3[10] = {
+            84, 85, 86, 87, 100, 101, 102, 103, 104, 105
+        };
+        static uint8_t backup3[10][FLIP_PRESET_SERIAL_SIZE];
+        uint32_t crcs3[10];
+        bool fetch_ok = true;
+        for (int k = 0; k < 10; k++) {
+            msg.len = 2; msg.payload[0] = 1;
+            msg.payload[1] = kinds3[k];
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 9 ||
+                out[2] != 1)
+                fetch_ok = false;
+            memcpy(&crcs3[k], out + 3, 4);
+            for (int c = 0; c < 6; c++) {
+                msg.len = 3; msg.payload[0] = 2;
+                msg.payload[1] = kinds3[k];
+                msg.payload[2] = (uint8_t)c;
+                if (flip_app_editor_handle(&msg, &rc, out,
+                                           sizeof(out)) != 132)
+                    fetch_ok = false;
+                memcpy(backup3[k] + c * 128, out + 4, 128);
+            }
+            if (flip_crc32(backup3[k], FLIP_PRESET_SERIAL_SIZE) !=
+                crcs3[k])
+                fetch_ok = false;
+        }
+        /* Explicit version byte 3 on info agrees. */
+        msg.len = 3; msg.payload[0] = 1; msg.payload[1] = 87;
+        msg.payload[2] = 3;
+        uint32_t meta_crc = 0;
+        if (flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 9)
+            memcpy(&meta_crc, out + 3, 4);
+        CHECK(fetch_ok && meta_crc == crcs3[3],
+              "backup v3 info+chunks CRC match (config+NAM)");
+        /* Wipe: config backs up as live state, NAM absent. */
+        stub_flash_reset();
+        flip_app_init();
+        bool wiped = flip_looper_mode() != FLIP_LOOP_MODE_LONG &&
+                     flip_drum_pattern() != 3 &&
+                     flip_keys_config()->timbre_a != FLIP_KEYS_ORGAN &&
+                     !flip_app_nam_status()->loaded;
+        msg.cmd = FLIP_CMD_BACKUP; msg.len = 2;
+        msg.payload[0] = 1; msg.payload[1] = 84;
+        wiped = wiped &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 9 &&
+            out[2] == 1;
+        msg.payload[1] = 87;
+        wiped = wiped &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 9 &&
+            out[2] == 0;
+        msg.payload[1] = 100;
+        wiped = wiped &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 9 &&
+            out[2] == 0;
+        CHECK(wiped,
+              "v3 wiped: config live-present, NAM meta/part absent");
+        /* Kind 84 does not exist in v2 numbering. */
+        msg.len = 3; msg.payload[0] = 1; msg.payload[1] = 84;
+        msg.payload[2] = 2;
+        CHECK(flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+              rc == FLIP_CMD_ERROR,
+              "backup v2 info kind 84 errors");
+        /* Restore v3: begin sub-op 6 + append sub-op 7. */
+        msg.cmd = FLIP_CMD_RESTORE;
+        msg.payload[0] = 6; msg.payload[1] = 5;
+        for (int k = 0; k < 5; k++) {
+            msg.payload[2 + 6 * k] = kinds3[k];
+            msg.payload[3 + 6 * k] = 1;
+            memcpy(msg.payload + 4 + 6 * k, &crcs3[k], 4);
+        }
+        msg.len = 2 + 6 * 5;
+        bool restore3 =
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+            out[1] == 5;
+        msg.payload[0] = 7; msg.payload[1] = 5;
+        for (int k = 0; k < 5; k++) {
+            msg.payload[2 + 6 * k] = kinds3[5 + k];
+            msg.payload[3 + 6 * k] = 1;
+            memcpy(msg.payload + 4 + 6 * k, &crcs3[5 + k], 4);
+        }
+        msg.len = 2 + 6 * 5;
+        restore3 = restore3 &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+            out[1] == 10;
+        for (int k = 0; k < 10; k++) {
+            for (int c = 0; c < 6; c++) {
+                msg.payload[0] = 1; msg.payload[1] = kinds3[k];
+                msg.payload[2] = (uint8_t)c;
+                memcpy(msg.payload + 3, backup3[k] + c * 128, 128);
+                msg.len = 131;
+                if (flip_app_editor_handle(&msg, &rc, out,
+                                           sizeof(out)) != 4)
+                    restore3 = false;
+            }
+            msg.payload[0] = 2; msg.payload[1] = kinds3[k];
+            msg.len = 2;
+            if (flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) != 3 ||
+                out[2] != 0)
+                restore3 = false;
+        }
+        msg.payload[0] = 3; msg.len = 1;
+        restore3 = restore3 &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+            out[1] == 10;
+        CHECK(restore3, "restore v3 begin/append commits 10 records");
+        CHECK(flip_looper_mode() == FLIP_LOOP_MODE_LONG &&
+              flip_looper_quant() == FLIP_LOOP_QUANT_BAR &&
+              flip_looper_speed() == 125 && flip_looper_reverse() &&
+              flip_drum_pattern() == 3 && flip_drum_level() == 55 &&
+              flip_drum_swing() == 20 && flip_drum_fill() &&
+              flip_keys_config()->timbre_a == FLIP_KEYS_ORGAN &&
+              flip_keys_config()->mode == FLIP_KEYS_SPLIT &&
+              flip_keys_config()->split_note == 55 &&
+              flip_keys_config()->level == 77 &&
+              flip_keys_config()->arp_on == 1 &&
+              flip_keys_config()->auto_enter == 0,
+              "restore v3 reloads looper/drums/keys config");
+        CHECK(flip_app_nam_lib_active() == 2 &&
+              flip_app_nam_status()->loaded &&
+              !flip_app_nam_status()->dedicated &&
+              !flip_app_nam_status()->inchain &&
+              strcmp(flip_app_nam_status()->name, "V3 CAP") == 0,
+              "restore v3 reloads active NAM capture, mode off");
+        /* Full 124-record v3 manifest in three batches. */
+        bool batch3 = true;
+        static const uint8_t batch_n[3] = { 42, 42, 40 };
+        uint8_t batch_base = 0;
+        for (int b = 0; b < 3; b++) {
+            msg.payload[0] = b == 0 ? 6 : 7;
+            msg.payload[1] = batch_n[b];
+            for (int k = 0; k < batch_n[b]; k++) {
+                msg.payload[2 + 6 * k] =
+                    (uint8_t)(batch_base + k);
+                msg.payload[3 + 6 * k] = 0;
+                memset(msg.payload + 4 + 6 * k, 0, 4);
+            }
+            msg.len = (uint16_t)(2 + 6 * batch_n[b]);
+            batch_base = (uint8_t)(batch_base + batch_n[b]);
+            batch3 = batch3 &&
+                flip_app_editor_handle(&msg, &rc, out,
+                                       sizeof(out)) == 2 &&
+                out[1] == batch_base;
+        }
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(batch3 && batch_base == 124,
+              "restore v3 manifest batches to 124 records");
+        /* Append must match the session version. */
+        msg.payload[0] = 6; msg.payload[1] = 1;
+        msg.payload[2] = 0; msg.payload[3] = 0;
+        memset(msg.payload + 4, 0, 4);
+        msg.len = 8;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.payload[0] = 5; msg.payload[2] = 1;
+        bool append_ok =
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+            rc == FLIP_CMD_ERROR;
+        msg.payload[0] = 7;
+        append_ok = append_ok &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 2 &&
+            out[1] == 2;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(append_ok, "restore append version must match session");
+        /* Absent NAM part/meta restore is a skip, never a
+         * clear of the stored capture or active selection. */
+        msg.payload[0] = 6; msg.payload[1] = 2;
+        msg.payload[2] = 88; msg.payload[3] = 0;
+        memset(msg.payload + 4, 0, 4);
+        msg.payload[8] = 87; msg.payload[9] = 0;
+        memset(msg.payload + 10, 0, 4);
+        msg.len = 14;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.payload[0] = 2; msg.payload[1] = 88; msg.len = 2;
+        bool skip_ok =
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 3 &&
+            out[2] == 1;
+        msg.payload[1] = 87;
+        skip_ok = skip_ok &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 3 &&
+            out[2] == 1;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(skip_ok && flip_app_nam_lib_active() == 2 &&
+              flip_app_nam_status()->loaded,
+              "restore absent NAM part/meta skipped, capture kept");
+        /* Sounding mode survives a NAM part re-commit. */
+        CHECK(nam_test_set(6, 0, out, sizeof(out)) == 44 &&
+              flip_app_nam_status()->inchain,
+              "v3 NAM in-chain on before part restore");
+        msg.cmd = FLIP_CMD_RESTORE;
+        msg.payload[0] = 6; msg.payload[1] = 1;
+        msg.payload[2] = 105; msg.payload[3] = 1;
+        memcpy(msg.payload + 4, &crcs3[9], 4);
+        msg.len = 8;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 105;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, backup3[9] + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 105; msg.len = 2;
+        bool mode_ok =
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 3 &&
+            out[2] == 0 && flip_app_nam_status()->inchain &&
+            strcmp(flip_app_nam_status()->name, "V3 CAP") == 0;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(mode_ok,
+              "restore NAM part reloads capture, in-chain kept");
+        /* Corrupt NAM part (wrong chunk index, manifest CRC
+         * consistent) is rejected before any write. */
+        static uint8_t junk3[FLIP_PRESET_SERIAL_SIZE];
+        memcpy(junk3, backup3[4], sizeof(junk3));
+        junk3[5] ^= 0xFF; /* chunk index byte */
+        uint32_t junk3_crc = flip_crc32(junk3, sizeof(junk3));
+        msg.payload[0] = 6; msg.payload[1] = 1;
+        msg.payload[2] = 100; msg.payload[3] = 1;
+        memcpy(msg.payload + 4, &junk3_crc, 4);
+        msg.len = 8;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 100;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, junk3 + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 100; msg.len = 2;
+        bool corrupt_ok =
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+            rc == FLIP_CMD_ERROR;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        msg.cmd = FLIP_CMD_BACKUP; msg.len = 2;
+        msg.payload[0] = 1; msg.payload[1] = 100;
+        uint32_t after_crc = 0;
+        if (flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 9)
+            memcpy(&after_crc, out + 3, 4);
+        CHECK(corrupt_ok && after_crc == crcs3[4] &&
+              flip_app_nam_status()->loaded &&
+              flip_app_nam_status()->inchain,
+              "restore corrupt NAM part rejected, bank/model kept");
+        /* Corrupt config/meta ranges rejected the same way:
+         * KEYS level 200 (internal CRC fixed) and NAM meta
+         * active 9 (internal CRC fixed). */
+        memcpy(junk3, backup3[2], sizeof(junk3));
+        junk3[10] = 200;
+        junk3_crc = flip_crc32(junk3, 17);
+        for (int i = 0; i < 4; i++)
+            junk3[17 + i] = (uint8_t)(junk3_crc >> (8 * i));
+        junk3_crc = flip_crc32(junk3, sizeof(junk3));
+        msg.cmd = FLIP_CMD_RESTORE;
+        msg.payload[0] = 6; msg.payload[1] = 1;
+        msg.payload[2] = 86; msg.payload[3] = 1;
+        memcpy(msg.payload + 4, &junk3_crc, 4);
+        msg.len = 8;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 86;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, junk3 + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 86; msg.len = 2;
+        corrupt_ok =
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+            rc == FLIP_CMD_ERROR &&
+            flip_keys_config()->level == 77;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        memcpy(junk3, backup3[3], sizeof(junk3));
+        junk3[5] = 9; /* active out of range */
+        junk3_crc = flip_nam_crc32(junk3, 8);
+        for (int i = 0; i < 4; i++)
+            junk3[8 + i] = (uint8_t)(junk3_crc >> (8 * i));
+        junk3_crc = flip_crc32(junk3, sizeof(junk3));
+        msg.payload[0] = 6; msg.payload[1] = 1;
+        msg.payload[2] = 87; msg.payload[3] = 1;
+        memcpy(msg.payload + 4, &junk3_crc, 4);
+        msg.len = 8;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        for (int c = 0; c < 6; c++) {
+            msg.payload[0] = 1; msg.payload[1] = 87;
+            msg.payload[2] = (uint8_t)c;
+            memcpy(msg.payload + 3, junk3 + c * 128, 128);
+            msg.len = 131;
+            (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        }
+        msg.payload[0] = 2; msg.payload[1] = 87; msg.len = 2;
+        corrupt_ok = corrupt_ok &&
+            flip_app_editor_handle(&msg, &rc, out, sizeof(out)) == 1 &&
+            rc == FLIP_CMD_ERROR &&
+            flip_app_nam_lib_active() == 2;
+        msg.payload[0] = 3; msg.len = 1;
+        (void)flip_app_editor_handle(&msg, &rc, out, sizeof(out));
+        CHECK(corrupt_ok,
+              "restore corrupt keys/meta ranges rejected");
+        (void)nam_test_set(0, 0, out, sizeof(out));
+        go_home();
+        stub_flash_reset();
+        flip_app_init();
+    }
+
     /* ---- Scenes A-D + IR persistence + editor SET_PRESET ---- */
     {
         stub_flash_reset();
         flip_app_init();
         flip_proto_msg_t msg; uint8_t rc, out[160];
         memset(&msg, 0, sizeof(msg));
-        /* Factory preset: A enabled (= base), B-D empty. */
+        /* Factory preset (set v2): A base, B rhythm / C lead /
+         * D contrast shipped enabled. */
         CHECK(flip_app_scene_active() == 0 &&
               flip_app_scene_enabled(0) &&
-              !flip_app_scene_enabled(1) &&
-              !flip_app_scene_enabled(2) &&
-              !flip_app_scene_enabled(3) &&
+              flip_app_scene_enabled(1) &&
+              flip_app_scene_enabled(2) &&
+              flip_app_scene_enabled(3) &&
+              flip_app_scene_params(1)->drive == 7 &&
+              flip_app_scene_params(2)->drive == 41 &&
               flip_app_current_preset()->fx.drive == 25 &&
               !flip_app_preset_dirty(),
-              "scene A is the base, B-D empty on factory preset");
+              "factory scenes A-D shipped (B rhythm, C lead)");
         CHECK(flip_app_scene_select(4) == -1 &&
               flip_app_scene_capture(9) == -1 &&
               flip_app_scene_params(4) == NULL &&
               !flip_app_scene_enabled(4),
               "scene API rejects out-of-range scenes");
-        /* First select of B clones the live sound and dirties;
+        /* Selecting shipped B applies rhythm, dirties nothing;
          * edits then belong to B. */
         CHECK(flip_app_scene_select(1) == 0 &&
               flip_app_scene_active() == 1 &&
-              flip_app_scene_enabled(1) &&
-              flip_app_current_preset()->fx.drive == 25 &&
-              flip_app_preset_dirty(),
-              "scene B first select clones live, marks dirty");
-        flip_app_edit_param(+41); /* DRIVE selected at boot: 25->66 */
+              flip_app_current_preset()->fx.drive == 7 &&
+              !flip_app_preset_dirty(),
+              "scene B select applies factory rhythm, clean");
+        flip_app_edit_param(+41); /* DRIVE selected at boot: 7->48 */
         CHECK(flip_app_scene_select(0) == 0 &&
               flip_app_current_preset()->fx.drive == 25 &&
               flip_fx.params.drive == 25,
               "scene A restores base params into preset + DSP");
         CHECK(flip_app_scene_select(1) == 0 &&
-              flip_app_current_preset()->fx.drive == 66,
+              flip_app_current_preset()->fx.drive == 48,
               "scene B edit survives switching away and back");
-        /* Capture live (B, drive 66) into C without switching,
-         * then diverge C; D clones C on first select. */
+        /* Capture live (B, drive 48) into C without switching,
+         * then diverge C; D is the factory contrast. */
         CHECK(flip_app_scene_capture(2) == 0 &&
               flip_app_scene_active() == 1 &&
-              flip_app_scene_params(2)->drive == 66,
+              flip_app_scene_params(2)->drive == 48,
               "scene capture snapshots live into C, no switch");
         (void)flip_app_scene_select(2);
-        flip_app_edit_param(-16); /* C drive 66 -> 50 */
+        flip_app_edit_param(-16); /* C drive 48 -> 32 */
         CHECK(flip_app_scene_select(3) == 0 &&
-              flip_app_current_preset()->fx.drive == 50 &&
+              flip_app_current_preset()->fx.drive == 5 &&
               flip_app_scene_select(0) == 0 &&
               flip_app_current_preset()->fx.drive == 25,
-              "scene D clones live, A still the base");
+              "scene D factory contrast, A still the base");
         /* Delay tail keeps ringing across a scene switch. */
         msg.cmd = FLIP_CMD_SET_PARAM; msg.len = 6;
         msg.payload[0] = FLIP_PID_DELAY_MIX; msg.payload[1] = 0;
@@ -2730,13 +3281,13 @@ int main(void)
               flip_app_scene_enabled(1) &&
               flip_app_scene_enabled(2) &&
               flip_app_scene_enabled(3) &&
-              flip_app_scene_params(1)->drive == 66 &&
-              flip_app_scene_params(2)->drive == 50 &&
-              flip_app_scene_params(3)->drive == 50,
+              flip_app_scene_params(1)->drive == 48 &&
+              flip_app_scene_params(2)->drive == 32 &&
+              flip_app_scene_params(3)->drive == 5,
               "scenes A-D persist across reboot, load on A");
         (void)flip_app_scene_select(2);
         CHECK(!flip_app_preset_dirty() &&
-              flip_app_current_preset()->fx.drive == 50,
+              flip_app_current_preset()->fx.drive == 32,
               "switching enabled scenes does not dirty");
         msg.cmd = FLIP_CMD_GET_PRESET; msg.len = 0;
         CHECK(flip_app_editor_handle(&msg, &rc, out,
@@ -2852,8 +3403,9 @@ int main(void)
         /* Backup kind 83 carries the IR record; restore reloads. */
         msg.cmd = FLIP_CMD_BACKUP; msg.len = 1; msg.payload[0] = 0;
         bool ir_backup = flip_app_editor_handle(
-                             &msg, &rc, out, sizeof(out)) == 16 &&
-                         out[2] == 84 && (out[15] & 0x08) != 0;
+                             &msg, &rc, out, sizeof(out)) == 21 &&
+                         out[1] == 3 && out[2] == 124 &&
+                         (out[15] & 0x08) != 0;
         static uint8_t ir_record[FLIP_PRESET_SERIAL_SIZE];
         uint32_t ir_crc = 0;
         msg.len = 2; msg.payload[0] = 1; msg.payload[1] = 83;
@@ -4754,6 +5306,7 @@ int main(void)
         CHECK(!flip_app_preset_dirty(), "save menu saves preset");
         /* DLY/REV models via MODEL list + serialization padding. */
         flip_app_init();
+        (void)flip_app_install_choose(FLIP_INSTALL_BACKUP);
         flip_app_handle_input(0, +4); /* DRIVE row2 -> DLY row6 */
         tap_btn(FLIP_BTN_PUSH);
         CHECK(flip_app_ui_mode() == UI_MODEL, "HOME push opens DLY models");
@@ -5882,7 +6435,7 @@ int main(void)
               pc->mix == 50 && pc->key == 0 &&
               pc->scale == FLIP_PITCH_SCALE_MAJOR,
               "pitch factory defaults off/oct-up/50/C/major");
-        CHECK(flip_param_count() == 51, "51 PIDs with split");
+        CHECK(flip_param_count() == 62, "62 PIDs with split duplicates");
         CHECK(strcmp(flip_app_footswitch_action_name(FLIP_FS_PITCH),
                      "PITCH") == 0 &&
               strcmp(flip_app_footswitch_action_name(FLIP_FS_PITCH_NEXT),

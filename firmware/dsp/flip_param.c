@@ -58,6 +58,17 @@ static const flip_param_meta_t param_table[FLIP_PID_COUNT] = {
     { FLIP_PID_SPLIT_DRIVE, FLIP_MOD_SPLIT, "split_drive", 0, 100, 40, FLIP_CURVE_EXP, 15, 0xFF, true },
     { FLIP_PID_SPLIT_AMP_MODEL, FLIP_MOD_SPLIT, "split_amp_model", 0, FLIP_AMP_MODEL_COUNT - 1, 2, FLIP_CURVE_STEP, 0, 0xFF, false },
     { FLIP_PID_SPLIT_CAB_MODEL, FLIP_MOD_SPLIT, "split_cab_model", 0, FLIP_CAB_BUILTIN_COUNT - 1, 2, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_SPLIT_GATE_ON, FLIP_MOD_SPLIT, "split_gate_on", 0, 1, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_SPLIT_GATE, FLIP_MOD_SPLIT, "split_gate", 0, 100, 20, FLIP_CURVE_LINEAR, 20, 0xFF, true },
+    { FLIP_PID_SPLIT_COMP_ON, FLIP_MOD_SPLIT, "split_comp_on", 0, 1, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_SPLIT_COMP, FLIP_MOD_SPLIT, "split_comp", 0, 100, 20, FLIP_CURVE_LINEAR, 20, 0xFF, true },
+    { FLIP_PID_SPLIT_DRIVE2_ON, FLIP_MOD_SPLIT, "split_drive2_on", 0, 1, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_SPLIT_DRIVE2_MODEL, FLIP_MOD_SPLIT, "split_drive2_model", 0, FLIP_DRIVE_MODEL_COUNT - 1, 1, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_SPLIT_DRIVE2, FLIP_MOD_SPLIT, "split_drive2", 0, 100, 40, FLIP_CURVE_EXP, 15, 0xFF, true },
+    { FLIP_PID_SPLIT_EQ_MID, FLIP_MOD_SPLIT, "split_eq_mid", 0, 100, 50, FLIP_CURVE_LINEAR, 15, 0xFF, true },
+    { FLIP_PID_SPLIT_MOD_MODEL, FLIP_MOD_SPLIT, "split_mod_model", 0, FLIP_SPLIT_MOD_COUNT - 1, 0, FLIP_CURVE_STEP, 0, 0xFF, false },
+    { FLIP_PID_SPLIT_MOD_RATE, FLIP_MOD_SPLIT, "split_mod_rate", 0, 100, 35, FLIP_CURVE_LOG, 20, 0xFF, true },
+    { FLIP_PID_SPLIT_MOD_DEPTH, FLIP_MOD_SPLIT, "split_mod_depth", 0, 100, 50, FLIP_CURVE_LINEAR, 20, 0xFF, true },
 };
 
 const flip_param_meta_t *flip_param_meta(uint16_t id)
@@ -120,6 +131,17 @@ static uint8_t *param_field(flip_fx_params_t *p, uint16_t id)
     case FLIP_PID_SPLIT_DRIVE: return &p->split.drive;
     case FLIP_PID_SPLIT_AMP_MODEL: return &p->split.amp_model;
     case FLIP_PID_SPLIT_CAB_MODEL: return &p->split.cab_model;
+    case FLIP_PID_SPLIT_GATE_ON: return &p->split.gate_on;
+    case FLIP_PID_SPLIT_GATE: return &p->split.gate;
+    case FLIP_PID_SPLIT_COMP_ON: return &p->split.comp_on;
+    case FLIP_PID_SPLIT_COMP: return &p->split.comp;
+    case FLIP_PID_SPLIT_DRIVE2_ON: return &p->split.drive2_on;
+    case FLIP_PID_SPLIT_DRIVE2_MODEL: return &p->split.drive2_model;
+    case FLIP_PID_SPLIT_DRIVE2: return &p->split.drive2;
+    case FLIP_PID_SPLIT_EQ_MID: return &p->split.eq_mid;
+    case FLIP_PID_SPLIT_MOD_MODEL: return &p->split.mod_model;
+    case FLIP_PID_SPLIT_MOD_RATE: return &p->split.mod_rate;
+    case FLIP_PID_SPLIT_MOD_DEPTH: return &p->split.mod_depth;
     default: return NULL;
     }
 }
@@ -391,6 +413,25 @@ int flip_preset_serialize(const flip_preset_data_t *preset,
             out[e++] = sets[i]->split.cab_model;
         }
     }
+    /* Split duplicate-block extension (offset 456, "S2" v1):
+     * 6 param sets x PIDs 51..61 in ID order. Older firmware
+     * ignores it; absent = extras off (PID defaults). */
+    {
+        const flip_fx_params_t *sets[6] = {
+            &preset->fx, &preset->fx_b, &preset->scenes[0],
+            &preset->scenes[1], &preset->scenes[2],
+            &preset->scenes[3]
+        };
+        uint32_t e = 456;
+        out[e++] = 'S'; out[e++] = '2'; out[e++] = 1; /* ext v1 */
+        for (int i = 0; i < 6; i++)
+            for (uint16_t pid = FLIP_PID_SPLIT_GATE_ON;
+                 pid <= FLIP_PID_SPLIT_MOD_DEPTH; pid++) {
+                int32_t v = 0;
+                flip_param_get(sets[i], pid, &v);
+                out[e++] = (uint8_t)v;
+            }
+    }
     uint32_t crc = flip_crc32(out, FLIP_PRESET_SERIAL_SIZE - 4);
     uint32_t crc_pos = FLIP_PRESET_SERIAL_SIZE - 4;
     put_u32(out, &crc_pos, crc);
@@ -535,6 +576,18 @@ int flip_preset_deserialize(flip_preset_data_t *preset,
         for (int i = 0; i < 6; i++)
             for (uint16_t pid = FLIP_PID_SPLIT_MODE;
                  pid <= FLIP_PID_SPLIT_CAB_MODEL; pid++)
+                flip_param_set(sets[i], pid, in[e++]);
+    }
+    if (in[456] == 'S' && in[457] == '2' && in[458] == 1) {
+        flip_fx_params_t *sets[6] = {
+            &preset->fx, &preset->fx_b, &preset->scenes[0],
+            &preset->scenes[1], &preset->scenes[2],
+            &preset->scenes[3]
+        };
+        uint32_t e = 459;
+        for (int i = 0; i < 6; i++)
+            for (uint16_t pid = FLIP_PID_SPLIT_GATE_ON;
+                 pid <= FLIP_PID_SPLIT_MOD_DEPTH; pid++)
                 flip_param_set(sets[i], pid, in[e++]);
     }
     if (version == 1 && in[736] == 'M' && in[737] == '2') {

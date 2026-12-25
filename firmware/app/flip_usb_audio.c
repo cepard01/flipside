@@ -129,7 +129,7 @@ static int16_t cubic16(int32_t p0, int32_t p1, int32_t p2,
 {
     int64_t t = frac_q16; /* Q16 */
     int64_t t2 = (t * t) >> 16, t3 = (t2 * t) >> 16;
-    int64_t v = ((2 * (int64_t)p1) << 16) +
+    int64_t v = (2 * (int64_t)p1) * 65536 + /* not <<: neg shift is UB */
         (-(int64_t)p0 + p2) * t +
         (2 * (int64_t)p0 - 5 * (int64_t)p1 + 4 * (int64_t)p2 - p3) * t2 +
         (-(int64_t)p0 + 3 * (int64_t)p1 - 3 * (int64_t)p2 + p3) * t3;

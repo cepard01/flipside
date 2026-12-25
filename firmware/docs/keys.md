@@ -117,8 +117,8 @@ drum downbeat until the notes are re-pressed.
   (appended IDs).
 - **Persistence**: bank slot 94 (`FLKY` v2 record, CRC32;
   v1 loads with auto-enter on,
-  debounced save, editor SET saves at once; not in the 84-record
-  backup, like drum/looper config). Arp-on restores as saved; it
+  debounced save, editor SET saves at once; backup v3 kind
+  86, like drum/looper config). Arp-on restores as saved; it
   only sounds while notes are held, so boot stays silent.
 
 Notes enter through the existing BLE-MIDI packet decoder and

@@ -39,7 +39,7 @@ never leak into `app/` or `dsp/`.
   Host emulator text ~42 KiB; framebuffer 115,200 B static.
 - Portable (`app/` + `dsp/`) size budgets, enforced mechanically by
   `tools/check_base.py` in `make check` (host `-O2` proxy until the
-  pi32v2 cross-build can measure the real thing): text <= 352 KiB
+  pi32v2 cross-build can measure the real thing): text <= 384 KiB
   (measured 85,482 B after faithful-UI stage 0+1: 2bpp Archivo/Plex
   bitmap fonts + HOME, docs/ui-foundation.md; budget bumped
   32 -> 36 -> 44 -> 46 -> 48 -> 50 KiB across the DSP/UI blocks,
@@ -67,14 +67,28 @@ never leak into `app/` or `dsp/`.
   2026-12-24 for assignable LFO/envelope automation
   (dsp/flip_auto.c + AUTO screen + AU record extension),
   measured 350,727 B host, cross bin in README test evidence;
+  352 -> 384 KiB 2026-12-24 as a single integrated bump for the
+  four parallel blocks merged onto 2f045b9 (baseline already
+  375,468 B from gap-equivalents + KEYS dedicated, unbumped):
+  85 ms long-IR module +3,912 B (docs/ir85.md), BT-music
+  coexistence scheduler/mixer +3,605 B
+  (docs/bt-music-coexistence.md), split16 duplicate blocks
+  +4,819 B (docs/split16.md), NAM 6-capture library +2,668 B
+  (docs/nam-a2lite.md); measured integrated text 390,472 B,
+  data 10,308 B, BSS 394,713 B (within 390 KiB); cross bin
+  not re-measured at integration (no JieLi toolchain there);
   256 -> 288 KiB 2026-12-24: blocks G/H/I (BLE app wiring,
   power/OTA-sim/USB-host model, DSP quality) had already passed
   256 KiB without a bump, block J telemetry adds ~5.5 KiB,
   measured 279,524 B host, cross bin 213,852 B vs the 397,312 B
   load gate; 288 -> 320 KiB 2026-12-24 for NAM A2-Lite dedicated
   mode, measured 303,416 B host, cross bin 231,688 B),
-  data <= 9,216 B
-  (measured 8,756 B after automation shape/sync/AUTO-row/param
+  data <= 11,264 B
+  (9,216 -> 11,264 B in the same integrated bump: baseline at
+  2f045b9 measured 9,868 B, unbumped gap/KEYS tables, split16
+  param rows +440 B for a measured integrated 10,308 B;
+  IR85/BT-coexist/NAM-library add 0 data; 8,756 B after automation
+  shape/sync/AUTO-row/param
   tables 2026-12-24; 7,980 B after KEYS expanded timbre/name
   tables; 7,436 B after pitch name/param tables;
   6,964 B after drum pattern/name tables;

@@ -263,10 +263,10 @@ int main(void)
     /* Quality gates. Peak ceiling leaves ~1 dB headroom under a
      * hard strum; clip counts true full-scale samples. */
     CHECK(clip_total == 0, "no factory preset hard-clips on hot chord");
-    CHECK(peak_max <= 32000, "factory peak <= 32000 (headroom)");
+    CHECK(peak_max <= 31000, "factory peak <= 31000 (headroom)");
     CHECK(rms_min > 300.0, "quietest factory preset still audible");
-    CHECK(rms_max / rms_min < 2.8,
-          "preset level spread < 2.8x (no wild jumps)");
+    CHECK(rms_max / rms_min < 2.65,
+          "preset level spread < 2.65x (set v2 loudness)");
 
     int min_pd = 1000, min_pair_a = -1, min_pair_b = -1;
     bool audio_dup = false, name_dup = false;
@@ -296,6 +296,74 @@ int main(void)
     CHECK(min_pd >= 4, "no near-duplicate factory voicings (params)");
     CHECK(min_band_dist > 0.10,
           "no near-duplicate factory voicings (spectrum)");
+
+    /* ---- categories, factory scenes, install choice ---- */
+    {
+        bool cat_seen[FLIP_FACTORY_CAT_COUNT] = { false };
+        bool scenes_ok = true, scene_distinct = true;
+        for (uint8_t s2 = 0; s2 < FLIP_FACTORY_PRESET_COUNT; s2++) {
+            cat_seen[flip_app_factory_category(s2)] = true;
+            if (!flip_app_factory_category_name(s2)) scenes_ok = false;
+            flip_app_load_preset(s2);
+            for (int sc = 0; sc < 4; sc++)
+                if (!flip_app_scene_enabled((uint8_t)sc))
+                    scenes_ok = false;
+            const flip_fx_params_t *a = flip_app_scene_params(0);
+            for (int sc = 1; sc < 4; sc++) {
+                const flip_fx_params_t *x =
+                    flip_app_scene_params((uint8_t)sc);
+                if (x->drive == a->drive &&
+                    x->delay_mix == a->delay_mix &&
+                    x->reverb_mix == a->reverb_mix)
+                    scene_distinct = false;
+                if (x->amp_model != a->amp_model ||
+                    x->cab_model != a->cab_model)
+                    scene_distinct = false; /* models stay A's */
+            }
+            /* B rhythm = less drive, C lead = more drive. */
+            if (flip_app_scene_params(1)->drive >= a->drive &&
+                a->drive > 18)
+                scene_distinct = false;
+            if (flip_app_scene_params(2)->drive <= a->drive &&
+                a->drive < 84)
+                scene_distinct = false;
+        }
+        bool all_cat = true;
+        for (int c = 0; c < FLIP_FACTORY_CAT_COUNT; c++)
+            if (!cat_seen[c]) all_cat = false;
+        CHECK(all_cat, "all 9 stock categories populated");
+        CHECK(scenes_ok, "factory scenes A-D enabled on all 80");
+        CHECK(scene_distinct,
+              "factory scenes B/C/D distinct, models stay A");
+        CHECK(flip_app_factory_category_name(80) == NULL,
+              "category name NULL out of range");
+    }
+    /* Install choice on this blank bank: pending at boot,
+     * BACKUP records without writing presets, STOCK seeds
+     * all 80 and persists across reboot. */
+    CHECK(flip_app_install_pending(),
+          "install choice pending on blank bank");
+    CHECK(flip_app_install_choose(9) == -1 &&
+          flip_app_install_pending(),
+          "invalid install choice rejected, still pending");
+    CHECK(flip_app_install_choose(FLIP_INSTALL_BACKUP) == 0 &&
+          !flip_app_install_pending() &&
+          flip_app_stored_preset_count() == 0,
+          "BACKUP choice records, writes no presets");
+    flip_app_init();
+    CHECK(flip_app_install_choice() == FLIP_INSTALL_BACKUP,
+          "BACKUP choice persists across reboot");
+    CHECK(flip_app_install_choose(FLIP_INSTALL_STOCK) == 0 &&
+          flip_app_stored_preset_count() == 80,
+          "STOCK choice seeds all 80 presets");
+    flip_app_init();
+    CHECK(flip_app_install_choice() == FLIP_INSTALL_STOCK &&
+          flip_app_stored_preset_count() == 80,
+          "STOCK set + choice persist across reboot");
+    flip_app_load_preset(79);
+    CHECK(strcmp(flip_app_current_preset()->name, "FLIPSIDE") == 0 &&
+          flip_app_scene_enabled(3),
+          "seeded P80 loads from bank with scenes");
 
     /* ---- 21 UI screens ---- */
     flip_app_load_preset(0);

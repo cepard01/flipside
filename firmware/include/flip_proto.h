@@ -26,15 +26,18 @@ enum {
     /* IR_CHUNK stages taps, IR_COMMIT persists them to spare
      * bank slot 123 (total 0 clears); see flip_app.h. */
     FLIP_CMD_IR_CHUNK = 0x40, FLIP_CMD_IR_COMMIT,
-    /* NAM A2-Lite dedicated mode (flip_nam.h): NAM_CHUNK stages
-     * FNM1 binary bytes [offset u16, count u8, bytes...],
-     * NAM_COMMIT [total u16, crc32 u32] validates, persists to
-     * bank slots 80..91 (A/B sets) and loads RAM (dedicated
-     * stays off until SET_NAM). GET_NAM/SET_NAM reply with the
-     * 40 B status payload documented in flip_app.h; SET payload
-     * is [subop, value u16]. */
+    /* NAM A2-Lite capture library (flip_nam.h, flip_app.h):
+     * NAM_CHUNK stages FNM1 binary bytes [offset u16, count
+     * u8, bytes...], NAM_COMMIT [total u16, crc32 u32, index
+     * u8?] validates, persists to that library capture (6
+     * journal records; omitted index = active or 0) and loads
+     * RAM (dedicated stays off until SET_NAM). GET_NAM/SET_NAM
+     * reply with the 44 B status payload documented in
+     * flip_app.h; SET payload is [subop, value u16] (subops
+     * 8/9/10 = select/clear/next capture). GET_NAM_LIB
+     * [index] replies with the 36 B library-entry payload. */
     FLIP_CMD_NAM_CHUNK = 0x42, FLIP_CMD_NAM_COMMIT,
-    FLIP_CMD_GET_NAM, FLIP_CMD_SET_NAM,
+    FLIP_CMD_GET_NAM, FLIP_CMD_SET_NAM, FLIP_CMD_GET_NAM_LIB,
     /* Global (non-preset) state. Payloads documented in
      * flip_app.h: GET/SET_GLOBAL_EQ = [enabled, gain_x2 x5]. */
     FLIP_CMD_GET_GLOBAL_EQ = 0x50, FLIP_CMD_SET_GLOBAL_EQ,
@@ -98,6 +101,12 @@ enum {
      *  until calibration is verified; est is the labelled
      *  stock-scale estimate (flip_battery.h honesty rules). */
     FLIP_CMD_GET_DEVICE_STATUS = 0x68,
+    /* Install choice: GET -> [choice, pending,
+     * factory_preset_set_version, stored_preset_count];
+     * SET [choice] (1 = write FLIPSIDE stock set to all 80
+     * slots, destructive; 2 = keep slots for backup restore)
+     * replies with the GET payload. See flip_app.h. */
+    FLIP_CMD_GET_INSTALL = 0x69, FLIP_CMD_SET_INSTALL,
     FLIP_CMD_RESPONSE = 0x7E,
     FLIP_CMD_ERROR = 0x7F
 };

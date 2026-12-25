@@ -317,6 +317,8 @@ int main(void)
     flip_emu_set_virtual_clock(true);
     (void)flip_hal_init();
     flip_app_init();
+    if (flip_app_install_pending())
+        (void)flip_app_install_choose(FLIP_INSTALL_BACKUP);
     step(0, 0);
     /* Goldens regen 2026-12-23: CAB model label 2X12 (was FIR),
      * CHAIN footer hold-to-move, PARAM EXP assignment name.
@@ -337,7 +339,7 @@ int main(void)
           "P05 empty slot: GLASS LAKE factory preset");
     /* Regen 2026-12-23: P05 is the GLASS LAKE factory preset
      * (80 factory presets), PRESETS list shows factory names. */
-    check_golden("preset4-glasslake", 0x81549a26u);
+    check_golden("preset4-glasslake", 0x3313e7e8u); /* set v2 master */
     for (int i = 0; i < 4; i++) tap(FLIP_BTN_LEFT);
     CHECK(flip_preset_slot == 0, "LEFT x4 returns P05 -> P01");
     check_golden("preset0-wrapped", 0x4d9d9caeu);
@@ -346,15 +348,15 @@ int main(void)
     check_golden("preset0-dirty", 0x1d34a3c2u);
     tap(FLIP_BTN_HOME); /* CHAIN block list (stage A goldens regen
      * 2026-12-23: CHAIN/SETTINGS faithful lists, PRESETS added) */
-    check_golden("chain-select-dirty", 0x0c661e89u);
+    check_golden("chain-select-dirty", 0x281a6fc9u); /* BLK n/16 footer */
     step(0, 1); /* select BASS */
-    check_golden("chain-select-bass", 0x9f730f31u);
+    check_golden("chain-select-bass", 0xa790d9a1u);
     tap(FLIP_BTN_PUSH); /* EDIT */
     check_golden("chain-edit-bass", 0x58f11289u);
     step(0, 5);
     check_golden("param-edit-bass", 0x5c1dd665u);
     tap(FLIP_BTN_HOME); /* PARAM -> CHAIN, BASS selected + dirty */
-    check_golden("chain-after-param", 0x68256915u);
+    check_golden("chain-after-param", 0x69c9f835u);
     /* Reorder: long PUSH in CHAIN enters move mode, encoder
      * swaps AMP (row 3) with MOD; short PUSH exits. */
     step(FLIP_BTN_PUSH, 0);
@@ -422,7 +424,7 @@ int main(void)
     /* Regen morph: live morph bar (A/B labels, heard % + mode,
      * midpoint tick), capture/auto footer hints. Heard % is 0
      * here: no audio blocks ran to smooth toward the target. */
-    check_golden("scene-shell", 0xe0521559u);
+    check_golden("scene-shell", 0xf40cf06du); /* factory scenes A-D */
     tap(FLIP_BTN_LEFT); /* back to scene A for later screens */
     CHECK(flip_app_scene_active() == 0, "scene A re-applied");
     /* Block 3: MORPH screen joined the cycle after SCENE
@@ -544,7 +546,7 @@ int main(void)
      * "ch9 raw 3600 FULL"). All frames carry the status bar,
      * so all hashes moved. */
     /* Regen block H: SYSTEM gains the POWER row (charge/state). */
-    check_golden("system", 0xb77a33b8u);
+    check_golden("system", 0x566ca000u);
     tap(FLIP_BTN_HOME);
     CHECK(flip_app_ui_mode() == UI_NAM,
           "HOME cycles SYSTEM -> NAM");

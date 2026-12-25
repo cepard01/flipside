@@ -1,7 +1,11 @@
-# NAM A2-Lite dedicated mode
+# NAM A2-Lite capture library (6 stored, 1 active)
 
 FLIPSIDE can run a Neural Amp Modeler **A2-Lite** capture as a
-dedicated mode: the model replaces the whole signal chain.
+dedicated mode (the model replaces the whole signal chain) or
+in-chain lite (NAM replaces DRIVE+AMP+split, tails run). Up to
+**6 captures are stored** in the flash journal with **1 active**
+in RAM; switching loads the chosen capture from flash. Why not
+15, and why not native 48 kHz, is proven below.
 Original fixed-point implementation (`dsp/flip_nam.c`), written
 from the public A2-Lite topology and `.nam` file-format facts
 only — no NAM code or weights are copied, and no model ships
@@ -81,8 +85,9 @@ Honest incompatibilities:
   output level calibration (`input_level_dbu` etc.) is not
   applied — input/output trims are manual (NAM screen encoder
   = input, L/R = output; editor fields too).
-- NAM is **not in the 84-record backup**; it has its own
-  upload path and persists separately (below).
+- NAM is in the **backup v3** set (meta kind 87 + capture
+  parts 88-123, docs/connect-backup.md); v1/v2 backups do
+  not carry it. It also has its own upload path (below).
 
 ## Compact binary (FNM1) and upload protocol
 
@@ -102,20 +107,84 @@ instead of clipping; the converter/editor report any clipped
 values (biases beyond ±16, or exponents beyond ±8).
 
 Editor protocol (flip_proto.h): `NAM_CHUNK` 0x42 stages binary
-bytes, `NAM_COMMIT` 0x43 `[total u16, crc32 u32]` validates,
-persists, then loads RAM (dedicated stays off); `GET_NAM`
-0x44 / `SET_NAM` 0x45 reply with the 40 B status payload
-(dedicated/loaded/synthetic/persisted, trims, sample rate,
-name, samples). SET subops: 0 off, 1 on, 2 synthetic+on,
-3 clear, 4 input %, 5 output %.
+bytes, `NAM_COMMIT` 0x43 `[total u16, crc32 u32, index u8?]`
+validates, persists to that library slot (omitted index =
+active, else slot 0), then loads RAM (dedicated stays off);
+`GET_NAM` 0x44 / `SET_NAM` 0x45 reply with the 44 B status
+payload (dedicated/inchain/loaded/synthetic/persisted, trims,
+sample rate, name, samples, library count/active/mask). SET
+subops: 0 off, 1 dedicated on, 2 synthetic+dedicated, 3 clear
+active capture, 4 input %, 5 output %, 6 in-chain on,
+7 synthetic+in-chain, 8 select capture, 9 clear capture,
+10 next capture. `GET_NAM_LIB` 0x46 `[index]` replies with the
+36 B entry payload (present/active/synthetic, trims, rate,
+name) so the editor lists the library without loading each
+capture. On the pedal, PARA on the NAM screen steps to the
+next stored capture when more than one is saved.
 
-Persistence: the binary spans six 768 B journal records, kept
-in two A/B sets (bank slots 80..85 and 86..91) with
-generation ordering — a save writes the inactive set's chunks
-1..5 first and chunk 0 last, so power loss leaves the old set
-readable or the new set complete, never a torn mix. Clear
-writes a tombstone generation. With the bank closed the model
-loads RAM-only and the status says `persisted=0`.
+Persistence: each capture spans six 768 B journal records
+(bases 80, 86, 96, 102, 108, 114; active-capture meta in slot
+120; 121..122 stay spare), generation-ordered with chunk 0
+committed last. The old single-model A/B sets (80..91) become
+captures 0 and 1 in place: newest generation is active, and a
+newest tombstone (user cleared the model) keeps both hidden
+and is pinned by tombstoning both sets before the first
+library meta write, so a cleared capture never resurrects.
+Trade-off vs A/B: replacing a capture is in-place, so power
+loss mid-replace loses **that** capture (generation/CRC
+mismatch on load, never silently played; boot falls back to
+another stored capture); the other five and the RAM-resident
+model are untouched. With the bank closed the model loads
+RAM-only and the status says `persisted=0`. Switching is a
+main-loop operation (6 flash reads + CRC + transpose, duration
+unmeasured on hardware): a preset-change gap with the history
+re-zeroed (~6,347-sample receptive-field warmup), not a
+seamless morph. A failed switch keeps the previous RAM model
+and restores the sounding mode (history re-zeroed).
+
+## Why not 15 captures at native 48 kHz (feasibility proof)
+
+Storage. One capture is 3,878 B = 6 journal records (736 B
+payload each). 15 captures need 90 records single-copy, 180
+with A/B atomicity. The 128-slot journal already owns 80
+preset slots and 9 global slots (92..95, 123..127), leaving
+39 — enough for 6 captures (36 records) + meta + 2 spare, no
+more without deleting presets. The journal geometry agrees:
+one half holds 160 records; the library brings live records
+to 126 (34 appends between GCs), while 15 captures would need
+180 live records, more than a half can hold at all. Packing
+weights to 12 bits would shrink a capture to ~5 records
+(7 captures) and a packed cross-slot stream to 7 as well;
+neither reaches 15, and both were rejected for format/
+atomicity risk against +1 capture. This also spends the spare
+slots the 85 ms IR gap entry wanted for A/B persistence
+(22 of 27): that feature now needs a different storage plan.
+
+RAM. Only the active capture is resident: weights 3,742 B +
+72 B exponents in POOL, history 37.2 KiB overlaying the
+looper arena. 15 resident captures would need 15 x 3,814 B =
+57,210 B of weights alone against ~16-19 KiB POOL headroom;
+15 histories (558 KiB) exceed total SRAM. Stored-in-flash +
+load-on-switch is the only shape that fits, hence 6 stored /
+1 active.
+
+CPU / sample rate. NAM is 1,731 MAC/sample: 76.4 MMAC/s at
+the device rate 44,118 Hz, 83.1 MMAC/s at 48 kHz (+8.8%).
+The standing estimate is NAM alone at ~85-104% of the cycle
+budget at 44,118 Hz, and 113-136% with full stereo MOD +
+256-tap IR + delay + reverb tails (hence in-chain *lite*).
+Scaled to native 48 kHz that is ~92-113% for NAM alone and
+~123-148% with full tails — over budget before any resampler.
+The USB alt2 48 kHz/24-bit setting does not change this: its
+cubic resampler lives in the USB poll path and converts
+between the 44,118 Hz device clock and 48 kHz USB packets;
+the DSP (and the capture's time constants, shifted ~8%) stay
+at 44,118 Hz. Running the model itself at 48 kHz would need
+the whole device clock at 48 kHz or an in-chain resampler
+pair, both adding CPU the budget does not have. Native
+48 kHz in-chain NAM is therefore **not feasible** on this
+budget estimate; hardware cycle measurement could revise the
+estimate but cannot change the storage/RAM counts.
 
 ## Synthetic / generated test model
 

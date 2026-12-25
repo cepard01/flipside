@@ -16,13 +16,13 @@ UNVERIFIED on real hardware (host + emulator evidence only).
 
 | UltraRig alpha14 (published) | FLIPSIDE today | Status |
 |---|---|---|
-| 40 effects, up to 16 blocks in any order | Fixed block set (gate/comp/drive/amp/mod/cab/delay/reverb + pitch pre-chain + automation), reorderable slot graph, many models per block (7 drive / 20 amp / 9 mod / 9 delay / 8 reverb / 20 cab+IR) | Partial: model count high, **no 16 arbitrary/duplicate blocks** |
-| Parallel split A/B (L/R, Wide) | **Split lite**: second mono drive→tone→cab path, MIX/LR/WIDE modes, PIDs 45..50, "SP" record extension | Partial: path B is lite (1x saturation, no MOD/delay/reverb of its own, no duplicate arbitrary blocks) |
-| 15 NAM A2-Lite captures **inside the chain**, native 48 kHz | 1 capture, dedicated mode **or in-chain lite** (NAM replaces DRIVE+AMP+split; MOD/CAB/DELAY/REVERB tails run; looper out, arena claim); device rate 44.118 kHz, no resampler | Partial: 1 capture, lite tails, CPU estimate 113-136% with everything on |
-| 8 cab IRs, 85 ms | 1 user IR, **256 taps (~5.8 ms) direct** + 20 built-in FIR voicings; legacy 128-tap records still load | **Gap**: 85 ms needs partitioned FFT (below) |
+| 40 effects, up to 16 blocks in any order | Fixed block set (gate/comp/drive/amp/mod/cab/delay/reverb + pitch pre-chain + automation), reorderable slot graph, many models per block (7 drive / 20 amp / 9 mod / 9 delay / 8 reverb / 20 cab+IR); split path B duplicate gate/comp/drive2/EQ/mod-lite reaches **16 instances** (fixed topology, [split16.md](split16.md)) | Partial: 16 instances, **not 16 arbitrary** (no duplicate delay/reverb/cab/mod-ring) |
+| Parallel split A/B (L/R, Wide) | **Split lite + duplicates**: second mono gate→comp→drive→drive2→tone→EQ→mod-lite→cab path, MIX/LR/WIDE modes, PIDs 45..61, "SP"+"S2" record extensions | Partial: path B is lite (1x saturation, mod-lite only, no delay/reverb of its own) |
+| 15 NAM A2-Lite captures **inside the chain**, native 48 kHz | **6 captures stored, 1 active** in dedicated mode **or in-chain lite** (NAM replaces DRIVE+AMP+split; MOD/CAB/DELAY/REVERB tails run; looper out, arena claim); switch loads from flash (editor/protocol/PARA); device rate 44.118 kHz, USB alt2 48k resamples USB only | Partial: 6/15 stored (90 journal slots needed vs 39 free; 15 resident = 57 KiB weights vs ~16-19 KiB POOL headroom), lite tails, native 48 kHz est. 92-113% NAM alone / 123-148% full tails — proof in docs/nam-a2lite.md |
+| 8 cab IRs, 85 ms | 1 user IR, **256 taps (~5.8 ms) direct** + 20 built-in FIR voicings; legacy 128-tap records still load. **85 ms mono DSP proven standalone** (hybrid head-direct + partitioned FFT tail, zero added latency, 63,440 B looper-arena, `dsp/flip_ir85.c`, docs/ir85.md) but **not wired** into cab/editor/UI | **Gap**: integration blocked on arena ownership + persistence slots (docs/ir85.md) |
 | 32 presets x 4 scenes | **80 presets x 4 scenes A–D** + morph side B + setlist | Ahead |
 | MIDI USB + Bluetooth | USB-MIDI + BLE-MIDI stack/GATT proven in loopback/emulator; radio not working on hardware yet | Partial |
-| Bluetooth music playback + app control simultaneously | SBC/A2DP pipeline in emulator (not spec-exact tables), BLE app layer; no simultaneous music+app proven | **Gap** |
+| Bluetooth music playback + app control simultaneously | SBC/A2DP pipeline in emulator (not spec-exact tables), BLE app layer; **coexistence scheduler + ducking mixer host-proven standalone** (`app/flip_bt_coexist.c`, docs/bt-music-coexistence.md: ~3 s loopback, 1,055/1,055 frames, 0 underruns, editor PDUs unstarved) but **not instantiated in flip_app** (15,704 B caller-owned state vs POOL headroom), no BR/EDR transport, radio UNVERIFIED | **Gap**: scheduling/mixing proven, simultaneous music+app on hardware not |
 | USB audio 48 kHz / 24-bit, 3 channels (processed / dry reamp / both) | UAC1 alt1 44.1k/16 + **alt2 48k/24-bit container** (cubic resampler 44118<->48000 in USB poll, source int16<<8), capture wet/dry/split 2ch | Partial: no 3rd channel, 24-bit is container only, hardware UNVERIFIED |
 | Footswitch tap / double-tap / hold + LED colours | Tap / **double-tap (350 ms)** / hold (600 ms) assignable per switch; Chocolate LEDs are the controller's own (no colour control sent) | Mostly; LED colours gap |
 | MIDI learn (Chocolate) | **Learn-by-pressing**: switch CC pairing, parameter CC bindings (8), expression CC; persisted (record v4), pedal CONNECT row + editor | Closed |
@@ -153,30 +153,51 @@ Stated in the export log, not hidden.
 
 ## Remaining gaps (honest, by feasibility)
 
-- 16 arbitrary/duplicate blocks: a second full chain does
-  not fit (delay line + reverb alone ~90 KiB; POOL headroom
-  after split lite is ~0.2 KiB, .bss ~43 KiB). Split lite
-  (above) is the proven subset: ~200 B state, 1 soft_shape +
-  4 biquads + 2 one-poles per frame, off = bit-identical.
-- 15 NAM captures in-chain at 48 kHz: one capture in-chain
-  lite is implemented (SET_NAM subops 6/7); 15 resident
-  captures = 15 x 3.9 KiB weights + switching, and full
-  stereo MOD + 256-tap IR + delay + reverb on top of NAM
-  estimates 113-136% of the cycle budget, so tails must
-  stay lite. Bundle export cannot read the pedal's stored
-  capture back.
+- 16 arbitrary blocks: a second full chain does not fit
+  (delay line + reverb alone ~90 KiB; POOL headroom ~160 B).
+  Proven subset implemented ([split16.md](split16.md)):
+  duplicate gate/comp/drive2/EQ/mod-lite on split path B,
+  +116 B chain state, 16 instances max in fixed topology,
+  extras off = bit-identical. Duplicate delay/reverb/cab-FIR/
+  chorus-ring remain infeasible in the headroom.
+- 15 NAM captures in-chain at 48 kHz: a 6-capture library
+  (1 active, in-chain lite, SET_NAM subops 6-10 +
+  GET_NAM_LIB) is implemented; 15 stored need 90 journal
+  records vs 39 free slots (180 live records vs 160 per
+  journal half), 15 resident need 57,210 B of weights vs
+  ~16-19 KiB POOL headroom, and native 48 kHz scales the
+  113-136% full-tails estimate to ~123-148%, so tails stay
+  lite and the device stays at 44,118 Hz (USB alt2 48k
+  resamples the USB stream only). Full proof in
+  docs/nam-a2lite.md. Bundle export cannot read the pedal's
+  stored capture back. Note the library spends spare slots
+  96..120, so the 85 ms IR persistence plan below (22 of 27
+  free slots) needs a different storage plan.
 - 85 ms IRs: ~3750 taps. Direct = 7500 MAC/frame stereo
-  (infeasible; 256 direct = 512, implemented). Partitioned
-  FFT overlap-save P=128: +2.90 ms latency, ~9-15% CPU
-  stereo (software FFT), int32 spectra+FDL ~97 KiB fits
-  only in the looper arena (mutually exclusive with looper
-  and NAM), persistence A/B = 22 of 27 free bank slots.
-  Feasible as its own block; not yet implemented.
+  (infeasible; 256 direct = 512, implemented). **Mono DSP
+  now implemented + host-tested standalone**
+  (dsp/flip_ir85.c, docs/ir85.md): head 128 taps direct +
+  tail partitioned FFT overlap-save P=128, **zero added
+  latency** (tail offset absorbs the block delay), 277
+  mul/sample worst case, 63,440 B arena (fits the 132,354 B
+  looper arena, mutually exclusive with looper and NAM),
+  error floor ~-96 dBFS vs direct reference. Not wired
+  into cab/editor/UI: blockers are arena ownership
+  arbitration (single-bool claim, no owner), stereo variant
+  + chip-emulator spike proof, upload protocol (256-tap
+  cap) and persistence: the original A/B plan needed 22 of
+  27 spare bank slots, but the NAM library now spends spare
+  slots 96..120, so IR persistence needs a new storage plan.
+- BT music + app at once: coexistence scheduling/ducking
+  proven standalone (above); remaining blockers are a
+  BR/EDR A2DP transport (none in repo, stock transport
+  UNVERIFIED), spec-exact SBC, radio time-slicing on the
+  AC791N, and placing the 15,704 B state (halve the ring,
+  overlay idle state, or spend POOL headroom).
 - 3-channel USB (wet stereo + dry mono in one stream;
-  SPLIT mode covers wet+dry in 2ch), BT music + app at once,
-  pairing interop with a real phone, Chocolate LED
-  colours: descriptor/clock/radio work, unverified on
-  hardware.
+  SPLIT mode covers wet+dry in 2ch), pairing interop with
+  a real phone, Chocolate LED colours: descriptor/clock/
+  radio work, unverified on hardware.
 - 6-band EQ with bass crossover (have 5-band global +
   3-band per-preset, no crossover), tuner low-B proof,
   Spanish UI, firmware backup installer (flash path

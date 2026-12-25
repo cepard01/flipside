@@ -253,8 +253,8 @@ int main(void)
      * spare slot 124, and a chunked SET_PRESET lands in its
      * slot; all survive reboot. */
     boot_fresh();
-    CHECK(flip_app_scene_select(1) == 0, "scene B clones live");
-    flip_app_edit_param(+33); /* B drive 25 -> 58 */
+    CHECK(flip_app_scene_select(1) == 0, "scene B factory rhythm");
+    flip_app_edit_param(+51); /* B drive 7 -> 58 */
     CHECK(flip_app_save_preset() == 0, "save with scene B");
     {
         flip_proto_msg_t msg; uint8_t rc, out[160];

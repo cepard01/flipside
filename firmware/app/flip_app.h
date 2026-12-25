@@ -153,9 +153,11 @@
  * varied factory presets covering all 20 amp models and all
  * 20 built-in cab models. An empty/corrupt slot falls back to
  * its factory preset; a saved record always wins. The bank
- * journal holds 128 slots: presets 0..79, NAM model sets
- * 80..91, looper config/metadata 92, drum config 93,
- * spare 94..122, user
+ * journal holds 128 slots: presets 0..79, NAM capture
+ * library 80..91 + 96..119 (meta 120), looper
+ * config/metadata 92, drum 93, KEYS 94, boot 95, spare
+ * 121/122,
+ * user
  * IR 123, BLE bonds 124, reserved globals 125..127.
  * A bank written
  * by the 40-preset build opens unchanged (same region, record
@@ -182,6 +184,32 @@ extern "C" {
 #define FLIP_PRESET_NAME_LEN 16
 #define FLIP_FACTORY_PRESET_COUNT 80
 #define FLIP_USER_PRESET_COUNT 80
+/* Factory preset set version: bump when the curated stock
+ * voicings change materially, so the install record and the
+ * editor can tell which stock set a device was seeded with. */
+#define FLIP_FACTORY_PRESET_SET_VERSION 2
+/* Stock categories in slot order (docs/factory-presets.md):
+ * P01-04 essentials, then blocks of curated voicings. */
+enum {
+    FLIP_FACTORY_CAT_ESSENTIALS = 0,
+    FLIP_FACTORY_CAT_CLEAN,
+    FLIP_FACTORY_CAT_BLUES,
+    FLIP_FACTORY_CAT_ROCK,
+    FLIP_FACTORY_CAT_METAL,
+    FLIP_FACTORY_CAT_AMBIENT,
+    FLIP_FACTORY_CAT_BASS_JAZZ_FUNK,
+    FLIP_FACTORY_CAT_EXPERIMENTAL,
+    FLIP_FACTORY_CAT_FINALE,
+    FLIP_FACTORY_CAT_COUNT
+};
+/* Install choice (first boot / editor): the user decides
+ * whether the 80 slots get the FLIPSIDE stock set written, or
+ * stay untouched for their own backup/import restore. */
+enum {
+    FLIP_INSTALL_UNDECIDED = 0,
+    FLIP_INSTALL_STOCK = 1,  /* write curated factory set */
+    FLIP_INSTALL_BACKUP = 2  /* keep slots, restore own backup */
+};
 
 typedef struct {
     char name[FLIP_PRESET_NAME_LEN];
@@ -235,6 +263,28 @@ void flip_app_load_preset(uint8_t slot);
 int flip_app_save_preset(void);
 /* True when the current preset has unsaved edits. */
 bool flip_app_preset_dirty(void);
+/* Factory stock metadata for a slot (category enum above +
+ * display name, e.g. "CLEAN / AMBIENT"); NULL name out of
+ * range. Category of an out-of-range slot is ESSENTIALS. */
+uint8_t flip_app_factory_category(uint8_t slot);
+const char *flip_app_factory_category_name(uint8_t slot);
+/* Install choice state. Pending = no choice recorded yet
+ * (first boot shows the choice dialog; any nav button
+ * dismisses it for the session without consuming the press,
+ * encoder+PUSH or the editor decides). Choosing STOCK writes
+ * all 80 curated factory presets (scenes/morph included) to
+ * the bank, overwriting stored presets -- install-time only,
+ * the editor confirms before sending it. Choosing BACKUP
+ * writes nothing but the choice record, so a backup restore /
+ * stock import lands on untouched slots. Both persist in
+ * reserved bank slot 121; a device with stored presets but no
+ * record (upgrade) is pending too, never auto-overwritten.
+ * choose returns 0 ok, -1 invalid choice, <0 bank failure
+ * (choice not recorded on failure). */
+uint8_t flip_app_install_choice(void); /* FLIP_INSTALL_* */
+bool flip_app_install_pending(void);
+uint8_t flip_app_stored_preset_count(void);
+int flip_app_install_choose(uint8_t choice);
 /* Scenes A-D: parameter snapshots inside the preset record.
  * Scene A is the preset base (schema fx); loading a preset
  * starts on A. Selecting a scene writes the live parameters
@@ -287,34 +337,66 @@ void flip_app_morph_config_reset(void); /* default config */
  * persist in spare bank slot 123 via editor IR_CHUNK/IR_COMMIT
  * and reload at boot; see flip_app_editor_handle. */
 uint16_t flip_app_ir_len(void);
-/* NAM A2-Lite dedicated mode (flip_nam.h, docs/nam-a2lite.md):
- * a loaded model persists in bank slots 80..91 (two A/B sets of
- * six 768 B records, generation-ordered, chunk 0 committed
- * last) and reloads at boot with dedicated OFF. Enabling NAM
- * bypasses the FX chain, morph and looper (its history overlays
- * the looper arena; any loop is lost). Editor status payload
- * (GET_NAM / SET_NAM / NAM_COMMIT reply, 40 B): [dedicated,
- * loaded, synthetic, persisted, input_pct u16, output_pct u16,
- * sample_rate u32, name 24, samples u32]. SET_NAM subops:
- * 0 off, 1 on, 2 synthetic+on, 3 clear (+tombstone),
- * 4 input pct, 5 output pct. NAM is not in the 84-record
- * backup (it has its own upload path). */
+/* NAM A2-Lite capture library (flip_nam.h, docs/nam-a2lite.md):
+ * up to FLIP_NAM_LIB_COUNT captures stored in the journal
+ * (6 records each: slots 80..91 + 96..119, active-capture
+ * meta in slot 120, 121..122 spare), ONE active in RAM.
+ * 15 stored captures do not fit this journal (90 slots
+ * single-copy vs 39 available) and 15 resident captures do
+ * not fit POOL; the proof is in docs/nam-a2lite.md. The old
+ * single-model A/B sets (80..91) migrate in place as
+ * captures 0/1, newest generation active, a cleared model
+ * stays cleared. Enabling NAM (dedicated or in-chain lite)
+ * overlays its history on the looper arena. Editor status
+ * payload (GET_NAM / SET_NAM / NAM_COMMIT reply, 44 B):
+ * [dedicated, loaded, synthetic, persisted, input_pct u16,
+ * output_pct u16, sample_rate u32, name 24, samples u32,
+ * inchain, lib_count, lib_active (0xFF none), lib_mask].
+ * SET_NAM subops: 0 off, 1 dedicated on, 2 synthetic+
+ * dedicated, 3 clear active capture, 4 input pct, 5 output
+ * pct, 6 in-chain on, 7 synthetic+in-chain, 8 select
+ * capture (value = index, sounding mode restored),
+ * 9 clear capture (value = index), 10 next capture.
+ * NAM_COMMIT payload [total u16, crc32 u32] targets the
+ * active capture (or 0); appending [index u8] targets that
+ * library slot. GET_NAM_LIB [index] replies [index, present,
+ * is_active, synthetic, input_pct u16, output_pct u16,
+ * sample_rate u32, name 24] (36 B). Backup v3 carries the
+ * meta + all capture parts (kinds 87..123); v1/v2 backups
+ * do not (docs/connect-backup.md). */
+#define FLIP_NAM_LIB_COUNT 6u
+typedef struct {
+    bool present;       /* header claims a capture (CRC on select) */
+    bool synthetic;
+    uint32_t sample_rate;
+    uint16_t input_gain_pct;
+    uint16_t output_gain_pct;
+    char name[FLIP_NAM_NAME_LEN + 1];
+} flip_nam_lib_entry_t;
 const flip_nam_status_t *flip_app_nam_status(void);
 int flip_app_nam_set_dedicated(bool on); /* 0 ok, -1 no model */
+void flip_app_nam_lib_refresh(void); /* rescan journal headers */
+uint8_t flip_app_nam_lib_active(void); /* index or 0xFF */
+const flip_nam_lib_entry_t *flip_app_nam_lib_entry(uint8_t idx);
+int flip_app_nam_lib_select(uint8_t idx); /* 0 ok, -1 absent/bad */
+int flip_app_nam_lib_next(void);
+int flip_app_nam_lib_clear(uint8_t idx);
 /* Looper (flip_tools.h, docs/looper.md): HI/LONG/XL modes,
  * quantize to the metronome grid, ping-pong undo/redo.
  * Config + last-loop metadata persist in bank slot 92
- * (debounced; editor SET saves at once); loop audio itself
- * is editor-file only (GET/SET_LOOP + LOOP_CHUNK, layouts at
- * looper_status_payload in flip_app.c) because the flash
- * journal cannot hold it. flip_app_looper_save writes slot
- * 92 now (0 ok, <0 bank unavailable). */
+ * (debounced; editor SET saves at once; backup v3 kind
+ * 84); loop audio itself is editor-file only (GET/SET_LOOP
+ * + LOOP_CHUNK, layouts at looper_status_payload in
+ * flip_app.c) because the flash journal cannot hold it.
+ * flip_app_looper_save writes slot 92 now (0 ok, <0 bank
+ * unavailable). */
 int flip_app_looper_save(void);
 /* Drum/backing machine (flip_tools.h, docs/drums.md): config
  * (pattern/level/swing/fill) persists in bank slot 93
- * (debounced; editor SET saves at once); playing state is
- * runtime only (boot is always stopped). flip_app_drum_save
- * writes slot 93 now (0 ok, <0 bank unavailable). */
+ * (debounced; editor SET saves at once; backup v3 kind
+ * 85); playing state is runtime only (boot is always
+ * stopped). flip_app_drum_save writes slot 93 now (0 ok,
+ * <0 bank unavailable). */
 int flip_app_drum_save(void);
 /* Pitch/harmonizer (flip_pitch.h, docs/pitch.md): preset state
  * (PIDs 26..30, "PH" record extension), edited on the PITCH
@@ -329,7 +411,7 @@ void flip_app_pitch_next_mode(void);
 /* KEYS synth module (flip_keys.h, docs/keys.md): global config
  * (timbres A/B, SINGLE/SPLIT/LAYER, split note, balance,
  * level, arpeggiator) persists in bank slot 94 (debounced;
- * editor SET saves at once; not in the 84-record backup, like
+ * editor SET saves at once; backup v3 kind 86, like
  * drums/looper config). Edited on the KEYS screen, via editor
  * GET/SET_KEYS (0x5E/0x5F), CC27 (arp on/off) / CC28 (next
  * timbre A) and the KEYS ARP / KEYS TIMBRE footswitch actions.
@@ -504,8 +586,12 @@ void flip_app_setlist_step(int dir); /* activate + load next/prev */
  * documented at editor_set_preset in flip_app.c),
  * SELECT_PRESET (explicit editor action: discards unsaved edits),
  * GET/SET_GLOBAL_EQ, GET/SET_SETLIST, SETLIST_STEP,
- * GET/SET_FOOTSWITCH, BACKUP/RESTORE (chunked record protocol,
- * documented at editor_backup in flip_app.c), IR_CHUNK/IR_COMMIT
+ * GET/SET_FOOTSWITCH, BACKUP/RESTORE (chunked record protocol:
+ * v3 124 records by default -- presets, globals, IR, looper/
+ * drums/KEYS config, NAM meta + capture parts -- explicit
+ * version byte 2 = the 84-record set, 1 = legacy 43; restore
+ * begin/append sub-ops 6/7 v3, 4/5 v2, 0 v1; documented at
+ * editor_backup in flip_app.c), IR_CHUNK/IR_COMMIT
  * (user cab IR: chunked upload, commit persists the authored
  * taps to spare bank slot 123 with CRC, journal-atomic vs power
  * loss, reloaded at boot; commit total 0 clears; response

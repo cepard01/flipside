@@ -117,8 +117,10 @@ enum {
 };
 /* User IR length: 256 taps (5.8 ms) direct convolution.
  * Feasibility (docs/ultrarig-gap-map.md): 512 MAC/frame stereo
- * worst case; 85 ms direct would be 7500 MAC/frame (infeasible),
- * partitioned FFT is the documented next step. Cab history is
+ * worst case; 85 ms direct would be 7500 MAC/frame (infeasible).
+ * The 85 ms mono partitioned-convolution DSP is implemented
+ * standalone in flip_ir85.h (docs/ir85.md) but not yet wired
+ * into this cab slot. Cab history is
  * int16 Q14 so doubling taps costs no POOL for history. */
 #define FLIP_IR_MAX_TAPS 256
 /* Reverb models: HALL long, ROOM short, PLATE bright, SPRING
@@ -148,6 +150,22 @@ enum {
 #define FLIP_FX_DELAY   (1u << 6)
 #define FLIP_FX_REVERB  (1u << 7)
 #define FLIP_FX_ALL     0xFFu
+
+/* Split path B lite-mod models (duplicate MOD, no delay ring:
+ * tremolo = LFO gain, phaser = 2 allpass stages, wah =
+ * envelope state-variable band-pass; chorus/flanger/doubler
+ * need the 2 KiB mono ring and do not fit, docs/split16.md). */
+enum {
+    FLIP_SPLIT_MOD_OFF = 0, FLIP_SPLIT_MOD_TREMOLO,
+    FLIP_SPLIT_MOD_PHASER, FLIP_SPLIT_MOD_WAH,
+    FLIP_SPLIT_MOD_COUNT
+};
+
+/* Block-instance accounting (split/16): main chain 8 slots +
+ * split path B drive/amp-tone/cab (3) + up to 5 duplicate
+ * lightweight blocks (gate/comp/drive2/EQ/mod) = 16 maximum
+ * instances, fixed topology -- not 16 arbitrary blocks. */
+#define FLIP_BLOCK_MAX 16
 
 /* Preset parameters. Knob-style values are 0..100 unless noted. */
 typedef struct {
@@ -206,8 +224,34 @@ typedef struct {
         uint8_t drive;       /* path B drive 0..100 */
         uint8_t amp_model;   /* FLIP_AMP_* voicing for path B */
         uint8_t cab_model;   /* FLIP_CAB_* voicing (no user IR) */
+        /* Duplicate lightweight blocks on path B (split/16,
+         * docs/split16.md): second instances of the block
+         * types whose state is O(1) -- gate, comp, a stacked
+         * second drive, a mid EQ band and a lite mod
+         * (tremolo / 2-stage phaser / auto-wah, no delay
+         * ring). All default off (eq_mid 50 = flat = off),
+         * so extras-off renders bit-identical to split lite.
+         * Persisted in the "S2" record extension, PIDs
+         * 51..61. Delay/reverb/cab-FIR duplicates do NOT
+         * fit (buffers, docs/split16.md) and are not faked. */
+        uint8_t gate_on;     /* duplicate GATE on path B */
+        uint8_t gate;        /* threshold amount 0..100 */
+        uint8_t comp_on;     /* duplicate COMP on path B */
+        uint8_t comp;        /* compression amount 0..100 */
+        uint8_t drive2_on;   /* stacked second DRIVE */
+        uint8_t drive2_model;/* FLIP_DRIVE_* for drive 2 */
+        uint8_t drive2;      /* drive 2 amount 0..100 */
+        uint8_t eq_mid;      /* duplicate EQ mid band, 50=flat=off */
+        uint8_t mod_model;   /* FLIP_SPLIT_MOD_* (0 = off) */
+        uint8_t mod_rate;    /* 0..100 -> ~0.05..8 Hz */
+        uint8_t mod_depth;   /* 0..100 */
     } split;
 } flip_fx_params_t;
+
+/* Enabled block instances in this param set, 0..FLIP_BLOCK_MAX
+ * (see above). NULL = 0. Split extras count only while the
+ * split path itself is on; EQ counts when eq_mid != 50. */
+uint8_t flip_fx_block_count(const flip_fx_params_t *p);
 
 /* Global 5-band output EQ: room/output correction, NOT preset
  * state. It sits post-chain (after stereo reverb) and pre-master,
@@ -361,6 +405,23 @@ struct flip_fx_chain {
     flip_biquad_t split_cab_hp, split_cab_pres;
     int32_t coef_split_gain, coef_split_bias, coef_split_post_lp;
     int32_t coef_split_level, coef_split_mix, coef_split_cab_lp;
+    /* Duplicate-block state/coefs (split/16): 68 B state +
+     * 36 B coefs = 104 B, inside the ~160 B POOL headroom
+     * (docs/split16.md). mod_state is shared by the three
+     * lite mod models (phaser x/y pairs / wah lp/bp/env);
+     * only one model runs at a time. */
+    int32_t split_gate_env, split_gate_gain;
+    int32_t split_comp_env, split_comp_gain;
+    int32_t split_drive2_lp;
+    flip_biquad_t split_eq;      /* duplicate EQ mid peaking */
+    int32_t split_mod_state[4];
+    uint32_t split_mod_phase;
+    int32_t coef_split_gate_thr;
+    int32_t coef_split_comp_thr, coef_split_comp_makeup;
+    int32_t coef_split_drive2_gain, coef_split_drive2_bias;
+    int32_t coef_split_drive2_lp, coef_split_drive2_level;
+    uint32_t coef_split_mod_inc;
+    int32_t coef_split_mod_depth;
     int32_t peak_in;                   /* Q21 peak meters, decayed by app */
     int32_t peak_out;
     flip_pitch_t pitch;                /* harmonizer state + ring */

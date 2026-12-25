@@ -102,8 +102,9 @@ Pattern/level/swing/fill persist in spare bank slot 93
 (`"FLDR"` record, CRC32, journal-atomic like the other globals;
 panel edits debounce-save 2 s, editor SETs save at once).
 Playing state is runtime only — boot is always stopped, a
-backing track must never start by itself. Drum config is not
-in the 84-record editor backup (same as looper config).
+backing track must never start by itself. Drum config is
+backup v3 kind 85 (same as looper config kind 84; absent
+from the bank it backs up as the live state).
 
 ## Limits (honest)
 

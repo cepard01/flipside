@@ -124,7 +124,9 @@ bool flip_nam_dedicated(void);
  * NAM 1731 MAC/sample + tails; full stereo MOD + 256-tap IR
  * + delay + reverb together exceed the estimated budget
  * (~113-136%), so in-chain is a lite mode, not 15 captures
- * in a 16-block chain. Mutually exclusive with dedicated. */
+ * in a 16-block chain (6 stored / 1 active library lives in
+ * the app layer, flip_app.h; proof in docs/nam-a2lite.md).
+ * Mutually exclusive with dedicated. */
 int flip_nam_set_inchain(bool on);
 bool flip_nam_inchain(void);
 

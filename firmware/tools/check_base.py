@@ -50,7 +50,18 @@ STACK_BUDGET_BYTES = 512  # measured max: design_cab 480 B (param-time)
 # bank region, so 36 KiB of portable text keeps >90% flash
 # headroom while still catching unreviewed growth. Data/BSS
 # budgets are unchanged.
-TEXT_BUDGET_BYTES = 352 * 1024  # 336 -> 352 KiB 2026-12-24 (automation):
+TEXT_BUDGET_BYTES = 384 * 1024  # 352 -> 384 KiB 2026-12-24, single
+# integrated bump for the four parallel blocks merged onto 2f045b9
+# (baseline already measured 375,468 B: gap equivalents + KEYS
+# dedicated mode landed without a bump): IR85 long-IR module
+# +3,912 B, BT-music coexistence scheduler/mixer +3,605 B,
+# split16 duplicate blocks +4,819 B, NAM 6-capture library
+# +2,668 B; measured integrated text 390,472 B (docs/ir85.md,
+# docs/bt-music-coexistence.md,
+# docs/split16.md, docs/nam-a2lite.md). Cross bin vs the
+# 397,312 B load gate remains authoritative; no cross toolchain
+# in those worktrees, cross size not re-measured at integration.
+# 336 -> 352 KiB 2026-12-24 (automation):
 # assignable LFO/envelope engine (dsp/flip_auto.c), AUTO screen,
 # AU record extension and editor/footswitch wiring; measured
 # 350,727 B host. Cross bin measured this block in README test
@@ -124,7 +135,12 @@ TEXT_BUDGET_BYTES = 352 * 1024  # 336 -> 352 KiB 2026-12-24 (automation):
 # measured 49,198 B). 46 -> 48 KiB earlier: looper
 # DSP (dsp/flip_tools.c, measured portable text 47,637 B);
 # flash gate remains 397312 B, >88% headroom.
-DATA_BUDGET_BYTES = 9216  # 8192 -> 9216 2026-12-24: automation
+DATA_BUDGET_BYTES = 11264  # 9216 -> 11264 2026-12-24, same single
+# integrated bump as TEXT above: baseline at 2f045b9 already
+# measured 9,868 B (gap equivalents + KEYS dedicated tables,
+# unbumped), split16 param rows add 440 B (measured integrated
+# total 10,308 B), IR85/BT-coexist/NAM-library add 0 data.
+# 8192 -> 9216 2026-12-24: automation
 # (LFO shape/sync name tables, AUTO screen rows, 12 param rows;
 # measured 8,756 B host; rodata on chip). 7680 -> 8192 earlier:
 # KEYS expanded (9-timbre table + mode/arp/div name tables +

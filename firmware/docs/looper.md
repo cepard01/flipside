@@ -62,7 +62,8 @@ The looper was mono mu-law, 3 s, overdub/reverse/varispeed, in a
   (mode/quant/speed/reverse/tempo) plus last-loop metadata
   (stored samples, bars, audio CRC32) persist in spare bank
   slot 92 (`FLLP` record, debounced saves, editor SET saves at
-  once) and restore at boot. Loop **audio is not written to
+  once; backup v3 kind 84, docs/connect-backup.md) and restore
+  at boot. Loop **audio is not written to
   flash**: a full loop is up to 132,354 B, the journal's spare
   slots 93..122 hold 736 usable bytes each (~21 KiB total), and
   one audio save would append ~180 journal records and force

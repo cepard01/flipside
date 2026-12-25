@@ -67,7 +67,7 @@ this table and are retired. Full detail and gap audit:
 
 | Category | Stock | FLIPSIDE | Coverage |
 |---|---|---|---:|
-| Presets | 80 slots, 80 factory | 80 slots (P01–P80), 80 original factory voicings, save/rename/backup | **95%** |
+| Presets | 80 slots, 80 factory | 80 slots (P01–P80), 80 curated factory voicings (set v2, 9 categories, scenes A-D), install choice stock-vs-backup, save/rename/backup, approximate import of stock backups (Pocket AMP Tools JSON) into the editor library | **95%** |
 | Blocks | 8 blocks, reorderable | GATE COMP DRIVE AMP MOD CAB DLY REV, pre-tails reorder | **90%** |
 | Amp models | 20 | 20 AMP + 7 DRIVE, original voicings (not stock clones), 2x-oversampled saturation | **75%** |
 | Cab sims / IR | 20 + user IR | 20 cabs (64-tap FIR) + user IR ≤256 taps direct (persisted; legacy 128-tap records still load) | **75%** |
@@ -77,7 +77,7 @@ this table and are retired. Full detail and gap audit:
 | USB | MIDI + audio + editor | USB-MIDI + editor SysEx + UAC1 audio alt1 44.1 kHz/16-bit and alt2 48 kHz/24-bit container, wet/dry/split capture for reamping (emulator 100% iso frames, 0 empty; hardware UNVERIFIED) | **85%** |
 | Bluetooth | BLE control + audio | BLE-MIDI + original LL/L2CAP/SMP + ATT/GATT + AES-128/CCM/c1/s1 crypto + connection-event scheduler, endpoint wired into app/chip path with bond journal + CONNECT real state, CSA#2/DLE/PHY(1M) procedures, LE Secure Connections Just Works offered by default in the app (f4/f5/f6 pinned to Core Spec Part H Appendix D sample data; legacy fallback), Chocolate CC via loopback-proven encrypted link; A2DP/RTP SBC unpacking + SBC-shaped synthesis pipeline (own-encoder roundtrip, **not spec-exact**); **AC791N RF UNVERIFIED** | **70%** |
 | Footswitch / expression | Chocolate Plus | CC20–23 tap/double-tap/hold assignable, MIDI learn-by-pressing, tap tempo, MIDI clock sync, CC11 expression with heel/toe calibration + curve (encrypted BLE loopback), preset spillover/gapless crossfade | **85%** |
-| Persistence | presets survive power | journal bank, atomic, power-cut tested (emulator) | **90%** |
+| Persistence | presets survive power | journal bank, atomic, power-cut tested (emulator); full backup v3 (124 records: presets + IR + NAM library + configs) with v1/v2 restore | **90%** |
 | Battery / power | gauge + states | stock ch9 scale measured (red <550, full >=625, ch15-invariant), shell fills on it, `~NN% EST` low-confidence model, charging/idle/low-battery power model; divider + charge pin UNVERIFIED | **55%** |
 | Firmware update | `.fwsc` OTA | packager + vendor-shaped validation/dry-run + OTA staging simulation (power-cut matrix on NOR model); SFC/vendor acceptance unproven, cannot flash | **50%** |
 | **Overall vs stock** | unweighted mean of the 13 rows above | | **~80%** |
@@ -90,8 +90,10 @@ live pedalboard mode in the host emulator, backup/restore, read-only
 USB telemetry/debug protocol (log ring, counters, allowlisted RAM/reg
 dump, fault record + host tool, docs in `firmware/docs/telemetry.md`),
 **NAM A2-Lite** (original fixed-point inference,
-.nam subset loader in the editor, A/B-persisted model, NAM
-screen; dedicated mode bypasses chain/morph/looper, in-chain
+.nam subset loader in the editor, 6-capture library stored
+on the pedal (1 active, switch from editor/protocol/NAM
+screen; 15 captures and native 48 kHz proven infeasible on
+storage/RAM/CPU), dedicated mode bypasses chain/morph/looper, in-chain
 lite replaces DRIVE+AMP+split while MOD/CAB/DLY/REV tails run —
 [`firmware/docs/nam-a2lite.md`](firmware/docs/nam-a2lite.md)),
 and **A↔B morph**
@@ -137,14 +139,17 @@ of publicly described feature ideas — no third-party code, assets,
 preset names or voicings copied; honest gap map with remaining
 shortfalls in [`firmware/docs/ultrarig-gap-map.md`](firmware/docs/ultrarig-gap-map.md)):
 freeze pad and momentary MOD/DRIVE blocks, doubler/rotary/vibrato/
-shimmer, parallel split lite (second drive→tone→cab path, MIX/L/R/WIDE),
+shimmer, parallel split lite (second drive→tone→cab path, MIX/L/R/WIDE)
+with duplicate gate/comp/drive2/EQ/mod-lite blocks reaching
+16 instances ([`firmware/docs/split16.md`](firmware/docs/split16.md)),
 MIDI learn-by-pressing, whammy/retune, obi wah, tape/treble/preamp
 drive voicings, drip spring reverb, double-tap footswitch actions,
 safe mode after repeated faulted boots, CPU load meter + relieve,
 USB wet/dry/split capture, and editor share bundles (preset + NAM + IR),
 undo/redo, copy-diagnostics and battery/CPU device status. Partial
-equivalents stay labelled partial in the gap map (e.g. one NAM capture,
-256-tap IR, no 16 arbitrary duplicate blocks, English-only UI).
+equivalents stay labelled partial in the gap map (e.g. 6 of 15 NAM captures,
+256-tap IR in-chain (85 ms DSP standalone, not wired), 16 block instances
+but not arbitrary duplicate delay/reverb/cab, English-only UI).
 
 ### Test evidence (2026-12-23/24, local HEAD)
 
